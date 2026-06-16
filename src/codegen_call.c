@@ -1,5 +1,30 @@
 #include "codegen_internal.h"
 
+static void emit_default_for_expr_type(Compiler *c, TyKind t, Buf *b) {
+  if (ty_is_object(t) && comp_ty_value_obj(c, t)) {
+    int cid = ty_object_class(t);
+    buf_printf(b, "(sp_%s){0}", c->classes[cid].name);
+    return;
+  }
+  buf_puts(b, default_value(t));
+}
+
+static void emit_cmethod_call_expr(Compiler *c, int id, int mi, Buf *b) {
+  Scope *ms = &c->scopes[mi];
+  TyKind res = comp_ntype(c, id);
+  int wrap_void = method_is_void(ms) && is_scalar_ret(res);
+  if (wrap_void) buf_puts(b, "({ ");
+  emit_method_cname(c, ms, b);
+  buf_puts(b, "(");
+  emit_args_filled(c, mi, nt_ref(c->nt, id, "arguments"), "", b);
+  buf_puts(b, ")");
+  if (wrap_void) {
+    buf_puts(b, "; ");
+    emit_default_for_expr_type(c, res, b);
+    buf_puts(b, "; })");
+  }
+}
+
 int emit_ctor_yield_inline(Compiler *c, int id, int ci, Buf *b) {
   const NodeTable *nt = c->nt;
   int block = nt_ref(nt, id, "block");
@@ -1252,11 +1277,7 @@ else { memcpy(dir, sf, n); dir[n] = 0; } }
       }
       int smi = comp_cmethod_in_chain(c, encl->class_id, name, NULL);
       if (smi >= 0) {
-        Scope *ms = &c->scopes[smi];
-        emit_method_cname(c, ms, b);
-        buf_puts(b, "(");
-        emit_args_filled(c, smi, nt_ref(nt, id, "arguments"), "", b);
-        buf_puts(b, ")");
+        emit_cmethod_call_expr(c, id, smi, b);
         return;
       }
     }
@@ -1265,11 +1286,7 @@ else { memcpy(dir, sf, n); dir[n] = 0; } }
   if (recv < 0 && g_class_body_id >= 0) {
     int smi = comp_cmethod_in_chain(c, g_class_body_id, name, NULL);
     if (smi >= 0) {
-      Scope *ms = &c->scopes[smi];
-      emit_method_cname(c, ms, b);
-      buf_puts(b, "(");
-      emit_args_filled(c, smi, nt_ref(nt, id, "arguments"), "", b);
-      buf_puts(b, ")");
+      emit_cmethod_call_expr(c, id, smi, b);
       return;
     }
   }
@@ -1345,10 +1362,7 @@ else { memcpy(dir, sf, n); dir[n] = 0; } }
         }
         if (nimpl <= 1) {
           /* single implementation: call directly */
-          emit_method_cname(c, &c->scopes[defmi], b);
-          buf_puts(b, "(");
-          emit_args_filled(c, defmi, nt_ref(nt, id, "arguments"), "", b);
-          buf_puts(b, ")");
+          emit_cmethod_call_expr(c, id, defmi, b);
         }
         else {
           /* Check if all descendants agree on return type */
@@ -3171,12 +3185,9 @@ else { memcpy(dir, sf, n); dir[n] = 0; } }
   if (recv >= 0) {
     int fold_ci = comp_sg_reader_const(c, recv);
     if (fold_ci >= 0) {
-      int defcls = -1;
-      int mi = comp_cmethod_in_chain(c, fold_ci, name, &defcls);
+      int mi = comp_cmethod_in_chain(c, fold_ci, name, NULL);
       if (mi >= 0) {
-        buf_printf(b, "sp_%s_s_%s(", c->classes[defcls].name, mc(c->scopes[mi].name));
-        emit_args_filled(c, mi, nt_ref(nt, id, "arguments"), "", b);
-        buf_puts(b, ")");
+        emit_cmethod_call_expr(c, id, mi, b);
         return;
       }
     }
@@ -3194,12 +3205,11 @@ else { memcpy(dir, sf, n); dir[n] = 0; } }
         buf_printf(b, "({ int _t%d = (", tcid); emit_expr(c, recv, b); buf_puts(b, ").cls_id; ");
         if (void_res) {
           for (int k = 0; k < ncand; k++) {
-            int defcls = -1;
-            int mi = comp_cmethod_in_chain(c, cand[k], name, &defcls);
+            int mi = comp_cmethod_in_chain(c, cand[k], name, NULL);
             if (mi < 0) continue;
-            buf_printf(b, "if (_t%d == %d) sp_%s_s_%s(", tcid, cand[k], c->classes[defcls].name, mc(c->scopes[mi].name));
-            emit_args_filled(c, mi, nt_ref(nt, id, "arguments"), "", b);
-            buf_puts(b, "); ");
+            buf_printf(b, "if (_t%d == %d) ", tcid, cand[k]);
+            emit_cmethod_call_expr(c, id, mi, b);
+            buf_puts(b, "; ");
           }
           buf_printf(b, "0; })");
           return;
@@ -3210,7 +3220,11 @@ else { memcpy(dir, sf, n); dir[n] = 0; } }
           int mi = comp_cmethod_in_chain(c, cand[k], name, &defcls);
           if (mi < 0) continue;
           buf_printf(b, "if (_t%d == %d) _t%d_r = ", tcid, cand[k], tcid);
-          if (res == TY_POLY && c->scopes[mi].ret != TY_POLY) {
+          if (method_is_void(&c->scopes[mi])) {
+            (void)defcls;
+            emit_cmethod_call_expr(c, id, mi, b);
+          }
+          else if (res == TY_POLY && c->scopes[mi].ret != TY_POLY) {
             Buf cb; memset(&cb, 0, sizeof cb);
             buf_printf(&cb, "sp_%s_s_%s(", c->classes[defcls].name, mc(c->scopes[mi].name));
             emit_args_filled(c, mi, nt_ref(nt, id, "arguments"), "", &cb);
@@ -3219,9 +3233,8 @@ else { memcpy(dir, sf, n); dir[n] = 0; } }
             free(cb.p);
           }
           else {
-            buf_printf(b, "sp_%s_s_%s(", c->classes[defcls].name, mc(c->scopes[mi].name));
-            emit_args_filled(c, mi, nt_ref(nt, id, "arguments"), "", b);
-            buf_puts(b, ")");
+            (void)defcls;
+            emit_cmethod_call_expr(c, id, mi, b);
           }
           buf_puts(b, "; ");
         }
@@ -3236,12 +3249,9 @@ else { memcpy(dir, sf, n); dir[n] = 0; } }
     const char *rty = nt_type(nt, recv);
     if (rty && (!strcmp(rty, "ConstantReadNode") || !strcmp(rty, "ConstantPathNode"))) {
       int ci = comp_class_index(c, nt_str(nt, recv, "name"));
-      int defcls = -1;
-      int mi = ci >= 0 ? comp_cmethod_in_chain(c, ci, name, &defcls) : -1;
+      int mi = ci >= 0 ? comp_cmethod_in_chain(c, ci, name, NULL) : -1;
       if (mi >= 0) {
-        buf_printf(b, "sp_%s_s_%s(", c->classes[defcls].name, mc(c->scopes[mi].name));
-        emit_args_filled(c, mi, nt_ref(nt, id, "arguments"), "", b);
-        buf_puts(b, ")");
+        emit_cmethod_call_expr(c, id, mi, b);
         return;
       }
     }
@@ -10055,4 +10065,3 @@ int emit_iteration_stmt(Compiler *c, int id, Buf *b, int indent) {
 }
 
 /* ---- interpolation ---- */
-
