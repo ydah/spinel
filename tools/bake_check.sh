@@ -30,6 +30,14 @@ for t in *.rb; do
   rm -f "$tmp/bin"
 done
 
+# The Marshal reader of the compiler (A6), on the bytes CRuby wrote and on
+# the bytes the runtime of spinel writes: one value, links and a cycle kept.
+if "$SPINEL" marshal/write.rb -o "$tmp/mw" >/dev/null 2>&1 && "$tmp/mw" "$tmp/sp.m"; then ok; else ng "marshal/write.rb"; fi
+for m in marshal/cruby.m "$tmp/sp.m"; do
+  "$SPINEL" --bake-read-marshal "$m" "$(cat "$m.flags")" >"$tmp/out" 2>&1
+  if cmp -s "$tmp/out" marshal/read.expected; then ok; else ng "the Marshal reader on $m"; diff marshal/read.expected "$tmp/out"; fi
+done
+
 # The cache, and a program with its data gone.
 cp -R . "$tmp/proj"
 cd "$tmp/proj" || exit 1

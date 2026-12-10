@@ -1,0 +1,1 @@
+{"k".freeze => [#0="shared".freeze, #0, 2.5, 2.5, 1000000000000000000000000000000, -1180591620717411303424, (1..3).freeze, (1.0...2.0).freeze, :sym, :sym, nil, true, false, -7, 1099511627776, Infinity, "日本".freeze], "a".freeze => #1=[1, "s", #1], :p => #<Pt @x=1, @y=[#0]>, "fz".freeze => [1, 2].freeze}

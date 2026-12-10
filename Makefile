@@ -359,7 +359,7 @@ SPINEL_HDRS += src/order_plan.h
 SPINEL_OBJ  += build/csrc/order_plan.o
 # `# spinel: bake`: stage 0 of build-time constant initialization.
 SPINEL_HDRS += src/bake.h
-SPINEL_OBJ  += build/csrc/bake.o
+SPINEL_OBJ  += build/csrc/bake.o build/csrc/bake_marshal.o
 # --incremental: the hashes that name a unit and key its cached object.
 SPINEL_HDRS += src/sha256.h
 SPINEL_OBJ  += build/csrc/sha256.o

@@ -14,7 +14,10 @@
 
 #include <stddef.h>
 
-typedef enum { MV_UNDEF = 0, MV_NIL, MV_TRUE, MV_FALSE, MV_INT, MV_STR, MV_SYM, MV_ARR, MV_HASH } MvKind;
+/* MV_FLOAT, MV_BIG, MV_RANGE and MV_OBJ come only from the Marshal bytes of a
+   baked constant (bake_marshal.c); the evaluators answer 0 on them */
+typedef enum { MV_UNDEF = 0, MV_NIL, MV_TRUE, MV_FALSE, MV_INT, MV_STR, MV_SYM, MV_ARR, MV_HASH,
+               MV_FLOAT, MV_BIG, MV_RANGE, MV_OBJ } MvKind;
 
 /* A String is an object with an identity. frozen: the object is frozen (an
    Array's or Hash's too, after `freeze`: spelled so when written anew).
@@ -25,8 +28,13 @@ typedef enum { MV_UNDEF = 0, MV_NIL, MV_TRUE, MV_FALSE, MV_INT, MV_STR, MV_SYM, 
    holds (String#to_s, Array#first) answers that object. An Array's identity
    is its storage (a); each Array literal run makes a new one. A Hash holds
    its n pairs in a as 2n values, each key before its value, in insertion
-   order; its identity is its storage too. */
-typedef struct Mv { MvKind k; long long i; char *s; size_t slen; struct Mv *a; int n; int frozen, lit; } Mv;
+   order; its identity is its storage too.
+   f: a Float's value. A Bignum is its magnitude in s, slen bytes, least
+   significant first, and its sign in i (1 or -1). A Range holds its begin
+   and end in a (n 2), and i is 1 for `...`. An object of a class is its
+   class's name in s and its instance variables in a, as a Hash's pairs
+   (each name a Symbol). */
+typedef struct Mv { MvKind k; long long i; char *s; size_t slen; struct Mv *a; int n; int frozen, lit; double f; } Mv;
 
 /* a growing NUL-terminated text */
 typedef struct MvBuf { char *p; size_t len, cap; } MvBuf;

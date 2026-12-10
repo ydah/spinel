@@ -10,6 +10,8 @@
 
 #include <stddef.h>
 
+#include "ct_value.h"
+
 typedef struct {
   char *path;            /* the file, absolute */
   char *shown;           /* the file as the node table names it */
@@ -43,5 +45,15 @@ int bake_stage0_refusals(const void *nt);
 const char *bake_stage0_guards(void);
 /* (codegen) the marked constant written at line `line` of file `shown`, or NULL */
 const BakeConst *bake_find(const char *shown, int line);
+
+/* (codegen) the value of Marshal bytes, with the frozen? flags of stage 0
+   (bake.c's walk; NULL: none), into v (bake_marshal.c); 0 and a message in
+   *err when the bytes hold what a baked value does not */
+int bake_marshal_read(const unsigned char *p, size_t n, const char *frozen, Mv *v, char **err);
+/* v as text: Ruby's inspect, with `#N=` on an object referenced again and
+   `#N` at each later reference, and `.freeze` on a frozen object */
+void bake_mv_print(Mv v, MvBuf *b);
+/* --bake-read-marshal FILE [FLAGS]: print the value of FILE */
+int bake_read_marshal_main(const char *path, const char *flags);
 
 #endif

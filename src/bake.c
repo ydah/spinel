@@ -269,12 +269,16 @@ int bake_stage0(const char *argv0, const char *source, const char *int_overflow,
     bb_puts(&rb, "\n");
   }
   bb_puts(&rb,
-    "def __spinel_bake_frozen(v, out)\n"
+    "def __spinel_bake_frozen(v, out, seen)\n"
+    "  if v.is_a?(Array) || v.is_a?(Hash)\n"
+    "    return out if seen.key?(v.object_id)\n"
+    "    seen[v.object_id] = true\n"
+    "  end\n"
     "  out << (v.frozen? ? \"1\" : \"0\")\n"
     "  if v.is_a?(Array)\n"
-    "    v.each { |e| __spinel_bake_frozen(e, out) }\n"
+    "    v.each { |e| __spinel_bake_frozen(e, out, seen) }\n"
     "  elsif v.is_a?(Hash)\n"
-    "    v.each { |k, x| __spinel_bake_frozen(k, out); __spinel_bake_frozen(x, out) }\n"
+    "    v.each { |k, x| __spinel_bake_frozen(k, out, seen); __spinel_bake_frozen(x, out, seen) }\n"
     "  end\n"
     "  out\n"
     "end\n");
@@ -303,7 +307,7 @@ int bake_stage0(const char *argv0, const char *source, const char *int_overflow,
     snprintf(f, sizeof f, "%s/%d.frozen", out, i);
     bb_puts(&rb, "File.write(");
     bb_q(&rb, f, '\'');
-    bb_printf(&rb, ", __spinel_bake_frozen(%s, +\"\"))\n", g_bake[i].name);
+    bb_printf(&rb, ", __spinel_bake_frozen(%s, +\"\", {}))\n", g_bake[i].name);
   }
   char rb_path[PATH_MAX + 16];
   snprintf(rb_path, sizeof rb_path, "%s/bake0.rb", dir);
