@@ -9,7 +9,9 @@ startup, and it does not need the files the value came from.
 # lib/kana.rb
 module Kana
   def self.read(path)
-    File.readlines(path, chomp: true).to_h { |l| l.split("\t") }
+    h = {}
+    File.readlines(path, chomp: true).each { |l| k, v = l.split("\t"); h[k] = v }
+    h
   end
 
   # spinel: bake
@@ -93,6 +95,10 @@ The results are under `$SPINEL_CACHE_DIR/bake` (else
 - `object_id` of a baked object differs from a run that computes it.
 - The binary holds the Marshal bytes of each value: a large value makes a
   large binary. The build prints the size of each value.
+- The load is `Marshal.load` into a general Array or Hash, then a copy into
+  the constant's kind. For a big Hash this is slower than building it from
+  its text: 58 ms against 21 ms for 100000 words on an Apple M4 Pro. Bake
+  a small table, or a value that is slow to compute, not a big dictionary.
 - Stage 0 runs on the build machine. With `--target=wasm32-wasi`, an
   Integer of the value is not checked against 32 bits yet.
 
