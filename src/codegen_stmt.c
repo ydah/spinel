@@ -13,6 +13,7 @@ static void emit_effect_stmt(Compiler *c, int e, Buf *b, int indent);
 #include "codegen_call_arms.h"
 #include "value_pos.h"
 #include <ctype.h>
+#include "bake.h"
 
 /* A constant write ends on the constant itself where the write stands as a
    value (comp_const_write_valued) but the statement form ends on something
@@ -20600,6 +20601,59 @@ static int emit_named_slot_container(Compiler *c, int v, LocalVar *lv, Buf *b) {
   return 1;
 }
 
+/* A constant marked `# spinel: bake` (bake.h): its value is the Marshal
+   bytes stage 0 wrote, loaded where the value's code stood, which does not
+   run. The load answers a general Array or Hash; the constant's kind is
+   the one the value's code infers, and the load converts to it. The
+   frozen? flags of stage 0 freeze the objects again (Marshal keeps none). */
+static int emit_baked_const(Compiler *c, int id, LocalVar *lv, const char *key, const HolderRef *h, Buf *b, int indent) {
+  const NodeTable *nt = c->nt;
+  const BakeConst *bc = bake_find(nt_file_path(nt, (int)nt_int(nt, id, "node_file", -1)),
+                                  (int)nt_int(nt, id, "node_line", 0));
+  if (!bc) return 0;
+  TyKind t = h->r.as_ty;
+  const char *conv =
+      t == TY_POLY            ? "_bv"
+    : t == TY_POLY_ARRAY      ? "((sp_PolyArray *)_bv.v.p)"
+    : t == TY_INT_ARRAY       ? "sp_IntArray_from_poly_array((sp_PolyArray *)_bv.v.p)"
+    : t == TY_FLOAT_ARRAY     ? "sp_FloatArray_from_poly_array((sp_PolyArray *)_bv.v.p)"
+    : t == TY_STR_ARRAY       ? "sp_StrArray_from_poly_array((sp_PolyArray *)_bv.v.p)"
+    : t == TY_STR_INT_HASH    ? "sp_StrIntHash_from_poly_hash(sp_PolyPolyHash_from_poly(_bv))"
+    : t == TY_STR_STR_HASH    ? "sp_StrStrHash_from_poly_hash(sp_PolyPolyHash_from_poly(_bv))"
+    : t == TY_STR_POLY_HASH   ? "sp_StrPolyHash_from_poly(_bv)"
+    : t == TY_SYM_POLY_HASH   ? "sp_SymPolyHash_from_poly(_bv)"
+    : t == TY_POLY_POLY_HASH  ? "sp_PolyPolyHash_from_poly(_bv)" : NULL;
+  emit_indent(b, indent);
+  buf_puts(b, "{\n");
+  emit_indent(b, indent + 1);
+  buf_puts(b, "static const unsigned char _bake[] = {");
+  for (size_t i = 0; i < bc->len; i++) buf_printf(b, "%u,", bc->data[i]);
+  buf_puts(b, "};\n");
+  emit_indent(b, indent + 1);
+  buf_printf(b, "sp_RbVal _bv = sp_marshal_load((const char *)_bake, %zu);\n", bc->len);
+  emit_indent(b, indent + 1);
+  buf_printf(b, "sp_marshal_refreeze(_bv, \"%s\");\n", bc->frozen);
+  emit_indent(b, indent + 1);
+  buf_printf(b, "cst_%s = ", key);
+  if (conv) buf_puts(b, conv);
+  else emit_unbox_text_h(c, t, h->r.handle, "_bv", b);
+  buf_puts(b, ";\n");
+  if (bc->frozen[0] == '1' && t != TY_POLY && (ty_is_array(t) || ty_is_hash(t))) {
+    Buf ref = {0};
+    buf_printf(&ref, "cst_%s", key);
+    emit_indent(b, indent + 1);
+    buf_puts(b, "sp_poly_freeze(");
+    emit_boxed_text(c, t, ref.p, b);
+    buf_puts(b, ");\n");
+    free(ref.p);
+  }
+  emit_indent(b, indent);
+  buf_puts(b, "}\n");
+  emit_const_flag_set(lv, key, b, indent);
+  emit_const_write_last_value(lv, key, b, indent);
+  return 1;
+}
+
 static int emit_attr_global_const_write_stmt(Compiler *c, int id, Buf *b, int indent, const NodeTable *nt, NodeKind ty_k) {
   if (ty_k == NK_CallOperatorWriteNode) {
     /* `recv.attr op= value` (e.g. doom's `sector.ceiling_height -=
@@ -21056,6 +21110,7 @@ static int emit_attr_global_const_write_stmt(Compiler *c, int id, Buf *b, int in
       buf_puts(b, ");\n");
       return 1;
     }
+    if (!isg && emit_baked_const(c, id, lv, key, &h, b, indent)) return 1;
     if (!isg && lv->init_guarded) {
       /* flag the const as in-progress while its Class.new runs, so a
          self-referential read inside initialize raises NameError */

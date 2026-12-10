@@ -32,6 +32,7 @@
 #include "method_table_check.h"
 #include "order_plan.h"
 #include "pre_const.h"
+#include "bake.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -515,6 +516,10 @@ static void usage(void) {
     "  --defer-refusals  Build anyway: a refused statement raises\n"
     "               NotImplementedError when reached (a refusal outside any\n"
     "               statement of a method, when the method is called)\n"
+    "  --bake-input=GLOB  A file the constants marked `# spinel: bake` read at\n"
+    "              build time (from the entry's directory); repeatable\n"
+    "  --bake-allow=WHAT  Let those constants read ENV:NAME, time or random\n"
+    "  --bake-verify  Run stage 0 twice and stop when the values differ\n"
     "  --ext-init NAME    Emit a host-callable library: NAME() replaces main\n"
     "  --ext-entry M.m,.. Export these module methods (with -c; writes a .h contract)\n"
     "  --ext-class C,..   Export the instance methods of these classes (or `all`)\n"
@@ -1205,6 +1210,17 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     else if (sp_streq(a, "--line-map"))    { o->line_map = 1; i++; }
     else if (sp_streq(a, "--no-line-map")) { o->line_map = 0; i++; }
     else if (sp_streq(a, "--defer-refusals")) { g_opt_defer_refusals = 1; i++; }
+    /* build-time constant initialization (src/bake.c, docs/bake.md) */
+    else if (sp_streq(a, "--bake-stage0"))  { g_bake_stage0 = 1; i++; }
+    else if (sp_streq(a, "--bake-verify"))  { g_bake_verify = 1; i++; }
+    else if (!strncmp(a, "--bake-allow=", 13) || !strncmp(a, "--bake-input=", 13)) {
+      int allow = a[7] == 'a';
+      char ***list = allow ? &g_bake_allow : &g_bake_inputs;
+      int *n = allow ? &g_bake_nallow : &g_bake_ninputs;
+      *list = realloc(*list, (size_t)(*n + 1) * sizeof **list);
+      (*list)[(*n)++] = a + 13;
+      i++;
+    }
     else if (sp_streq(a, "--warn-widen"))  { o->warn_widen = 1; i++; }
     else if (sp_streq(a, "-w"))            { g_opt_warn_verbose = 1; i++; }
     else if (sp_streq(a, "--check-stores")) { o->check_stores = 1; i++; }
@@ -2171,6 +2187,10 @@ int main(int argc, char **argv) {
 
   if (o.dump_ast) { int rc = run_table_mode(nt, o.dump_ast); nt_free(nt); return rc; }
   sp_timing_end(tm_front, "frontend", "");
+  /* `# spinel: bake`: compute the marked constants (src/bake.c) */
+  if (g_bake_stage0 && bake_stage0_refusals(nt)) { nt_free(nt); return 1; }
+  if (!o.emit_rbs && !o.emit_types && !o.emit_symbol_map &&
+      bake_stage0(argv[0], o.source, o.int_overflow, o.cc_cmd)) { nt_free(nt); return 1; }
 
   /* the CRuby shim's feature name (Init_<feature>, the require name) derives
      from the output basename; codegen needs it while generating the shim */
@@ -2192,6 +2212,13 @@ int main(int argc, char **argv) {
   nt_free(nt);
   decide_write_log();
   if (!csrc) { fprintf(stderr, "spinel: codegen failed\n"); return 1; }
+  if (g_bake_stage0) {
+    const char *gd = bake_stage0_guards();
+    size_t cl = strlen(csrc), gl = strlen(gd);
+    csrc = realloc(csrc, cl + gl + 1);
+    if (!csrc) { fprintf(stderr, "spinel: out of memory\n"); return 1; }
+    memcpy(csrc + cl, gd, gl + 1);
+  }
 
   /* Emit modes already wrote their file; codegen returned empty C, unless
      --emit-types was asked for the C on stdout as well. */

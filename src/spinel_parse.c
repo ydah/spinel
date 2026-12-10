@@ -24,6 +24,7 @@
 #endif
 #include <prism.h>
 #include "node_table.h"
+#include "bake.h"
 #include "builtin_names.h"   /* the name layer: lowering rows, native classes, package facts */
 #include "pre_const.h"       /* compile-time target platform, -D defines, constant-branch evaluator */
 #include "spinel_parse_internal.h"
@@ -6363,6 +6364,9 @@ static int sp_graph_read(SpLoadGraph *g, int f, const char *source_file, SpNames
     sp_report_parse_errors(&r->src.parser, r->src.shown ? r->src.shown : path);
     return 0;
   }
+  /* the program's `# spinel: bake` marks (bake_scan.c) */
+  if (sp_load_tier(g, f) == SP_LIB_NONE &&
+      !sp_bake_scan(&r->src.parser, r->src.root, path, r->src.shown ? r->src.shown : path)) return 0;
   if (!f && r->src.parser.data_loc.start) sp_entry_data_attach(r, tlen, path);
   sp_src_file_fsl(&r->src);   /* (its pragma's warning; every literal is frozen) */
   if (sp_load_tier(g, f) == SP_LIB_NONE && !(*sp_load_flags(g, f) & SP_FILE_BUILTIN))

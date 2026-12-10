@@ -10043,6 +10043,28 @@ static inline sp_RbVal sp_poly_freeze(sp_RbVal v) {
   }
   return v;
 }
+/* The frozen? flags a constant marked `# spinel: bake` had in stage 0, put
+   back on the value Marshal.load answers (Marshal keeps none): one '1' or
+   '0' per object, in the order of a walk -- the object, then an Array's
+   elements, or each pair's key and value of a Hash (src/bake.c). Answers
+   the flags after the value's. */
+static inline const char *sp_marshal_refreeze(sp_RbVal v, const char *f) {
+  if (!*f) return f;
+  int fz = *f++ == '1';
+  int k = sp_json_kind_fn ? sp_json_kind_fn(v) : 0;
+  sp_int n = k ? sp_json_len_fn(v) : 0;
+  for (sp_int i = 0; i < n; i++) {
+    if (k == 1) f = sp_marshal_refreeze(sp_json_aref_fn(v, i), f);
+    else {
+      sp_RbVal hk, hv;
+      sp_json_hpair_fn(v, i, &hk, &hv);
+      f = sp_marshal_refreeze(hk, f);
+      f = sp_marshal_refreeze(hv, f);
+    }
+  }
+  if (fz) sp_poly_freeze(v);
+  return f;
+}
 static inline sp_bool sp_poly_frozen(sp_RbVal v) {
   if (v.tag == SP_TAG_OBJ && v.v.p) switch (v.cls_id) {
     case SP_BUILTIN_RANGE: case SP_BUILTIN_FLOAT_RANGE: case SP_BUILTIN_STR_RANGE:

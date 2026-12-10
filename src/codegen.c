@@ -1,6 +1,7 @@
 #include <limits.h>
 #include <ctype.h>
 #include "codegen_internal.h"
+#include "bake.h"
 #include "order_plan.h"
 #include "call_plan.h"
 #include "method_table_check.h"
@@ -22831,6 +22832,9 @@ static void scan_prologue_features(Compiler *c) {
      tag at run time (SP_TAG_SYM, SP_TAG_CLASS, a boxed hash), so poly and the
      poly-carrying containers count. Conservative: a flag set just means the
      helper is emitted; `puts "hello"` sets neither. */
+  /* a constant marked `# spinel: bake` is loaded by Marshal.load (bake.h) */
+  for (int k = 0; k < g_nbake; k++)
+    if (g_bake[k].data) { g_uses_marshal = 1; g_uses_symbols = 1; }
   g_emit_sym_rt = g_uses_symbols;
   /* A class or module counts when a value of it can exist or it keeps
      state; a namespace (`module M` holding ffi_func bindings) is named by
