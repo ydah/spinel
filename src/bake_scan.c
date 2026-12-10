@@ -18,6 +18,10 @@ char **g_bake_allow, **g_bake_inputs;
 int g_bake_nallow, g_bake_ninputs;
 int g_bake_verify;
 int g_bake_mode;
+BakeSgConst *g_bake_sg;
+int g_nbake_sg;
+static int g_capbake_sg;
+const char *g_bake_suggest;
 
 static int bk_line(const pm_parser_t *p, const uint8_t *at) {
   return (int)pm_newline_list_line_column(&p->newline_list, at, p->start_line).line;
@@ -103,11 +107,22 @@ static const pm_node_t *bk_walk(const pm_parser_t *p, const pm_node_list_t *list
     }
     case PM_SINGLETON_CLASS_NODE: {
       const pm_node_t *body = ((const pm_singleton_class_node_t *)s)->body;
-      const pm_node_t *b = bk_walk(p, bk_stmts(body), nest, 0, name, cap, found);
+      const pm_node_t *b = bk_walk(p, bk_stmts(body), nest, want_line < 0 ? want_line : 0, name, cap, found);
       if (!bad) bad = b;
       break;
     }
     case PM_CONSTANT_WRITE_NODE:
+      if (want_line < 0) {   /* (suggest: every one) */
+        char full[1024];
+        snprintf(full, sizeof full, "%s", nest);
+        bk_const_name(p, ((const pm_constant_write_node_t *)s)->name, full, sizeof full);
+        if (g_nbake_sg == g_capbake_sg) {
+          g_capbake_sg = g_capbake_sg ? g_capbake_sg * 2 : 16;
+          g_bake_sg = realloc(g_bake_sg, (size_t)g_capbake_sg * sizeof *g_bake_sg);
+          if (!g_bake_sg) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+        }
+        g_bake_sg[g_nbake_sg++] = (BakeSgConst){ NULL, bk_line(p, s->location.start), strdup(full), 0 };
+      }
       if (want_line > 0 && bk_line(p, s->location.start) == want_line) {
         snprintf(name, cap, "%s", nest);
         bk_const_name(p, ((const pm_constant_write_node_t *)s)->name, name, cap);
@@ -130,6 +145,16 @@ static const pm_node_t *bk_walk(const pm_parser_t *p, const pm_node_list_t *list
 int sp_bake_scan(const void *parser, const void *root, const char *path, const char *shown) {
   const pm_parser_t *p = parser;
   if (g_bake_stage0 || !root) return 1;
+  if (g_bake_suggest) {
+    const pm_node_list_t *top = bk_stmts((const pm_node_t *)((const pm_program_node_t *)root)->statements);
+    int from = g_nbake_sg, found = 0;
+    const pm_node_t *bad = bk_walk(p, top, "", -1, NULL, 0, &found);
+    for (int k = from; k < g_nbake_sg; k++) {
+      g_bake_sg[k].shown = strdup(shown);
+      g_bake_sg[k].nondef = bad ? bk_line(p, bad->location.start) : 0;
+    }
+    return 1;   /* (the marks are comments here) */
+  }
   int checked = 0;
   for (const pm_comment_t *c = (const pm_comment_t *)p->comment_list.head; c;
        c = (const pm_comment_t *)c->node.next) {

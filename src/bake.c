@@ -437,9 +437,13 @@ const BakeConst *bake_find(const char *shown, int line) {
    runtime's calls reach it); the definition raises SecurityError where the
    Ruby code asked, or calls the libc function. The runtime's own settings
    (SPINEL_*) are read as before. */
-const char *bake_stage0_guards(void) {
+/* The guards, and the timers of `spinel bake --suggest`. record: note what
+   the guards would refuse, on stderr, against the constants being
+   computed, and go on (the suggest build); else refuse it (stage 0). */
+static const char *bk_guards(int record) {
   static BkBuf g;
   if (g.p) return g.p;
+  bb_printf(&g, "\nstatic const int sp_bake_record = %d;", record);
   bb_puts(&g,
     "\n/* ---- stage 0 of `# spinel: bake`: the guards (src/bake.c) ---- */\n"
     "#include <dlfcn.h>\n#include <limits.h>\n#include <fcntl.h>\n#include <fnmatch.h>\n#include <stdarg.h>\n#include <time.h>\n"
@@ -451,6 +455,22 @@ const char *bake_stage0_guards(void) {
   for (int i = 0; i < g_bake_ninputs; i++) { bb_quoted(&g, g_bake_inputs[i]); bb_puts(&g, ", "); }
   bb_puts(&g,
     "NULL };\n"
+    "static int sp_bk_sg_stack[64], sp_bk_sg_top;\n"
+    "static struct timespec sp_bk_sg_t0[64];\n"
+    "static void sp_bk_sg_note(const char *kind, const char *what) {\n"
+    "  for (int i = 0; i < sp_bk_sg_top && i < 64; i++) fprintf(stderr, \"spinel-bake-%s %d %s\\n\", kind, sp_bk_sg_stack[i], what);\n"
+    "}\n"
+    "void sp_bk_sg_begin(int i) {\n"
+    "  if (sp_bk_sg_top < 64) { sp_bk_sg_stack[sp_bk_sg_top] = i; clock_gettime(CLOCK_MONOTONIC, &sp_bk_sg_t0[sp_bk_sg_top]); }\n"
+    "  sp_bk_sg_top++;\n"
+    "}\n"
+    "void sp_bk_sg_end(int i) {\n"
+    "  struct timespec t;\n"
+    "  clock_gettime(CLOCK_MONOTONIC, &t);\n"
+    "  if (--sp_bk_sg_top < 64)\n"
+    "    fprintf(stderr, \"spinel-bake-time %d %.9f\\n\", i, (double)(t.tv_sec - sp_bk_sg_t0[sp_bk_sg_top].tv_sec) +\n"
+    "            (double)(t.tv_nsec - sp_bk_sg_t0[sp_bk_sg_top].tv_nsec) / 1e9);\n"
+    "}\n"
     "static int sp_bake_allowed(const char *what, const char *name) {\n"
     "  size_t n = strlen(what);\n"
     "  for (int i = 0; sp_bake_allow[i]; i++) {\n"
@@ -461,6 +481,7 @@ const char *bake_stage0_guards(void) {
     "  return 0;\n"
     "}\n"
     "static void sp_bake_refuse(const char *what, const char *how) {\n"
+    "  if (sp_bake_record) { (void)how; sp_bk_sg_note(\"env\", what); return; }\n"
     "  sp_raise_cls(\"SecurityError\", sp_sprintf(\"%s at build time (stage 0 of `# spinel: bake`); %s\", what, how));\n"
     "}\n"
     "char *sp_bake_getenv(const char *name) SP_BK_SYM(\"getenv\");\n"
@@ -489,13 +510,15 @@ const char *bake_stage0_guards(void) {
     "}\n"
     "char *sp_bake_getcwd(char *buf, size_t size) SP_BK_SYM(\"getcwd\");\n"
     "char *sp_bake_getcwd(char *buf, size_t size) {\n"
-    "  (void)buf; (void)size;\n"
+    "  static char *(*real)(char *, size_t);\n"
+    "  if (!real) real = (char *(*)(char *, size_t))dlsym(RTLD_NEXT, \"getcwd\");\n"
     "  sp_bake_refuse(\"the current directory is read (Dir.pwd, or a relative path)\", \"use a path from __dir__\");\n"
-    "  return NULL;\n"
+    "  return sp_bake_record ? real(buf, size) : NULL;\n"
     "}\n"
     "static void sp_bake_open_check(const char *path, int writes) {\n"
     "  if (writes) return;\n"
-    "  if (path[0] != '/') sp_bake_refuse(sp_sprintf(\"%s is opened by a relative path\", path), \"use a path from __dir__\");\n"
+    "  if (path[0] != '/') { sp_bake_refuse(sp_sprintf(\"%s is opened by a relative path\", path), \"use a path from __dir__\"); return; }\n"
+    "  if (sp_bake_record) { sp_bk_sg_note(\"input\", path); return; }\n"
     "  char real[PATH_MAX];\n"
     "  const char *p = realpath(path, real) ? real : path;\n"
     "  for (int i = 0; sp_bake_inputs[i]; i++)\n"
@@ -525,6 +548,8 @@ const char *bake_stage0_guards(void) {
     "}\n");
   return g.p;
 }
+const char *bake_stage0_guards(void) { return bk_guards(0); }
+const char *bake_suggest_runtime(void) { return bk_guards(1); }
 
 /* A5: stage 0 refuses ARGV and $0 in the program's own files: their values
    at build time say nothing of a run. */
@@ -546,5 +571,133 @@ int bake_stage0_refusals(const void *table) {
       return 1;
     }
   }
+  return 0;
+}
+
+/* ---- `spinel bake --suggest` (A11) */
+
+int bake_suggest_index(const char *shown, int line) {
+  for (int i = 0; shown && i < g_nbake_sg; i++)
+    if (g_bake_sg[i].line == line && strcmp(g_bake_sg[i].shown, shown) == 0) return i;
+  return -1;
+}
+
+int bake_suggest_write_list(void) {
+  FILE *f = fopen(g_bake_suggest, "w");
+  if (!f) { fprintf(stderr, "spinel: cannot write %s\n", g_bake_suggest); return 1; }
+  for (int i = 0; i < g_nbake_sg; i++)
+    fprintf(f, "%s\t%s\t%d\t%d\n", g_bake_sg[i].name, g_bake_sg[i].shown, g_bake_sg[i].line, g_bake_sg[i].nondef);
+  fclose(f);
+  return 0;
+}
+
+typedef struct { char *name, *file; int line, nondef; double secs; char *env; BkBuf inputs; } BkSg;
+
+/* path, shown from the current directory when it lies under it */
+static const char *bk_from_cwd(const char *path) {
+  static char cwd[PATH_MAX];
+  size_t n = getcwd(cwd, sizeof cwd) ? strlen(cwd) : 0;
+  return n && strncmp(path, cwd, n) == 0 && path[n] == '/' ? path + n + 1 : path;
+}
+
+/* Build the program with a timer around each constant write, run it, and
+   list the constants worth a mark: each took 1 ms or more, read nothing
+   of the build machine, and lies in a file of definitions only (A2). */
+int bake_suggest_main(int argc, char **argv) {
+  int a = 2;
+  if (a < argc && strcmp(argv[a], "--suggest") == 0) a++;
+  if (a >= argc || argv[a][0] == '-') {
+    fprintf(stderr, "usage: spinel bake --suggest FILE.rb [OPTIONS] [-- ARGS]\n");
+    return 1;
+  }
+  const char *src = argv[a++];
+  char self[PATH_MAX];
+  if (!(strchr(argv[0], '/') && realpath(argv[0], self))) snprintf(self, sizeof self, "%s", argv[0]);
+  char tmp[PATH_MAX];
+  const char *td = getenv("TMPDIR");
+  snprintf(tmp, sizeof tmp, "%s/spinel-suggest.XXXXXX", td && *td ? td : "/tmp");
+  if (!mkdtemp(tmp)) { fprintf(stderr, "spinel: cannot make a temporary directory\n"); return 1; }
+  BkBuf cmd = {0}, log = {0};
+  bb_shq(&cmd, self);
+  bb_puts(&cmd, " ");
+  bb_shq(&cmd, src);
+  bb_printf(&cmd, " -o %s/sg --bake-suggest-build=%s/list", tmp, tmp);
+  for (; a < argc && strcmp(argv[a], "--") != 0; a++) { bb_puts(&cmd, " "); bb_shq(&cmd, argv[a]); }
+  int st = bk_run(cmd.p, &log);
+  free(cmd.p);
+  if (st != 0) { fprintf(stderr, "spinel: bake --suggest: the program does not build:\n%s", log.p); return 1; }
+  free(log.p);
+  cmd = (BkBuf){0};
+  bb_printf(&cmd, "%s/sg", tmp);
+  for (a++; a < argc; a++) { bb_puts(&cmd, " "); bb_shq(&cmd, argv[a]); }
+  bb_printf(&cmd, " >/dev/null 2>%s/err </dev/null", tmp);
+  st = system(cmd.p);
+  free(cmd.p);
+
+  char path[PATH_MAX + 16];
+  snprintf(path, sizeof path, "%s/list", tmp);
+  size_t ln = 0;
+  unsigned char *list = bk_read(path, &ln);
+  BkSg *sg = NULL;
+  int n = 0;
+  for (char *l = (char *)list; l && *l;) {
+    char *nl = strchr(l, '\n');
+    if (nl) *nl = 0;
+    char *f[4] = { l, NULL, NULL, NULL };
+    for (int k = 1; k < 4 && f[k - 1]; k++) { char *t = strchr(f[k - 1], '\t'); if (t) { *t = 0; f[k] = t + 1; } }
+    if (f[3]) {
+      sg = realloc(sg, (size_t)(n + 1) * sizeof *sg);
+      sg[n++] = (BkSg){ f[0], f[1], atoi(f[2]), atoi(f[3]), -1, NULL, {0} };
+    }
+    l = nl ? nl + 1 : l + strlen(l);
+  }
+  snprintf(path, sizeof path, "%s/err", tmp);
+  size_t en = 0;
+  unsigned char *err = bk_read(path, &en);
+  for (char *l = (char *)err; l && *l;) {
+    char *nl = strchr(l, '\n');
+    if (nl) *nl = 0;
+    int i = -1, off = 0;
+    char kind[16];
+    if (sscanf(l, "spinel-bake-%15[a-z] %d %n", kind, &i, &off) == 2 && i >= 0 && i < n && off > 0) {
+      char *what = l + off;
+      if (!strcmp(kind, "time")) sg[i].secs = atof(what);
+      else if (!strcmp(kind, "env") && !sg[i].env) sg[i].env = what;
+      else if (!strcmp(kind, "input")) {
+        char rp[PATH_MAX];
+        const char *p = bk_from_cwd(realpath(what, rp) ? rp : what);
+        if (!sg[i].inputs.p || !strstr(sg[i].inputs.p, p)) { bb_puts(&sg[i].inputs, sg[i].inputs.p ? ", " : ""); bb_puts(&sg[i].inputs, p); }
+      }
+    }
+    l = nl ? nl + 1 : l + strlen(l);
+  }
+  printf("candidates:\n");
+  int none = 1;
+  for (int i = 0; i < n; i++) {
+    if (sg[i].nondef || sg[i].env || sg[i].secs < 0.001) continue;
+    none = 0;
+    printf("  %10.3f ms  %s  %s:%d", sg[i].secs * 1000, sg[i].name, sg[i].file, sg[i].line);
+    if (sg[i].inputs.p) printf("  (reads %s: declare it with --bake-input)", sg[i].inputs.p);
+    printf("\n");
+  }
+  if (none) printf("  (none)\n");
+  printf("not candidates:\n");
+  for (int i = 0; i < n; i++) {
+    if (!(sg[i].nondef || sg[i].env || sg[i].secs < 0.001)) continue;
+    char t[32] = "-";
+    if (sg[i].secs >= 0) snprintf(t, sizeof t, "%.3f ms", sg[i].secs * 1000);
+    printf("  %13s  %s  %s:%d: ", t, sg[i].name, sg[i].file, sg[i].line);
+    if (sg[i].nondef) printf("%s:%d is not a definition; move the constant to a file of definitions only\n", sg[i].file, sg[i].nondef);
+    else if (sg[i].env) printf("reads the build machine: %s\n", sg[i].env);
+    else if (sg[i].secs < 0) printf("not reached\n");
+    else printf("too fast\n");
+  }
+  for (int i = 0; i < n; i++) free(sg[i].inputs.p);
+  free(sg); free(list); free(err);
+  cmd = (BkBuf){0};
+  bb_puts(&cmd, "rm -rf ");
+  bb_shq(&cmd, tmp);
+  if (system(cmd.p) != 0) {}
+  free(cmd.p);
   return 0;
 }

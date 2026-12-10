@@ -1240,6 +1240,7 @@ def manifest_keys_read(table)
   return "default" if table == "features"
   return "libs\npkg_config" if table == "native"
   return "module\nentries" if table == "ext"
+  return "inputs\nallow" if table == "bake"
   return "init\nsources\ncflags\nlibs\ninit_imports\nrequire" if table.start_with?("cext.")
   return "workdir\ncommand\nartifacts\nfeatures\nexclude\npatches" if build_entry_table?(table)
   ""
@@ -1260,7 +1261,7 @@ def warn_unread_manifest_keys(toml)
 end
 
 class Project
-  attr_reader :root, :name, :dep_paths, :allocator
+  attr_reader :root, :name, :dep_paths, :allocator, :bake_inputs
 
   def initialize(root)
     @root = root
@@ -1282,6 +1283,11 @@ class Project
     # being built -- and a process has one allocator, which is not a decision
     # a library makes for its dependents.
     @allocator = toml.get("package", "allocator")
+    # `[bake] inputs` and `allow` (docs/bake.md): the files the constants
+    # marked `# spinel: bake` read at build time, globs from the root, and
+    # the values of the build machine they may read. Newline-packed.
+    @bake_inputs = toml.get_array("bake", "inputs")
+    @bake_allow = toml.get_array("bake", "allow")
     # It reaches the link line as -l<name> and the pkg-config lookup as an
     # argument, both through the shell, so it has to be a library name.
     if @allocator != "" && @allocator != "system" && !library_name?(@allocator)
@@ -1437,6 +1443,8 @@ class Project
     f = "--strict-require"
     @dep_paths.each { |d| f += " -I #{d}" }
     f += " -I #{@root}"
+    @bake_inputs.split("\n").each { |g| f += " " + sh_word("--bake-input=" + File.join(@root, g)) if g != "" }
+    @bake_allow.split("\n").each { |a| f += " " + sh_word("--bake-allow=" + a) if a != "" }
     # Feed .rbs sidecars to the compiler's --rbs seed machinery when the project
     # carries any (issue #1788). `.rbs` participates by extension, so a package's
     # type sidecars pin its public surfaces (e.g. a Router#match that would
@@ -1539,6 +1547,14 @@ end
 def inputs_mtime(prj, tests: true)
   newest = newest_mtime(prj.root, 0, tests ? nil : "test")
   prj.dep_paths.each { |d| newest = newest_mtime(d, newest) }
+  # the inputs of the baked constants: a change of one builds again, and
+  # the build runs stage 0 again (the compiler keys its cache by them)
+  prj.bake_inputs.split("\n").each do |g|
+    next if g == ""
+    Dir.glob(File.join(prj.root, g)).each do |p|
+      newest = File.mtime(p).to_i if File.file?(p) && File.mtime(p).to_i > newest
+    end
+  end
   # Runtime-only changes relink the archives without changing the compiler.
   # Use the same prerequisites we hand external builds through flags --deps.
   toolchain_deps.each do |path|

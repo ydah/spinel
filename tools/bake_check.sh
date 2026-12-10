@@ -38,6 +38,11 @@ if "$SPINEL" static.rb -o "$tmp/st" --bake-mode=marshal 2>"$tmp/err" >/dev/null 
 if grep -q '^spinel: bake: St::LOOSE: not static: the Array is not frozen$' "$tmp/err" &&
    grep -q '^spinel: bake: St::INTS: static, 5 elements$' "$tmp/err"; then ok; else ng "--bake-mode=static"; cat "$tmp/err"; fi
 
+# spinel bake --suggest (A11): the constants worth a mark, and why the
+# others are not (the times vary: out)
+(cd suggest && USER=someone "$SPINEL" bake --suggest app.rb) | sed -E 's/ +[0-9]+\.[0-9]+ ms/ T ms/' >"$tmp/out"
+if cmp -s "$tmp/out" suggest/app.expected; then ok; else ng "bake --suggest"; diff suggest/app.expected "$tmp/out"; fi
+
 # The Marshal reader of the compiler (A6), on the bytes CRuby wrote and on
 # the bytes the runtime of spinel writes: one value, links and a cycle kept.
 if "$SPINEL" marshal/write.rb -o "$tmp/mw" >/dev/null 2>&1 && "$tmp/mw" "$tmp/sp.m"; then ok; else ng "marshal/write.rb"; fi
@@ -56,6 +61,25 @@ printf 'ta\t\343\202\277\n' >>data/kana.tsv
 [ "$(build)" = 0 ] && ok || ng "a changed input runs stage 0 again"
 rm -rf data
 [ "$("$tmp/kana" | tail -1)" = 4 ] && ok || ng "a baked program runs with its data gone"
+
+# spin reads `[bake] inputs` of spin.toml (A9.3): an unchanged input builds
+# nothing, a changed one builds again and runs stage 0 again.
+bindir=$(cd "$(dirname "$SPINEL")" && pwd)
+[ -x "$bindir/spin" ] || bindir=$bindir/bin
+if [ -x "$bindir/spin" ]; then
+  mkdir -p "$tmp/sp/bin" "$tmp/sp/lib" "$tmp/sp/data"
+  cp lib/kana.rb "$tmp/sp/lib/"
+  printf 'a\t\343\201\202\n' >"$tmp/sp/data/kana.tsv"
+  printf '[package]\nname = "kanademo"\n\n[bake]\ninputs = ["data/*.tsv"]\n' >"$tmp/sp/spin.toml"
+  printf 'require_relative "../lib/kana"\np Kana::TABLE.size\n' >"$tmp/sp/bin/kana.rb"
+  spin() { (cd "$tmp/sp" && PATH="$bindir:$PATH" "$bindir/spin" build 2>&1); }
+  spin >/dev/null
+  [ "$("$tmp/sp/build/bin/kana")" = 1 ] && ok || ng "spin build of a baked constant"
+  spin | grep -q 'up to date' && ok || ng "spin build with the inputs unchanged builds again"
+  printf 'i\t\343\201\204\n' >>"$tmp/sp/data/kana.tsv"
+  spin >/dev/null
+  [ "$("$tmp/sp/build/bin/kana")" = 2 ] && ok || ng "spin build after a change of an input keeps the old value"
+fi
 
 echo "bake-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]
