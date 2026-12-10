@@ -152,7 +152,7 @@ module Fluxpinel
         kernel = nil
         if native
           kernel_c = File.join(@work, "kernel.c")
-          step("spinel compiles #{native}") { spinel(source, kernel_c, settings.main, flags) }
+          step("spinel compiles #{native}") { spinel(source, kernel_c, settings, flags) }
           kernel = File.read(kernel_c)
           File.write(File.join(@work, "kernel_defines.h"), defines_of(kernel))
           sources = sources_of(kernel)
@@ -193,7 +193,7 @@ module Fluxpinel
         File.write(File.join(@out, "built"),
                    Record.text(stamp: @kit.stamp, native_root: settings.native_root, main: settings.main,
                                flags: flags.text, started: started, seconds: format("%.1f", took),
-                               sources: [File.realpath(settings.path), *sources]))
+                               sources: [File.realpath(settings.path), *sources, *rbs_files(settings)]))
         say "built #{["#{OUT}/fluxpinel", *made.map { |name| "#{OUT}/#{BIN}/#{name}" }].join(', ')} in #{seconds(took)}"
       end
 
@@ -269,11 +269,24 @@ module Fluxpinel
         @kit.cflags.split.include?("-DSP_THREADS")
       end
 
-      def spinel(source, kernel_c, main, flags)
+      def spinel(source, kernel_c, settings, flags)
         args = [@kit.spinel, source, "-c", "-o", kernel_c, "--force", "--int-overflow", @kit.overflow,
                 "-I", @kit.kernel, "--ext-init", "fx_kernel_init", "--ext-class", "all"]
-        args.push("--ext-entry", main) if main
+        args.push("--ext-entry", settings.main) if settings.main
+        args.push("--rbs", rbs_dir(settings)) if settings.rbs
         sh(args.shelljoin + " " + flags.text)
+      end
+
+      # The directory of the RBS files (rbs of [fluxpinel]), which spinel
+      # trusts with no check (docs/rbs-extract.md of spinel).
+      def rbs_dir(settings)
+        dir = File.expand_path(settings.rbs, @root)
+        raise Failure, "#{settings.path}: rbs names #{settings.rbs}, which is not a directory" unless File.directory?(dir)
+        dir
+      end
+
+      def rbs_files(settings)
+        settings.rbs ? Dir.glob(File.join(rbs_dir(settings), "**", "*.rbs")).sort : []
       end
 
       # a tool of the kit, which this interpreter runs
