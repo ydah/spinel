@@ -28319,7 +28319,8 @@ char *codegen_program(const NodeTable *nt) {
          runtime's (lib/sp_unit.h) */
       buf_puts(body, "    { sp_UnitHooks _uh;\n");
       if (g_emit_sym_rt) buf_printf(body, "    %s_bind_syms(); %s_fix_syms();\n", g_unit_name, g_unit_name);
-      buf_puts(body, "    sp_unit_save(&_uh);\n#ifndef SP_GC_NONE\n    sp_gc_install_tu_hooks();\n#endif\n");
+      buf_puts(body, "    sp_unit_save(&_uh);\n#ifndef SP_GC_NONE\n    sp_gc_install_tu_hooks();\n#endif\n"
+                     "#if !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES)\n    sp_json_install_hooks();\n#endif\n");
       if (g_re_init_needed) buf_puts(body, "    sp_tu_init();\n");
       buf_printf(body, "    sp_unit_join(&%s_unit, &_uh); }\n", g_unit_name);
     }
