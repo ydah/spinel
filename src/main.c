@@ -2207,8 +2207,13 @@ int main(int argc, char **argv) {
   /* `# spinel: bake`: compute the marked constants (src/bake.c) */
   if (g_bake_stage0 && bake_stage0_refusals(nt)) { nt_free(nt); return 1; }
   if (g_bake_suggest && bake_suggest_write_list()) { nt_free(nt); return 1; }
-  if (!g_bake_suggest && !o.emit_rbs && !o.emit_types && !o.emit_symbol_map &&
-      bake_stage0(argv[0], o.source, o.int_overflow, o.cc_cmd)) { nt_free(nt); return 1; }
+  /* (stage 0 runs here: for a board or wasm, the host's compiler builds it) */
+  if (!g_bake_suggest && !o.emit_rbs && !o.emit_types && !o.emit_symbol_map && g_nbake &&
+      bake_stage0(argv[0], o.source, o.int_overflow,
+                  o.target_wasi || (!sp_streq(o.cc_cmd, "cc") && probe_newlib(o.cc_cmd)) ? "cc" : o.cc_cmd)) {
+    nt_free(nt);
+    return 1;
+  }
 
   /* the CRuby shim's feature name (Init_<feature>, the require name) derives
      from the output basename; codegen needs it while generating the shim */
