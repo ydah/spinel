@@ -420,8 +420,6 @@ int bake_stage0(const char *argv0, const char *source, const char *int_overflow,
     snprintf(path, sizeof path, "%s/%d.frozen", cache, i);
     bk_write(path, g_bake[i].frozen, strlen(g_bake[i].frozen));
   }
-  for (int i = 0; i < g_nbake; i++)
-    fprintf(stderr, "spinel: bake: %s: %zu bytes\n", g_bake[i].name, g_bake[i].len);
   return 0;
 }
 

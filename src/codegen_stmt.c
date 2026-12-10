@@ -20674,6 +20674,85 @@ static int emit_static_const_array(Compiler *c, int v, TyKind t, const char *key
   return 1;
 }
 
+/* B4: can baked value v be a static object (emit_static_array) for a
+   constant of kind t? It must be frozen, and so each element: an Array of
+   Integers, of Floats, or of Strings in UTF-8. NULL when it can; else why
+   not, in `why` */
+static const char *bake_static_refusal(Mv v, TyKind t, char *why, size_t n) {
+  MvKind want = t == TY_INT_ARRAY ? MV_INT : t == TY_FLOAT_ARRAY ? MV_FLOAT : t == TY_STR_ARRAY ? MV_STR : MV_UNDEF;
+  if (v.k != MV_ARR || want == MV_UNDEF) return "the value is not an Array of Integers, Floats or Strings";
+  if (!v.frozen) return "the Array is not frozen";
+  if (v.n == 0) return "the Array is empty";
+  for (int i = 0; i < v.n; i++) {
+    Mv e = v.a[i];
+    if (e.k != want) { snprintf(why, n, "element %d is of another class than the others", i); return why; }
+    if (want == MV_STR && !e.frozen) { snprintf(why, n, "element %d (a String) is not frozen", i); return why; }
+    if (want == MV_STR && e.i != 0) { snprintf(why, n, "element %d (a String) is not in UTF-8", i); return why; }
+  }
+  return NULL;
+}
+/* the C text of a Float: one that reads back as the same double */
+static void emit_float_c(double f, Buf *b) {
+  if (f != f) buf_puts(b, "__builtin_nan(\"\")");
+  else if (f > 1e308 * 10) buf_puts(b, "__builtin_inf()");
+  else if (f < -1e308 * 10) buf_puts(b, "(-__builtin_inf())");
+  else {
+    char t[40];
+    snprintf(t, sizeof t, "%.17g", f);
+    buf_puts(b, t);
+    if (!strpbrk(t, ".en")) buf_puts(b, ".0");
+  }
+}
+static void emit_baked_static(Mv v, TyKind t, const char *key, Buf *b, int indent) {
+  char **el = sp_xcalloc((size_t)v.n, sizeof *el);
+  for (int i = 0; i < v.n; i++) {
+    Buf e = {0};
+    if (t == TY_INT_ARRAY) emit_int_lit(&e, v.a[i].i);
+    else if (t == TY_FLOAT_ARRAY) emit_float_c(v.a[i].f, &e);
+    else emit_static_str_handle(v.a[i].s, v.a[i].slen, &e);
+    el[i] = e.p;
+  }
+  emit_static_array(t, el, v.n, key, b, indent);
+  for (int i = 0; i < v.n; i++) free(el[i]);
+  free(el);
+}
+/* B7: a baked Hash of Strings to Integers, built straight from its keys
+   and values: no Marshal.load of a general Hash and no copy. The keys lie
+   in one static text, each key's length in _bl, the values in _bi. */
+static int emit_baked_str_int_hash(Mv v, const char *key, Buf *b, int indent) {
+  for (int i = 0; i < v.n; i++)
+    if (v.a[2 * i].k != MV_STR || v.a[2 * i + 1].k != MV_INT) return 0;
+  emit_indent(b, indent);
+  buf_puts(b, "{\n");
+  emit_indent(b, indent + 1);
+  buf_puts(b, "static const char _bk[] = \"");
+  for (int i = 0; i < v.n; i++) emit_c_escaped_n(b, v.a[2 * i].s, v.a[2 * i].slen);
+  buf_puts(b, "\";\n");
+  emit_indent(b, indent + 1);
+  buf_puts(b, "static const uint32_t _bl[] = {");
+  for (int i = 0; i < v.n; i++) buf_printf(b, "%s%zu", i ? "," : "", v.a[2 * i].slen);
+  buf_puts(b, "};\n");
+  emit_indent(b, indent + 1);
+  buf_puts(b, "static const unsigned char _bb[] = {");
+  for (int i = 0; i < v.n; i++) buf_printf(b, "%s%d", i ? "," : "", v.a[2 * i].i == 1);
+  buf_puts(b, "};\n");
+  emit_indent(b, indent + 1);
+  buf_puts(b, "static const sp_int _bi[] = {");
+  for (int i = 0; i < v.n; i++) { if (i) buf_puts(b, ","); emit_int_lit(b, v.a[2 * i + 1].i); }
+  buf_puts(b, "};\n");
+  emit_indent(b, indent + 1);
+  /* (the constant holds the Hash while the keys are made: a root) */
+  buf_printf(b, "cst_%s = sp_StrIntHash_new_cap(%d);\n", key, v.n);
+  emit_indent(b, indent + 1);
+  buf_printf(b, "const char *_p = _bk;\n");
+  emit_indent(b, indent + 1);
+  buf_printf(b, "for (sp_int _i = 0; _i < %d; _p += _bl[_i], _i++) "
+                "sp_StrIntHash_set(cst_%s, sp_hash_key_from_bytes(_p, _bl[_i], _bb[_i]), _bi[_i]);\n", v.n, key);
+  emit_indent(b, indent);
+  buf_puts(b, "}\n");
+  return 1;
+}
+
 /* A constant marked `# spinel: bake` (bake.h): its value is the Marshal
    bytes stage 0 wrote, loaded where the value's code stood, which does not
    run. The load answers a general Array or Hash; the constant's kind is
@@ -20685,6 +20764,38 @@ static int emit_baked_const(Compiler *c, int id, LocalVar *lv, const char *key, 
                                   (int)nt_int(nt, id, "node_line", 0));
   if (!bc) return 0;
   TyKind t = h->r.as_ty;
+  /* the value, read back (A6): a static object for a frozen Array (B4),
+     a Hash of Strings to Integers built straight (B7) */
+  Mv mv;
+  char *err = NULL, why[128];
+  int have = bake_marshal_read(bc->data, bc->len, bc->frozen, &mv, &err);
+  const char *no = have ? bake_static_refusal(mv, t, why, sizeof why) : (err ? err : "the bytes are unreadable");
+  if (g_bake_mode != BAKE_MARSHAL && !no) {
+    fprintf(stderr, "spinel: bake: %s: static, %d elements\n", bc->name, mv.n);
+    emit_baked_static(mv, t, key, b, indent);
+    emit_const_flag_set(lv, key, b, indent);
+    emit_const_write_last_value(lv, key, b, indent);
+    return 1;
+  }
+  if (g_bake_mode == BAKE_STATIC)
+    fprintf(stderr, "spinel: bake: %s: not static: %s\n", bc->name, no);
+  if (g_bake_mode != BAKE_MARSHAL && have && t == TY_STR_INT_HASH && mv.k == MV_HASH &&
+      emit_baked_str_int_hash(mv, key, b, indent)) {
+    if (bc->frozen[0] == '1') {
+      Buf ref = {0};
+      buf_printf(&ref, "cst_%s", key);
+      emit_indent(b, indent);
+      buf_puts(b, "sp_poly_freeze(");
+      emit_boxed_text(c, t, ref.p, b);
+      buf_puts(b, ");\n");
+      free(ref.p);
+    }
+    fprintf(stderr, "spinel: bake: %s: Hash of Strings to Integers, %d pairs\n", bc->name, mv.n);
+    emit_const_flag_set(lv, key, b, indent);
+    emit_const_write_last_value(lv, key, b, indent);
+    return 1;
+  }
+  fprintf(stderr, "spinel: bake: %s: marshal, %zu bytes\n", bc->name, bc->len);
   const char *conv =
       t == TY_POLY            ? "_bv"
     : t == TY_POLY_ARRAY      ? "((sp_PolyArray *)_bv.v.p)"

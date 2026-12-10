@@ -520,6 +520,8 @@ static void usage(void) {
     "              build time (from the entry's directory); repeatable\n"
     "  --bake-allow=WHAT  Let those constants read ENV:NAME, time or random\n"
     "  --bake-verify  Run stage 0 twice and stop when the values differ\n"
+    "  --bake-mode=MODE  How a baked value is written: marshal (loaded at\n"
+    "              startup), static (a static object), auto (default)\n"
     "  --ext-init NAME    Emit a host-callable library: NAME() replaces main\n"
     "  --ext-entry M.m,.. Export these module methods (with -c; writes a .h contract)\n"
     "  --ext-class C,..   Export the instance methods of these classes (or `all`)\n"
@@ -1213,6 +1215,14 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     /* build-time constant initialization (src/bake.c, docs/bake.md) */
     else if (sp_streq(a, "--bake-stage0"))  { g_bake_stage0 = 1; i++; }
     else if (sp_streq(a, "--bake-verify"))  { g_bake_verify = 1; i++; }
+    else if (!strncmp(a, "--bake-mode=", 12)) {
+      const char *m = a + 12;
+      if (sp_streq(m, "auto")) g_bake_mode = BAKE_AUTO;
+      else if (sp_streq(m, "marshal")) g_bake_mode = BAKE_MARSHAL;
+      else if (sp_streq(m, "static")) g_bake_mode = BAKE_STATIC;
+      else { fprintf(stderr, "spinel: unknown --bake-mode %s (auto, marshal or static)\n", m); *exit_code = 1; return 1; }
+      i++;
+    }
     else if (!strncmp(a, "--bake-allow=", 13) || !strncmp(a, "--bake-input=", 13)) {
       int allow = a[7] == 'a';
       char ***list = allow ? &g_bake_allow : &g_bake_inputs;
