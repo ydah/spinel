@@ -985,6 +985,11 @@ event-hooks-archive: $(SP_RT_MT_EV_LIB)
 event-hooks-test: $(SP_RT_MT_EV_LIB)
 	@sh tools/event_trace_test.sh
 
+# SPINEL_SCHED policies over test/sched_policy/*.rb (tools/sched_policy_test.sh).
+.PHONY: sched-policy-test
+sched-policy-test: $(SP_RT_MT_LIB)
+	@sh tools/sched_policy_test.sh
+
 # ---- The runtime under AddressSanitizer and UndefinedBehaviorSanitizer ----
 # For `make rt-san-check` (tools/rt_san_check.sh), which runs the corpus
 # against it as san-check compiles the corpus with the instrumented

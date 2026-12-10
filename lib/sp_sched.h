@@ -22,6 +22,23 @@
 #include "sp_fiber.h"
 #include "sp_event.h"
 
+/* Scheduling policies (SPINEL_SCHED=NAME[:ARG], docs/thread.md). Under a
+   policy the program runs on one worker with no timeslice. At each switch
+   point the policy chooses one of two (SP_SCHED_YIELD: 1 gives way to
+   another thread), and when the worker picks a thread it chooses one of the
+   n runnable ones (SP_SCHED_PICK). The runtime records the choices:
+   sp_sched_replay() is the record, NULL with no policy. A library registers
+   a policy before main, from a constructor. */
+enum { SP_SCHED_YIELD, SP_SCHED_PICK };
+typedef struct sp_sched_policy {
+  const char *name;
+  void (*init)(const char *arg);   /* ARG, or NULL */
+  int (*choose)(int n, int kind);  /* 0 .. n-1 */
+} sp_sched_policy;
+void sp_sched_register_policy(const sp_sched_policy *p);
+void sp_sched_point(void);
+const char *sp_sched_replay(void);
+
 typedef enum { SP_TH_RUNNABLE, SP_TH_RUNNING, SP_TH_BLOCKED, SP_TH_DEAD } sp_thread_state;
 
 /* A thread's membership in one descriptor's waiter list. idx -1 names the

@@ -1,0 +1,11 @@
+== random:2
+spinel: SPINEL_SCHED=random:2: 1 worker, switching at synchronization points
+spinel: to run this schedule again: SPINEL_SCHED=replay:100101101111111
+test/sched_policy/withdraw.rb:12:in '<main>': overdrawn: -20 (RuntimeError)
+== replay:100101101111111
+spinel: SPINEL_SCHED=replay:100101101111111: 1 worker, switching at synchronization points
+spinel: to run this schedule again: SPINEL_SCHED=replay:100101101111111
+test/sched_policy/withdraw.rb:12:in '<main>': overdrawn: -20 (RuntimeError)
+== random:1
+spinel: SPINEL_SCHED=random:1: 1 worker, switching at synchronization points
+40

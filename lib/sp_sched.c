@@ -121,6 +121,85 @@ void sp_sleep_plain(double seconds, int raise_in_sleep, void (*on_eintr)(void)) 
     if (on_eintr) on_eintr();
   }
 }
+/* ---- scheduling policies (SPINEL_SCHED, docs/thread.md) ----
+ * SPINEL_SCHED=NAME[:ARG] runs the program on one worker, with no timeslice,
+ * and lets a policy decide at each switch point (sp_sched_point) whether the
+ * running thread gives way, and which runnable thread runs next
+ * (sched_pick). Every decision is a choice of one of n, recorded in one
+ * character, so SPINEL_SCHED=replay:STRING makes the same choices again. */
+static const sp_sched_policy *g_sched_ctl = NULL;   /* NULL: the scheduler is free */
+static const sp_sched_policy *g_policies[8];
+static int g_npolicies = 0;
+static const char *g_replay = NULL;   /* replay: the choices left to make */
+static char *g_sched_log = NULL;      /* the choices made, as a replay string */
+static size_t g_sched_log_len = 0, g_sched_log_cap = 0;
+static const char g_sched_digits[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+#define SP_SCHED_MAXN 62
+#define SP_SCHED_SLICE 1024   /* safepoint polls between two switch points in a loop */
+static unsigned long g_sched_polls = 0;
+void sp_sched_register_policy(const sp_sched_policy *p) {
+  if (g_npolicies < (int)(sizeof g_policies / sizeof *g_policies)) g_policies[g_npolicies++] = p;
+}
+/* random:SEED, xorshift64* */
+static unsigned long long g_sched_rng = 1;
+static void sched_random_init(const char *arg) {
+  g_sched_rng = arg ? strtoull(arg, NULL, 10) : 1;
+  g_sched_rng = g_sched_rng * 0x9E3779B97F4A7C15ULL + 1;
+}
+static int sched_random_choose(int n, int kind) {
+  (void)kind;
+  g_sched_rng ^= g_sched_rng >> 12; g_sched_rng ^= g_sched_rng << 25; g_sched_rng ^= g_sched_rng >> 27;
+  return (int)((g_sched_rng * 0x2545F4914F6CDD1DULL >> 33) % (unsigned long long)n);
+}
+static const sp_sched_policy g_policy_random = { "random", sched_random_init, sched_random_choose };
+/* replay:STRING, the choices a run printed */
+static void sched_replay_init(const char *arg) { g_replay = arg ? arg : ""; }
+static int sched_replay_choose(int n, int kind) {
+  (void)kind;
+  size_t at = g_sched_log_len;
+  const char *d = *g_replay ? strchr(g_sched_digits, *g_replay) : NULL;
+  int c = d ? (int)(d - g_sched_digits) : -1;
+  if (c < 0 || c >= n) {
+    fprintf(stderr, "spinel: SPINEL_SCHED replay diverged at choice %zu (%s of %d)\n", at,
+            *g_replay ? "choice out" : "no choice left", n);
+    exit(70);
+  }
+  g_replay++;
+  return c;
+}
+static const sp_sched_policy g_policy_replay = { "replay", sched_replay_init, sched_replay_choose };
+/* One choice of n (1 < n), made by the policy and recorded. */
+static int sched_choose(int n, int kind) {
+  if (n > SP_SCHED_MAXN) n = SP_SCHED_MAXN;
+  int c = g_sched_ctl->choose(n, kind);
+  if (c < 0 || c >= n) c = 0;
+  if (g_sched_log_len + 2 > g_sched_log_cap) {
+    size_t nc = g_sched_log_cap ? g_sched_log_cap * 2 : 256;
+    char *nb = (char *)realloc(g_sched_log, nc);
+    if (!nb) { fprintf(stderr, "spinel: out of memory for the SPINEL_SCHED log\n"); exit(70); }
+    g_sched_log = nb; g_sched_log_cap = nc;
+  }
+  g_sched_log[g_sched_log_len++] = g_sched_digits[c];
+  g_sched_log[g_sched_log_len] = '\0';
+  return c;
+}
+const char *sp_sched_replay(void) { return g_sched_ctl ? (g_sched_log ? g_sched_log : "") : NULL; }
+/* Read SPINEL_SCHED once, at start-up (sp_sched_init). */
+static void sched_policy_init(void) {
+  const char *e = getenv("SPINEL_SCHED");
+  if (!e || !*e) return;
+  sp_sched_register_policy(&g_policy_random);
+  sp_sched_register_policy(&g_policy_replay);
+  const char *colon = strchr(e, ':');
+  size_t len = colon ? (size_t)(colon - e) : strlen(e);
+  for (int i = 0; i < g_npolicies; i++)
+    if (strlen(g_policies[i]->name) == len && !strncmp(g_policies[i]->name, e, len)) { g_sched_ctl = g_policies[i]; break; }
+  if (!g_sched_ctl) { fprintf(stderr, "spinel: SPINEL_SCHED: no policy named %.*s\n", (int)len, e); exit(70); }
+  if (g_sched_ctl->init) g_sched_ctl->init(colon ? colon + 1 : NULL);
+  SP_SAFEPOINT_SET(1);   /* every loop polls (sp_safepoint) */
+  fprintf(stderr, "spinel: SPINEL_SCHED=%s: 1 worker, switching at synchronization points\n", e);
+}
+
 #ifdef SP_EVENT_HOOKS
 /* The hooks' defaults (sp_event.h): a tool's own definitions replace them. */
 #define SP_HOOK_WEAK __attribute__((weak))
@@ -661,7 +740,7 @@ static inline double wslot_since(int w) {
   double t; memcpy(&t, &b, sizeof t); return t;
 }
 static void sp_recompute_safepoint_flag(void) {   /* PRE: g_sched_lock held */
-  SP_SAFEPOINT_SET(g_stw_active || g_npreempt > 0);
+  SP_SAFEPOINT_SET(g_stw_active || g_npreempt > 0 || g_sched_ctl);
 }
 /* Ask r, running on worker w, to yield at its next safepoint poll: at the end
    of its timeslice (the monitor) or for a woken thread (SPINEL_WAKE_PREEMPT).
@@ -672,6 +751,7 @@ static void sp_recompute_safepoint_flag(void) {   /* PRE: g_sched_lock held */
    thread that had stopped kept the safepoint flag up, every thread's polls on
    the scheduler lock, until that thread ran again. PRE: g_sched_lock held. */
 static void sched_preempt(int w, sp_thread *r) {
+  if (g_sched_ctl) return;   /* a policy decides every switch */
   if (SP_ATOMIC_LOAD(&r->preempt_request, __ATOMIC_ACQUIRE)) return;
   SP_ATOMIC_STORE(&r->preempt_request, 1, __ATOMIC_SEQ_CST);
   if (SP_ATOMIC_LOAD(&g_wslot[w].cur, __ATOMIC_SEQ_CST) != r) {
@@ -1073,6 +1153,9 @@ void sp_safepoint(void) {
   if (g_stw_active) sp_stw_park_locked();
   sp_safepoint_preempt();
   SCHED_UNLOCK();
+  /* Under a policy every poll comes here, and every SP_SCHED_SLICE-th is a
+     switch point: a thread that waits in a loop lets the others run. */
+  if (g_sched_ctl && ++g_sched_polls % SP_SCHED_SLICE == 0) sp_sched_point();
 #endif
 }
 
@@ -2098,8 +2181,29 @@ static sp_thread *sched_steal(int wid, int take) {
   return NULL;
 }
 #endif
+/* Under a policy: move the thread it chooses to the front of q. PRE: q's lock. */
+static void sched_policy_front(sp_runq *q) {
+  int n = 0;
+  for (sp_thread *t = q->head; t; t = t->rq_next) n++;
+  if (n < 2) return;
+  int k = sched_choose(n, SP_SCHED_PICK);
+  if (k == 0) return;
+  sp_thread *prev = q->head;
+  for (int i = 1; i < k; i++) prev = prev->rq_next;
+  sp_thread *t = prev->rq_next;
+  prev->rq_next = t->rq_next;
+  if (q->tail == t) q->tail = prev;
+  t->rq_next = q->head;
+  SP_ATOMIC_STORE(&q->head, t, __ATOMIC_RELAXED);
+}
 static sp_thread *sched_pick(int wid) {
   sp_thread *t;
+  if (g_sched_ctl) {
+    RQ_LOCK(wid); sched_policy_front(&g_lrq[wid]); t = runq_pop(&g_lrq[wid]); RQ_UNLOCK(wid);
+    if (t) return t;
+    sched_policy_front(&g_grq);
+    return runq_pop(&g_grq);
+  }
 #ifdef SP_THREADS
   /* the global queue holds unstarted threads: place each on its home first */
   while ((t = g_grq.head) != NULL && t->home_wid < 0) {
@@ -2511,6 +2615,7 @@ static void sp_sched_end_check(void) {
 extern void (*sp_exc_kill_threads_fn)(void);
 static void sched_exit_kill_all(void);
 static void sched_exit_kill_on_exit(void) {
+  if (g_sched_ctl) fprintf(stderr, "spinel: to run this schedule again: SPINEL_SCHED=replay:%s\n", sp_sched_replay());
   if (g_current != &g_main_thread || g_sched_held) return;
   SCHED_LOCK();
   sched_exit_kill_all();
@@ -2532,6 +2637,7 @@ void sp_sched_init(void) {
   g_main_thread.name = sp_box_nil();
   g_current = &g_main_thread;
   sp_exc_kill_threads_fn = sched_exit_kill_on_exit;
+  sched_policy_init();
   g_prev_globals_hook = sp_gc_mark_globals_hook;
   sp_gc_mark_globals_hook = sp_sched_globals_mark;
 #ifdef SP_THREADS
@@ -3650,7 +3756,10 @@ static void sp_sig_run_if_pending_fn(void) { sp_sig_run_if_pending(); }
    front of the literal for a String header that is not there */
 static sp_thread *thread_spawn(sp_Fiber *f, sp_RbVal arg, int internal, const char *file, sp_int line);
 sp_thread *sp_Thread_spawn_fiber_at(sp_Fiber *f, sp_RbVal arg, const char *file, sp_int line) {SP_GC_ROOT_RBVAL(arg);SP_GC_ROOT(f);
-  return thread_spawn(f, arg, 0, file, line);
+  sp_thread *t = thread_spawn(f, arg, 0, file, line);
+  SP_GC_ROOT(t);
+  sp_sched_point();
+  return t;
 }
 /* `internal` marks the runtime's own thread. It is set before the thread
    goes on a run queue, so the worker that runs the thread first reads it. */
@@ -3709,7 +3818,12 @@ static sp_thread *thread_spawn(sp_Fiber *f, sp_RbVal arg, int internal, const ch
   SCHED_UNLOCK();
   return t;
 }
-sp_thread *sp_Thread_spawn_fiber(sp_Fiber *f, sp_RbVal arg) { return thread_spawn(f, arg, 0, NULL, 0); }
+sp_thread *sp_Thread_spawn_fiber(sp_Fiber *f, sp_RbVal arg) {
+  sp_thread *t = thread_spawn(f, arg, 0, NULL, 0);
+  SP_GC_ROOT(t);
+  sp_sched_point();
+  return t;
+}
 sp_thread *sp_Thread_spawn_internal(sp_Fiber *f) { return thread_spawn(f, sp_box_nil(), 1, NULL, 0); }
 
 /* Joining the current thread can never finish. Reject it before attempting to
@@ -3728,6 +3842,7 @@ static void sp_thread_check_join_target(sp_thread *t) {
    would mark a running main runnable. */
 static void sp_thread_await(sp_thread *t) {
   sp_thread_check_join_target(t);
+  sp_sched_point();
   if (SP_TH_STATE(t) == SP_TH_DEAD) return;
   sp_thread *self = g_current;
   wl_lock(&t->join_wl);
@@ -3878,6 +3993,17 @@ void sp_Thread_pass(void) {
     sp_sched_switch_out();
     sp_fiber_fire_inject_at_check();   /* a #kill/#raise delivered while paused */
   }
+}
+
+/* A switch point: under a policy, the running thread may give way here. A
+   thread other than main gives way to main too, which runs it from a
+   Thread.pass or a wait of its own and is in no run queue. */
+void sp_sched_point(void) {
+  if (!g_sched_ctl || g_sched_held) return;
+  int n, nrun;
+  counts_approx(&n, &nrun);
+  (void)nrun;
+  if ((n > 0 || g_current != &g_main_thread) && sched_choose(2, SP_SCHED_YIELD)) sp_Thread_pass();
 }
 
 sp_thread *sp_Thread_current(void) { return g_current; }
@@ -4084,6 +4210,7 @@ static int sp_available_cpus(void) {
 
 /* The configured worker limit, or the detected CPU count by default. */
 static int sp_worker_count(void) {
+  if (g_sched_ctl) return 1;
   const char *e = getenv("SPINEL_WORKERS");
   int n;
   if (e && *e) { n = atoi(e); if (n < 1) n = 1; }
@@ -4187,7 +4314,7 @@ static void *sp_sysmon_main(void *arg) {
           SP_TH_STATE(&g_main_thread) == SP_TH_RUNNING) {
         busy = 1; last_busy = now;
         if (main_since == 0.0) main_since = now;
-        else if (now - main_since >= SP_PREEMPT_QUANTUM &&
+        else if (now - main_since >= SP_PREEMPT_QUANTUM && !g_sched_ctl &&
                  !SP_ATOMIC_LOAD(&g_main_thread.preempt_request, __ATOMIC_ACQUIRE)) {
           SP_ATOMIC_STORE(&g_main_thread.preempt_request, 1, __ATOMIC_SEQ_CST);
           g_npreempt++;
@@ -5078,7 +5205,7 @@ static int sp_sched_start_workers(void) {
      where main runs every green thread and the monitor asks it for their
      slices (sp_safepoint_preempt). The autodetect, with the variable unset,
      stays one helper per core beside main. */
-  { const char *e = getenv("SPINEL_WORKERS"); if (e && *e) g_worker_cap--; }
+  { const char *e = getenv("SPINEL_WORKERS"); if ((e && *e) || g_sched_ctl) g_worker_cap--; }   /* a policy runs on main alone */
   /* main is worker 0 and the last slot belongs to the sweeper threads */
   if (g_worker_cap > SP_MAX_WORKERS - 2) g_worker_cap = SP_MAX_WORKERS - 2;
   /* Install the preemption signal handler before any worker can be targeted.
@@ -5736,6 +5863,7 @@ static int sp_queue_push_impl(sp_queue *q, sp_RbVal v, int non_block,
      thread's saved roots only cover the shadow stack. */
   SP_GC_ROOT_RBVAL(v);
   SP_GC_ROOT(q);
+  sp_sched_point();
   /* A negative timeout is already expired (CRuby): no ArgumentError. */
   double deadline = timed ? sp_monotonic_now() + seconds : 0.0;
   wl_lock(&q->wl);
@@ -5828,6 +5956,7 @@ sp_RbVal sp_Queue_pop(sp_queue *q) {
   /* Block until an element is available. A closed, drained queue returns nil
      rather than blocking forever (CRuby behaviour). */
   SP_GC_ROOT(q);
+  sp_sched_point();
   wl_lock(&q->wl);
   while (q->len == 0) {
     if (q->closed) { wl_unlock(&q->wl); return sp_box_nil(); }
@@ -6026,6 +6155,7 @@ static int sp_mutex_lock_thread(sp_mutex *m);
 void sp_Mutex_lock(sp_mutex *m) {
   if (g_current ? g_current->in_trap : g_trap_depth_main)
     sp_raise_cls("ThreadError", "can't be called from trap context");
+  sp_sched_point();
   sp_mutex_held_reserve(g_current);
   int fresh = sp_mutex_lock_thread(m);
   SP_HOOK(sp_hook_mutex_lock(m));
@@ -6092,6 +6222,7 @@ static int sp_mutex_lock_thread(sp_mutex *m) {
 }
 
 void sp_Mutex_unlock(sp_mutex *m) {
+  sp_sched_point();
   sp_thread *self = g_current;
   SP_HOOK(sp_hook_mutex_unlock(m));
   /* depth is the owner's own field, so reading it as the owner needs no lock;
@@ -6311,6 +6442,7 @@ sp_RbVal sp_CondVar_wait_nb(sp_condvar *cv, sp_mutex *m) {
 }
 
 void sp_CondVar_signal(sp_condvar *cv) {
+  sp_sched_point();
   SP_HOOK(sp_hook_cond_signal(cv));
   wl_lock(&cv->wl);
   sp_thread *t = wl_take_one(&cv->waiters);
@@ -6318,6 +6450,7 @@ void sp_CondVar_signal(sp_condvar *cv) {
   if (t) sched_wake_unlinked(t);
 }
 void sp_CondVar_broadcast(sp_condvar *cv) {
+  sp_sched_point();
   SP_HOOK(sp_hook_cond_signal(cv));
   /* Snapshot the current FIFO waiter count under cv->wl and wake that many in
      allocation-free stack batches (avoiding malloc OOM deadlocks). */

@@ -231,6 +231,7 @@ These are deliberate consequences of real parallelism, listed in
 | variable | effect |
 |---|---|
 | `SPINEL_WORKERS` | number of OS workers; overrides the online-core autodetect (min 1). Read at the first `Thread.new`, so a program can set it itself: `ENV["SPINEL_WORKERS"] = "1"` before spawning caps its own pool, and `... = "1" unless ENV["SPINEL_WORKERS"]` declares a default the environment still overrides |
+| `SPINEL_SCHED` | `random:SEED` runs the program on one worker with no timeslice, and switches threads only at synchronization points, as a seeded random choice decides. A run that an exception ends prints `SPINEL_SCHED=replay:STRING`, which makes the same choices again. See [Reproducible schedules](#reproducible-schedules) |
 | `SPINEL_PREEMPT_SIGNAL` | the signal the monitor uses to preempt a busy worker (default `SIGURG`) |
 | `RUBY_THREAD_TIMESLICE` | the timeslice in milliseconds, as CRuby reads it (default 10; CRuby's is 100). A thread woken onto a worker that runs more CPU-bound threads waits behind their timeslices: a shorter one lets it run sooner, but costs those threads throughput whether anything wakes or not. Read at the first `Thread.new` |
 | `SPINEL_WAKE_PREEMPT` | `1` puts a woken thread at the front of its worker's queue, behind any woken before it, and the thread running there yields to it at its next safepoint, instead of the woken one waiting out the timeslices ahead of it. Off by default: it costs nothing where nothing wakes, but where wakes are frequent the threads it preempts lose throughput. Read at the first `Thread.new` |
@@ -257,6 +258,39 @@ The collector retunes the threshold after each collection in adaptive
 mode. GC stress bypasses worker scaling and retuning. With
 `SPINEL_GC_STATS=1`, the `trigger` field reports the pool-wide budget in
 MB. See [The collector](internals/gc.md) for the counters and phases.
+
+### Reproducible schedules
+
+`SPINEL_SCHED=random:SEED` makes the order of the threads depend only on
+the seed. The program runs on one worker, the monitor does not preempt a
+thread, and a thread gives way only at a switch point: `Thread.new`,
+`Thread#join` and `#value`, `Mutex#lock` and `#unlock`, `Queue#push` and
+`#pop`, `ConditionVariable#signal` and `#broadcast`, and `Thread.pass`. At
+each one a random choice decides whether the thread gives way, and another
+which runnable thread runs next. The same seed makes the same choices, so
+the run prints the same output.
+
+A run that an exception ends prints the choices it made:
+
+```
+spinel: to run this schedule again: SPINEL_SCHED=replay:100101101111111
+```
+
+`SPINEL_SCHED=replay:STRING` makes those choices again. When the program
+asks for a choice the string does not hold, as a changed program does, the
+run stops with exit status 70 and names the position.
+
+`tools/sched_seeds.sh` runs threaded tests with a range of seeds and prints
+the replay string of each failure.
+
+Two things are not reproduced. A wait for a socket, a pipe, a file or a
+child process takes as long as the outside world does. `sleep` and a wait
+with a timeout use the real clock, so the choices around them can differ
+from run to run.
+
+A library can add a policy: it calls `sp_sched_register_policy`
+(`lib/sp_sched.h`) from a constructor, and `SPINEL_SCHED=NAME:ARG` selects
+it.
 
 ### A note on allocation-heavy threads
 

@@ -1,0 +1,9 @@
+== random:1
+spinel: SPINEL_SCHED=random:1: 1 worker, switching at synchronization points
+2.0 2.1 2.2 1.0 1.1 1.2 0.0 3.0 3.1 0.1 0.2 3.2
+== random:2
+spinel: SPINEL_SCHED=random:2: 1 worker, switching at synchronization points
+0.0 0.1 2.0 1.0 2.1 0.2 2.2 1.1 1.2 3.0 3.1 3.2
+== random:3
+spinel: SPINEL_SCHED=random:3: 1 worker, switching at synchronization points
+0.0 0.1 0.2 1.0 1.1 2.0 1.2 3.0 3.1 3.2 2.1 2.2
