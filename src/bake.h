@@ -31,6 +31,9 @@ extern int g_bake_stage0;
 extern char **g_bake_allow, **g_bake_inputs;
 extern int g_bake_nallow, g_bake_ninputs;
 extern int g_bake_verify;
+/* --bake-mode: how codegen writes a baked value (docs/bake.md) */
+enum { BAKE_AUTO, BAKE_MARSHAL, BAKE_STATIC };
+extern int g_bake_mode;
 
 /* (parser) record the marks of a parsed file of the program; 0 after an
    error it reported. parser and root are Prism's. */

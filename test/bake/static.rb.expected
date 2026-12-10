@@ -1,0 +1,26 @@
+[1, 4, 9, 16, 25]
+[1.0, 3.0, -4.5]
+["bb", "aa", "cc"]
+true
+true
+true
+[true, true, true]
+55
+3.0
+["aa", "bb", "cc"]
+INTS <<: FrozenError
+FLOATS []=: FrozenError
+NAMES <<: FrozenError
+NAMES[0] <<: FrozenError
+[1, 2, 3, 4]
+false
+{"x" => 0, "y" => 1, "z" => 2}
+true
+1
+[true, true, true]
+WORDS []=: FrozenError
+{"k" => 1, "j" => 2}
+false
+[1, 4, 9, 16, 25]
+["bb", "aa", "cc"]
+3

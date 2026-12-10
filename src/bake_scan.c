@@ -17,6 +17,7 @@ int g_bake_stage0;
 char **g_bake_allow, **g_bake_inputs;
 int g_bake_nallow, g_bake_ninputs;
 int g_bake_verify;
+int g_bake_mode;
 
 static int bk_line(const pm_parser_t *p, const uint8_t *at) {
   return (int)pm_newline_list_line_column(&p->newline_list, at, p->start_line).line;
@@ -134,7 +135,7 @@ int sp_bake_scan(const void *parser, const void *root, const char *path, const c
        c = (const pm_comment_t *)c->node.next) {
     if (c->type != PM_COMMENT_INLINE || !bk_is_mark(c->location.start, c->location.end)) continue;
     int line = bk_line(p, c->location.start) + 1;
-    const pm_node_list_t *top = bk_stmts(((const pm_program_node_t *)root)->statements);
+    const pm_node_list_t *top = bk_stmts((const pm_node_t *)((const pm_program_node_t *)root)->statements);
     char name[1024] = "";
     int found = 0;
     const pm_node_t *bad = bk_walk(p, top, "", line, name, sizeof name, &found);

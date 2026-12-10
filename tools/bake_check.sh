@@ -30,6 +30,14 @@ for t in *.rb; do
   rm -f "$tmp/bin"
 done
 
+# --bake-mode (B5): marshal writes no static object and gives the same
+# output; static says why a value cannot be one.
+if "$SPINEL" static.rb -o "$tmp/st" --bake-mode=marshal 2>"$tmp/err" >/dev/null && ! grep -q ': static,' "$tmp/err" &&
+   "$tmp/st" | cmp -s - static.rb.expected; then ok; else ng "--bake-mode=marshal"; fi
+"$SPINEL" static.rb -o "$tmp/st" --bake-mode=static 2>"$tmp/err" >/dev/null
+if grep -q '^spinel: bake: St::LOOSE: not static: the Array is not frozen$' "$tmp/err" &&
+   grep -q '^spinel: bake: St::INTS: static, 5 elements$' "$tmp/err"; then ok; else ng "--bake-mode=static"; cat "$tmp/err"; fi
+
 # The Marshal reader of the compiler (A6), on the bytes CRuby wrote and on
 # the bytes the runtime of spinel writes: one value, links and a cycle kept.
 if "$SPINEL" marshal/write.rb -o "$tmp/mw" >/dev/null 2>&1 && "$tmp/mw" "$tmp/sp.m"; then ok; else ng "marshal/write.rb"; fi
