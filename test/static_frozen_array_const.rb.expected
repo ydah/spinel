@@ -1,0 +1,58 @@
+[5, -3, 12, 0, 7]
+[2.5, -1.0, 0.25]
+["pear", "apple", "fig"]
+true
+true
+true
+21
+-3
+12
+[-3, 0, 5, 7, 12]
+[7, 0, 12, -3, 5]
+5
+[0, 7]
+true
+3
+[10, -6, 24, 0, 14]
+[5, 12, 7]
+7
+[-3, 12]
+227
+[[5, -3], [12, 0], [7]]
+1.75
+[-1.0, 0.25, 2.5]
+2.5
+[5.0, -2.0, 0.5]
+["apple", "fig", "pear"]
+"pear-apple-fig"
+["PEAR", "APPLE", "FIG"]
+true
+1
+true
+true
+false
+[5, -3, 12, 0, 7, 1]
+[5, -3, 12, 0, 7]
+["kiwi", "apple", "fig"]
+["pear", "apple", "fig"]
+<<: FrozenError
+[]=: FrozenError
+sort!: FrozenError
+map!: FrozenError
+pop: FrozenError
+shift: FrozenError
+unshift: FrozenError
+clear: FrozenError
+fill: FrozenError
+reverse!: FrozenError
+concat: FrozenError
+delete: FrozenError
+float <<: FrozenError
+float []=: FrozenError
+float sort!: FrozenError
+str <<: FrozenError
+str []=: FrozenError
+str sort!: FrozenError
+[5, -3, 12, 0, 7]
+[2.5, -1.0, 0.25]
+["pear", "apple", "fig"]
