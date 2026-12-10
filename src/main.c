@@ -1218,7 +1218,7 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
       char ***list = allow ? &g_bake_allow : &g_bake_inputs;
       int *n = allow ? &g_bake_nallow : &g_bake_ninputs;
       *list = realloc(*list, (size_t)(*n + 1) * sizeof **list);
-      (*list)[(*n)++] = a + 13;
+      (*list)[(*n)++] = (char *)(a + 13);
       i++;
     }
     else if (sp_streq(a, "--warn-widen"))  { o->warn_widen = 1; i++; }
