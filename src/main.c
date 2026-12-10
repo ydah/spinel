@@ -520,6 +520,8 @@ static void usage(void) {
     "              build time (from the entry's directory); repeatable\n"
     "  --bake-allow=WHAT  Let those constants read ENV:NAME, time or random\n"
     "  --bake-verify  Run stage 0 twice and stop when the values differ\n"
+    "  bake --suggest FILE [OPTS] [-- ARGS]  Run FILE once and list the\n"
+    "              constants worth `# spinel: bake` (docs/bake.md)\n"
     "  --bake-mode=MODE  How a baked value is written: marshal (loaded at\n"
     "              startup), static (a static object), auto (default)\n"
     "  --ext-init NAME    Emit a host-callable library: NAME() replaces main\n"
@@ -1215,6 +1217,7 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     /* build-time constant initialization (src/bake.c, docs/bake.md) */
     else if (sp_streq(a, "--bake-stage0"))  { g_bake_stage0 = 1; i++; }
     else if (sp_streq(a, "--bake-verify"))  { g_bake_verify = 1; i++; }
+    else if (!strncmp(a, "--bake-suggest-build=", 21)) { g_bake_suggest = a + 21; i++; }
     else if (!strncmp(a, "--bake-mode=", 12)) {
       const char *m = a + 12;
       if (sp_streq(m, "auto")) g_bake_mode = BAKE_AUTO;
@@ -2080,6 +2083,7 @@ int main(int argc, char **argv) {
 #if defined(_WIN32)
   SPINEL_PLATFORM_INIT();
 #endif
+  if (argc >= 2 && sp_streq(argv[1], "bake")) return bake_suggest_main(argc, argv);
   if (argc >= 2 && (sp_streq(argv[1], "diff") || sp_streq(argv[1], "bisect")))
     return exec_companion_tool(argv);
   if (argc >= 2 && (sp_streq(argv[1], "run") || sp_streq(argv[1], "irb")))
@@ -2202,7 +2206,8 @@ int main(int argc, char **argv) {
   sp_timing_end(tm_front, "frontend", "");
   /* `# spinel: bake`: compute the marked constants (src/bake.c) */
   if (g_bake_stage0 && bake_stage0_refusals(nt)) { nt_free(nt); return 1; }
-  if (!o.emit_rbs && !o.emit_types && !o.emit_symbol_map &&
+  if (g_bake_suggest && bake_suggest_write_list()) { nt_free(nt); return 1; }
+  if (!g_bake_suggest && !o.emit_rbs && !o.emit_types && !o.emit_symbol_map &&
       bake_stage0(argv[0], o.source, o.int_overflow, o.cc_cmd)) { nt_free(nt); return 1; }
 
   /* the CRuby shim's feature name (Init_<feature>, the require name) derives
@@ -2225,8 +2230,8 @@ int main(int argc, char **argv) {
   nt_free(nt);
   decide_write_log();
   if (!csrc) { fprintf(stderr, "spinel: codegen failed\n"); return 1; }
-  if (g_bake_stage0) {
-    const char *gd = bake_stage0_guards();
+  if (g_bake_stage0 || g_bake_suggest) {
+    const char *gd = g_bake_stage0 ? bake_stage0_guards() : bake_suggest_runtime();
     size_t cl = strlen(csrc), gl = strlen(gd);
     csrc = realloc(csrc, cl + gl + 1);
     if (!csrc) { fprintf(stderr, "spinel: out of memory\n"); return 1; }

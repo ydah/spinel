@@ -1,0 +1,7 @@
+candidates:
+ T ms  Words::INDEX  lib/words.rb:9
+ T ms  Table::ROWS  lib/table.rb:6  (reads data/rows.txt: declare it with --bake-input)
+not candidates:
+ T ms  SMALL  app.rb:4: app.rb:5 is not a definition; move the constant to a file of definitions only
+ T ms  Words::LIMIT  lib/words.rb:8: too fast
+ T ms  Conf::USER  lib/conf.rb:2: reads the build machine: ENV["USER"] is read

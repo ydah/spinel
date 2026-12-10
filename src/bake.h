@@ -49,6 +49,24 @@ const char *bake_stage0_guards(void);
 /* (codegen) the marked constant written at line `line` of file `shown`, or NULL */
 const BakeConst *bake_find(const char *shown, int line);
 
+/* `spinel bake --suggest` (A11): each constant write of the program's
+   files, and the first line of its file that is not a definition (0: none) */
+typedef struct { char *shown; int line; char *name; int nondef; } BakeSgConst;
+extern BakeSgConst *g_bake_sg;
+extern int g_nbake_sg;
+/* --bake-suggest-build=PATH: this compile times each constant write and
+   writes the list of g_bake_sg to PATH (bake.c) */
+extern const char *g_bake_suggest;
+/* (codegen) the index in g_bake_sg of the constant written at line `line`
+   of file `shown`, or -1 */
+int bake_suggest_index(const char *shown, int line);
+/* (driver) write the list; the C the program adds: the timers and the
+   guards, which note what stage 0 would refuse and go on */
+int bake_suggest_write_list(void);
+const char *bake_suggest_runtime(void);
+/* `spinel bake --suggest FILE [OPTIONS] [-- ARGS]` */
+int bake_suggest_main(int argc, char **argv);
+
 /* (codegen) the value of Marshal bytes, with the frozen? flags of stage 0
    (bake.c's walk; NULL: none), into v (bake_marshal.c); 0 and a message in
    *err when the bytes hold what a baked value does not */

@@ -22099,7 +22099,13 @@ static void emit_stmt_node(Compiler *c, int id, Buf *b, int indent) {
     return;
   }
   if (emit_ivar_cvar_write_stmt(c, id, b, indent, nt, ty_k)) return;
-  if (emit_attr_global_const_write_stmt(c, id, b, indent, nt, ty_k)) return;
+  /* `spinel bake --suggest` (A11): a timer around each constant write */
+  int sg = g_bake_suggest && ty_k == NK_ConstantWriteNode
+         ? bake_suggest_index(nt_file_path(nt, (int)nt_int(nt, id, "node_file", -1)), (int)nt_int(nt, id, "node_line", 0)) : -1;
+  if (sg >= 0) { emit_indent(b, indent); buf_printf(b, "{ extern void sp_bk_sg_begin(int); sp_bk_sg_begin(%d); }\n", sg); }
+  int cw = emit_attr_global_const_write_stmt(c, id, b, indent, nt, ty_k);
+  if (sg >= 0) { emit_indent(b, indent); buf_printf(b, "{ extern void sp_bk_sg_end(int); sp_bk_sg_end(%d); }\n", sg); }
+  if (cw) return;
   if (emit_multi_write_stmt(c, id, b, indent, nt, ty_k)) return;
   if (ty_k == NK_SingletonClassNode) {
     /* `class << self` / `class << Const`: the inner `def`s were registered as
