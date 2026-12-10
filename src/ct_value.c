@@ -191,6 +191,8 @@ int mv_eq(Mv a, Mv b) {
   if (a.k != b.k) return 0;
   switch (a.k) {
   case MV_INT: return a.i == b.i;
+  case MV_FLOAT: return a.f == b.f;
+  case MV_BIG: case MV_RANGE: case MV_OBJ: return 0;   /* (not compared here) */
   case MV_STR: case MV_SYM: return a.slen == b.slen && (a.slen == 0 || memcmp(a.s, b.s, a.slen) == 0);
   case MV_ARR:
     if (a.n != b.n) return 0;

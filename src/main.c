@@ -2061,6 +2061,9 @@ static void cleanup_eval_temp(void) {
 }
 
 int main(int argc, char **argv) {
+  /* (the test of the Marshal reader of `# spinel: bake`: tools/bake_check.sh) */
+  if (argc >= 3 && sp_streq(argv[1], "--bake-read-marshal"))
+    return bake_read_marshal_main(argv[2], argc > 3 ? argv[3] : NULL);
 #ifdef SP_WORK_COUNT
   atexit(work_report);
 #endif

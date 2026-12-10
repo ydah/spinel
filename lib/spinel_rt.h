@@ -10046,23 +10046,48 @@ static inline sp_RbVal sp_poly_freeze(sp_RbVal v) {
 /* The frozen? flags a constant marked `# spinel: bake` had in stage 0, put
    back on the value Marshal.load answers (Marshal keeps none): one '1' or
    '0' per object, in the order of a walk -- the object, then an Array's
-   elements, or each pair's key and value of a Hash (src/bake.c). Answers
-   the flags after the value's. */
-static inline const char *sp_marshal_refreeze(sp_RbVal v, const char *f) {
+   elements, or each pair's key and value of a Hash (src/bake.c). An Array
+   or Hash met again (shared, or a cycle) takes no flag and is not walked
+   again: `seen` holds the ones met, open addressing over `cap` slots.
+   Answers the flags after the value's. */
+typedef struct { void **p; size_t n, cap; } sp_bk_seen;
+static inline int sp_bk_seen_add(sp_bk_seen *s, void *k) {
+  if ((s->n + 1) * 2 > s->cap) {
+    sp_bk_seen t = { NULL, 0, s->cap ? s->cap * 2 : 64 };
+    t.p = (void **)calloc(t.cap, sizeof(void *));
+    if (!t.p) sp_oom_die();
+    for (size_t i = 0; i < s->cap; i++) if (s->p[i]) sp_bk_seen_add(&t, s->p[i]);
+    free(s->p);
+    *s = t;
+  }
+  size_t i = ((uintptr_t)k >> 4) * 11400714819323198485ULL % s->cap;
+  for (; s->p[i]; i = (i + 1) % s->cap) if (s->p[i] == k) return 0;
+  s->p[i] = k;
+  s->n++;
+  return 1;
+}
+static inline const char *sp_marshal_refreeze_in(sp_RbVal v, const char *f, sp_bk_seen *seen) {
   if (!*f) return f;
-  int fz = *f++ == '1';
   int k = sp_json_kind_fn ? sp_json_kind_fn(v) : 0;
+  if (k && !sp_bk_seen_add(seen, v.v.p)) return f;
+  int fz = *f++ == '1';
   sp_int n = k ? sp_json_len_fn(v) : 0;
   for (sp_int i = 0; i < n; i++) {
-    if (k == 1) f = sp_marshal_refreeze(sp_json_aref_fn(v, i), f);
+    if (k == 1) f = sp_marshal_refreeze_in(sp_json_aref_fn(v, i), f, seen);
     else {
       sp_RbVal hk, hv;
       sp_json_hpair_fn(v, i, &hk, &hv);
-      f = sp_marshal_refreeze(hk, f);
-      f = sp_marshal_refreeze(hv, f);
+      f = sp_marshal_refreeze_in(hk, f, seen);
+      f = sp_marshal_refreeze_in(hv, f, seen);
     }
   }
   if (fz) sp_poly_freeze(v);
+  return f;
+}
+static inline const char *sp_marshal_refreeze(sp_RbVal v, const char *f) {
+  sp_bk_seen seen = { NULL, 0, 0 };
+  f = sp_marshal_refreeze_in(v, f, &seen);
+  free(seen.p);
   return f;
 }
 static inline sp_bool sp_poly_frozen(sp_RbVal v) {
