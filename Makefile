@@ -4156,3 +4156,8 @@ cext-threads-test: $(SPINEL) lib/libspinel_cext_rt.a lib/libspinel_cext_rt_mt.a
 
 bin/spinel-cext-build: tools/cext-record.rb tools/cext-extconf.rb tools/spin/toml.rb tools/cext/recorder.c tools/cext/recorder.h include/ruby.h lib/libspinel_cext_rt.a lib/libspinel_cext_rt_mt.a
 bin/spin: bin/spinel-cext-build
+
+# BOPF_WRITES_RECV against the mutator name predicates.
+.PHONY: writes-recv-check
+writes-recv-check:
+	@ruby tools/writes_recv_check.rb

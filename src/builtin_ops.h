@@ -451,6 +451,11 @@ typedef struct BuiltinOp {
 #define BOPF_NO_RAISE 67108864u
 /* The call raises nothing whatever its operands, a nil one included (== and !=, nil?, !). */
 #define BOPF_NO_RAISE_NILOK 134217728u
+/* The call may write its receiver: an element, a key, the contents or the
+   length (<<, []=, push, pop, delete, clear, the bang mutators). A reader
+   leaves it off. tools/writes_recv_check.rb checks it against the mutator
+   name predicates. */
+#define BOPF_WRITES_RECV 268435456u
 
 static inline int bop_returns_handle(const BuiltinOp *op) {
   return op && (op->flags & BOPF_RET_HANDLE) != 0;
