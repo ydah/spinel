@@ -228,7 +228,13 @@ static void bk_report_failure(const char *log) {
     fprintf(stderr, "spinel: %.*s:%d: %s%s%.*s\n", colon ? (int)(colon - from) : 0, from, line,
             name ? name : "", name ? ": " : "", (int)(err - msg), msg);
   }
-  else fprintf(stderr, "spinel: stage 0 of `# spinel: bake` failed: %s", t.p);
+  else {
+    /* (a raise of stage 0's own code: its message alone) */
+    const char *eol = strchr(t.p, '\n'), *b0 = strstr(t.p, "bake0.rb:"), *m = strstr(t.p, "': ");
+    if (eol && b0 && b0 < eol && m && m < eol)
+      fprintf(stderr, "spinel: stage 0 of `# spinel: bake` failed: %.*s\n", (int)(eol - m - 3), m + 3);
+    else fprintf(stderr, "spinel: stage 0 of `# spinel: bake` failed: %s", t.p);
+  }
   free(t.p);
 }
 
@@ -272,6 +278,22 @@ int bake_stage0(const char *argv0, const char *source, const char *int_overflow,
     "  end\n"
     "  out\n"
     "end\n");
+  /* A10: stage 0 runs on the build machine; a target whose Integer is 32
+     bits (--target=wasm32-wasi) cannot hold a wider one */
+  if (sp_target_int_bits == 32) {
+    bb_puts(&rb,
+      "def __spinel_bake_fits32(v, name)\n"
+      "  if v.is_a?(Integer)\n"
+      "    raise RangeError, \"#{name} holds #{v}, which does not fit the 32-bit Integer of the target\" if v > 2147483647 || v < -2147483648\n"
+      "  elsif v.is_a?(Array)\n"
+      "    v.each { |e| __spinel_bake_fits32(e, name) }\n"
+      "  elsif v.is_a?(Hash)\n"
+      "    v.each { |k, x| __spinel_bake_fits32(k, name); __spinel_bake_fits32(x, name) }\n"
+      "  end\n"
+      "end\n");
+    for (int i = 0; i < g_nbake; i++)
+      bb_printf(&rb, "__spinel_bake_fits32(%s, \"%s\")\n", g_bake[i].name, g_bake[i].name);
+  }
   for (int i = 0; i < g_nbake; i++) {
     char f[PATH_MAX + 32];
     snprintf(f, sizeof f, "%s/%d.marshal", out, i);

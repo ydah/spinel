@@ -100,6 +100,6 @@ The results are under `$SPINEL_CACHE_DIR/bake` (else
   its text: 58 ms against 21 ms for 100000 words on an Apple M4 Pro. Bake
   a small table, or a value that is slow to compute, not a big dictionary.
 - Stage 0 runs on the build machine. With `--target=wasm32-wasi`, an
-  Integer of the value is not checked against 32 bits yet.
+  Integer of a value that does not fit 32 bits stops the build.
 
 `make bake-test` runs the tests in `test/bake`.
