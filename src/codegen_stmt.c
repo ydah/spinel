@@ -14896,6 +14896,61 @@ void emit_line_directive(Compiler *c, int id, Buf *b) {
   else buf_printf(b, "#line %d \"%s\"\n", ln, path);
 }
 
+/* --instrument=access: each site is a "file:line" of the program; the
+   program passes its index to sp_acc_read / sp_acc_write. */
+static int *g_acc_line, *g_acc_fid, g_acc_n, g_acc_cap;
+int g_acc_done = -1;   /* the call being emitted with its access already written */
+
+int acc_site(Compiler *c, int id) {
+  int ln = (int)nt_int(c->nt, id, "node_line", 0);
+  int fid = (int)nt_int(c->nt, id, "node_file", 0);
+  /* ponytail: a linear search from the newest site; a hash if a program has many thousands */
+  for (int i = g_acc_n - 1; i >= 0; i--)
+    if (g_acc_line[i] == ln && g_acc_fid[i] == fid) return i;
+  if (g_acc_n == g_acc_cap) {
+    g_acc_cap = g_acc_cap ? g_acc_cap * 2 : 64;
+    g_acc_line = realloc(g_acc_line, sizeof *g_acc_line * (size_t)g_acc_cap);
+    g_acc_fid = realloc(g_acc_fid, sizeof *g_acc_fid * (size_t)g_acc_cap);
+  }
+  g_acc_line[g_acc_n] = ln;
+  g_acc_fid[g_acc_n] = fid;
+  return g_acc_n++;
+}
+
+/* A builtin call on an Array or a Hash a variable names: its receiver node,
+   *write set when the call may change it (BOPF_WRITES_RECV). -1 for any other
+   call, and for one whose receiver has a side effect (it is emitted twice). */
+int acc_call_recv(Compiler *c, int id, int *write) {
+  const NodeTable *nt = c->nt;
+  if (!g_opt_instrument_access || id == g_acc_done || nt_kind(nt, id) != NK_CallNode) return -1;
+  int r = nt_ref(nt, id, "receiver");
+  if (r < 0) return -1;
+  NodeKind rk = nt_kind(nt, r);
+  if (rk != NK_LocalVariableReadNode && rk != NK_InstanceVariableReadNode) return -1;
+  TyKind t = repr_of(c, r).as_ty;
+  if (!ty_is_array(t) && !ty_is_hash(t)) return -1;
+  int an = nt_ref(nt, id, "arguments"), argc = 0;
+  if (an >= 0) nt_arr(nt, an, "arguments", &argc);
+  const BuiltinOp *op = bop_find(ty_is_array(t) ? BOP_ANY_ARRAY : BOP_ANY_HASH, nt_str(nt, id, "name"),
+                                 argc, nt_ref(nt, id, "block") >= 0);
+  if (!op) return -1;
+  *write = (op->flags & BOPF_WRITES_RECV) != 0;
+  return r;
+}
+
+/* The site table and the do-nothing definitions a tool's strong ones replace. */
+void emit_acc_sites(Compiler *c, Buf *b) {
+  buf_puts(b, "\n__attribute__((weak)) void sp_acc_read(const void *addr, int site) { (void)addr; (void)site; }\n"
+              "__attribute__((weak)) void sp_acc_write(const void *addr, int site) { (void)addr; (void)site; }\n"
+              "const char *const sp_acc_sites[] = {\n");
+  for (int i = 0; i < g_acc_n; i++) {
+    const char *path = nt_file_path(c->nt, g_acc_fid[i]);
+    if (!path) path = c->nt->source_file;
+    buf_printf(b, "  \"%s:%d\",\n", path && *path ? path : "source.rb", g_acc_line[i]);
+  }
+  buf_printf(b, "  0\n};\nconst int sp_acc_nsites = %d;\n", g_acc_n);
+}
+
 /* Write the position in effect (the last #line emitted) again, for code
    written out of line from where it was generated: an out-of-line dispatch
    function names the call site it was hoisted from, where it would otherwise
@@ -21409,9 +21464,74 @@ static void emit_lambda_body_break(Compiler *c, int id, Buf *b, int indent) {
   else emit_return(c, id, b, indent);
 }
 
+/* --instrument=access: the slot an instance-variable write statement writes,
+   the one emit_ivar_cvar_gvar_expr reads, in *ref. 0 for none (another
+   statement, or a write with no slot), 1 for a plain write, 2 for `||=` or
+   `&&=` (a read, and a write only if the slot changed), 3 for an operator
+   write (a read, then a write). */
+int acc_ivar_ref(Compiler *c, int id, Buf *ref) {
+  NodeKind k = nt_kind(c->nt, id);
+  int kind = k == NK_InstanceVariableWriteNode ? 1 :
+             k == NK_InstanceVariableOrWriteNode || k == NK_InstanceVariableAndWriteNode ? 2 :
+             k == NK_InstanceVariableOperatorWriteNode ? 3 : 0;
+  if (!kind) return 0;
+  const char *nm = nt_str(c->nt, id, "name");
+  HolderRef h;
+  if (!holder_of_node_slot(c, id, &h)) {
+    if (g_self) buf_printf(ref, "%s%siv_%s", g_self, g_self_deref, iv_c(nm + 1));
+  }
+  else if (h.cls_slot) { if (h.idx >= 0) holder_slot_buf(c, &h, ref); }
+  else {
+    int has = 0;
+    for (int j = h.cid; j >= 0 && !has; j = c->classes[j].parent)
+      has = comp_inst_ivar_index(&c->classes[j], nm) >= 0;
+    if (has && g_self) holder_slot_buf(c, &h, ref);
+  }
+  return ref->p ? kind : 0;
+}
+
 void emit_stmt_inner(Compiler *c, int id, Buf *b, int indent) {
+  /* --instrument=access: an instance-variable write's accesses come before
+     it (the statement may be the value of an enclosing statement
+     expression). A `||=` or `&&=` reads before it and writes after it, only
+     when the slot changed. */
+  static int acc_seq;
+  Buf aref; memset(&aref, 0, sizeof aref);
+  int ak = g_opt_instrument_access ? acc_ivar_ref(c, id, &aref) : 0;
+  /* (the value-position form hoisting the write it wraps: already counted) */
+  if (ak == 2 && id == g_acc_done) ak = 0;
+  int aseq = ak == 2 ? ++acc_seq : 0;
+  if (ak == 2) {
+    emit_indent(b, indent);
+    buf_printf(b, "char _acc_o%d[sizeof(%s)]; sp_acc_read((const void *)&(%s), %d); "
+                  "memcpy(_acc_o%d, &(%s), sizeof _acc_o%d);\n",
+               aseq, aref.p, aref.p, acc_site(c, id), aseq, aref.p, aseq);
+  }
+  else if (ak) {
+    int asite = acc_site(c, id);
+    emit_indent(b, indent);
+    if (ak == 3) buf_printf(b, "sp_acc_read((const void *)&(%s), %d); ", aref.p, asite);
+    buf_printf(b, "sp_acc_write((const void *)&(%s), %d);\n", aref.p, asite);
+  }
+  int acc_w, acc_r = acc_call_recv(c, id, &acc_w);
+  int acc_sv = g_acc_done;
+  if (ak) g_acc_done = id;
+  if (acc_r >= 0) {
+    emit_indent(b, indent);
+    buf_printf(b, "%s((const void *)(", acc_w ? "sp_acc_write" : "sp_acc_read");
+    emit_expr(c, acc_r, b);
+    buf_printf(b, "), %d);\n", acc_site(c, id));
+    g_acc_done = id;
+  }
   emit_stmt_node(c, id, b, indent);
+  g_acc_done = acc_sv;
   emit_ivar_write_marks(c, id, b, indent);
+  if (ak == 2) {
+    emit_indent(b, indent);
+    buf_printf(b, "if (memcmp(_acc_o%d, &(%s), sizeof _acc_o%d)) sp_acc_write((const void *)&(%s), %d);\n",
+               aseq, aref.p, aseq, aref.p, acc_site(c, id));
+  }
+  free(aref.p);
 }
 static void emit_stmt_node(Compiler *c, int id, Buf *b, int indent) {
   const NodeTable *nt = c->nt;

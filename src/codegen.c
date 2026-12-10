@@ -27092,6 +27092,7 @@ static void emit_runtime_include(Compiler *c, Buf *b, int blank) {
   if (sp_feature_required("io/console"))
     buf_puts(b, "#define SP_FEATURE_IO_CONSOLE 1\n");
   buf_puts(b, "#include \"spinel_rt.h\"\n");
+  if (g_opt_instrument_access) buf_puts(b, "#include \"sp_access.h\"\n");
   if (blank) buf_puts(b, "\n");
 }
 
@@ -28421,6 +28422,7 @@ char *codegen_program(const NodeTable *nt) {
   }
   emit_regex_section(c, &b);
   emit_program_tail(&b, body, &hooks);
+  if (g_opt_instrument_access) emit_acc_sites(c, &b);
   free(hooks.p);
   free(body->p);
   free(body);

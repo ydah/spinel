@@ -1693,12 +1693,14 @@ NodeTable *sp_parse_snippet_in(const char *src, const SnipFrame *f);
    write, or NULL. */
 typedef struct {
   int debug, line_map, warn_widen, check_stores,
-      defer_refusals, emit_types_keep_c, strict_rbs, warn_verbose;
+      defer_refusals, emit_types_keep_c, strict_rbs, warn_verbose,
+      instrument_access;
   const char *emit_types, *emit_rbs, *emit_symbol_map, *profile_symbol_map,
              *rbs_seed, *eval_path;
 } SpCliOpts;
 extern SpCliOpts g_opt;
 #define g_opt_debug              (g_opt.debug)
+#define g_opt_instrument_access  (g_opt.instrument_access)
 #define g_opt_line_map           (g_opt.line_map)
 #define g_opt_warn_widen         (g_opt.warn_widen)
 #define g_opt_check_stores       (g_opt.check_stores)

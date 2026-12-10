@@ -4161,3 +4161,9 @@ bin/spin: bin/spinel-cext-build
 .PHONY: writes-recv-check
 writes-recv-check:
 	@ruby tools/writes_recv_check.rb
+
+# --instrument=access with the counting demo (tools/access_count.c) over
+# test/instrument_access/*.rb.
+.PHONY: instrument-access-test
+instrument-access-test: $(SP_RT_MT_LIB)
+	@sh tools/access_count_test.sh

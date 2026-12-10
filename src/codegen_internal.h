@@ -1146,6 +1146,12 @@ extern int g_gate_raise;  /* codegen has started: the unresolved-call gate
 /* Emit a `#line` directive for node `id` into `b`, deduped against the last
    one emitted. No-op when g_line_map is off or the node has no line stamp. */
 void emit_line_directive(Compiler *c, int id, Buf *b);
+/* --instrument=access (lib/sp_access.h) */
+int acc_site(Compiler *c, int id);
+int acc_call_recv(Compiler *c, int id, int *write);
+int acc_ivar_ref(Compiler *c, int id, Buf *ref);
+void emit_acc_sites(Compiler *c, Buf *b);
+extern int g_acc_done;
 
 /* Ensure context stack for deferred `return` inside begin..ensure.
    When `return` appears in the body of a begin..ensure block, the return

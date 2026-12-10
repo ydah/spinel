@@ -503,6 +503,8 @@ static void usage(void) {
     "  -S          Print C to stdout\n"
     "  -E          Run the compiled binary; leftover args become its ARGV\n"
     "  -O LEVEL    Optimization level (default: 2)\n"
+    "  --instrument=access  Call sp_acc_read/sp_acc_write before each shared\n"
+    "              access (lib/sp_access.h); implies -g\n"
     "  -g          Add debug info (-g) + #line, leaving -O as-is (at -O2 an inlined\n"
     "              method has no frame in Exception#backtrace; --debug keeps them)\n"
     "  --timing    Report on stderr how long each compile phase took (the\n"
@@ -1201,6 +1203,9 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     else if (!strncmp(a, "-O", 2) && a[2])  { o->opt_level = a + 2; i++; }
     else if (sp_streq(a, "--debug"))       { o->debug = 1; o->opt_level = "0"; o->want_g = 1; i++; }
     else if (sp_streq(a, "-g"))            { o->debug = 1; o->want_g = 1; i++; }
+    /* --instrument=access: a call before each shared memory access (lib/sp_access.h) */
+    else if (sp_streq(a, "--instrument=access")) { g_opt_instrument_access = 1; o->debug = 1; o->want_g = 1; i++; }
+    else if (!strncmp(a, "--instrument=", 13)) { fprintf(stderr, "spinel: unknown --instrument %s (access)\n", a + 13); *exit_code = 1; return 1; }
     else if (sp_streq(a, "--profile"))     { o->profile = 1; o->want_g = 1; i++; }
     else if (sp_streq(a, "--line-map"))    { o->line_map = 1; i++; }
     else if (sp_streq(a, "--no-line-map")) { o->line_map = 0; i++; }
@@ -1920,6 +1925,10 @@ static int build_and_link(const CliOpts *o, const char *argv0, const char *ov_de
     }
   }
   int cc_newlib = (!o->target_wasi && !sp_streq(o->cc_cmd, "cc")) ? probe_newlib(o->cc_cmd) : 0;
+  if ((o->target_wasi || cc_newlib) && g_opt_instrument_access) {
+    fprintf(stderr, "spinel: --instrument=access needs a native target with threads\n");
+    goto fail_early;
+  }
   if (cc_newlib && uses_threads) {
     fprintf(stderr, "spinel: Thread, Mutex, Queue and ConditionVariable are not available on newlib\n");
     goto fail_early;

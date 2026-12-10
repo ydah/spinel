@@ -2091,6 +2091,46 @@ void emit_expr(Compiler *c, int id, Buf *b) {
     g_nsub_cast.node = id;
     return;
   }
+  /* --instrument=access: an instance-variable write in value position: the
+     read of the slot, the write, and the write's access if it changed it */
+  /* (not where the reader wants the slot's oint form: g_oint_read) */
+  if (g_opt_instrument_access && id != g_acc_done && !g_oint_read) {
+    Buf aref; memset(&aref, 0, sizeof aref);
+    if (acc_ivar_ref(c, id, &aref)) {
+      Buf eb; memset(&eb, 0, sizeof eb);
+      int sv = g_acc_done; g_acc_done = id;
+      emit_expr(c, id, &eb);
+      g_acc_done = sv;
+      int site = acc_site(c, id);
+      buf_printf(b, "({ char _acc_o[sizeof(%s)]; sp_acc_read((const void *)&(%s), %d); "
+                    "memcpy(_acc_o, &(%s), sizeof _acc_o); __auto_type _acc_v = (%s); "
+                    "if (memcmp(_acc_o, &(%s), sizeof _acc_o)) sp_acc_write((const void *)&(%s), %d); _acc_v; })",
+                 aref.p, aref.p, site, aref.p, eb.p ? eb.p : "", aref.p, aref.p, site);
+      free(eb.p); free(aref.p);
+      return;
+    }
+    free(aref.p);
+  }
+  /* --instrument=access: the call's access to its receiver, then the call */
+  { int w, r = acc_call_recv(c, id, &w);
+    if (r >= 0) {
+      /* the call first: it takes the emission state its caller set */
+      Buf cb, rb; memset(&cb, 0, sizeof cb); memset(&rb, 0, sizeof rb);
+      int sv = g_acc_done; g_acc_done = id;
+      emit_expr(c, id, &cb);
+      g_acc_done = sv;
+      emit_expr(c, r, &rb);
+      /* a call that only raises (an error arm) keeps its shape: its
+         readers know it by its first characters, and it touches nothing */
+      if (cb.p && !strncmp(cb.p, "({ sp_raise", 11)) buf_puts(b, cb.p);
+      /* nor one an emitter has bound to a temp, which it may assign */
+      else if (cb.p && strspn(cb.p, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == strlen(cb.p))
+        buf_puts(b, cb.p);
+      else buf_printf(b, "(%s((const void *)(%s), %d), %s)", w ? "sp_acc_write" : "sp_acc_read",
+                      rb.p ? rb.p : "", acc_site(c, id), cb.p ? cb.p : "");
+      free(cb.p); free(rb.p);
+      return;
+    } }
   /* --int-overflow=promote holds a Rational boxed (infer_type); a builtin
      that renders one as an sp_Rational is boxed here, a boxed one passed on.
      A node an emitter has bound to a temp of its own (view_bind) is that
@@ -3102,6 +3142,14 @@ static int emit_ivar_cvar_gvar_expr(Compiler *c, int id, Buf *b, const NodeTable
       else emit_slot_nil_read(c, it, b);
     }
     else {
+      /* --instrument=access: the read of the slot, then the slot, still an
+         lvalue */
+      if (g_opt_instrument_access && ref.p) {
+        Buf w; memset(&w, 0, sizeof w);
+        buf_printf(&w, "(*(sp_acc_read((const void *)&(%s), %d), &(%s)))", ref.p, acc_site(c, id), ref.p);
+        free(ref.p);
+        ref = w;
+      }
       int icid, iiv;
       int sk = ivar_node_slot(c, id, &icid, &iiv);
       TyKind it = sk > 0 ? c->classes[icid].ivar_types[iiv] : TY_UNKNOWN;
