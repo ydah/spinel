@@ -971,6 +971,20 @@ $(eval $(call RT_VARIANT_RULES,$(SP_RT_MT_TSAN_LIB),build/mt-tsan,-O1,$$(TSAN_DE
 
 tsan-archive: $(SP_RT_MT_TSAN_LIB)
 
+# ---- The threaded runtime with the event hooks (lib/sp_event.h) ----
+# Not built by default; `make event-hooks-archive` on demand. A program links
+# it in place of libspinel_rt_mt.a and compiles its C with -DSP_EVENT_HOOKS.
+SP_RT_MT_EV_LIB = lib/libspinel_rt_mt_ev.a
+EV_DEF = $(MT_DEF) -DSP_EVENT_HOOKS
+$(eval $(call RT_VARIANT_RULES,$(SP_RT_MT_EV_LIB),build/mt-ev,$$(COPT),$$(EV_DEF),,$$(PLATFORM_MT_OBJ)))
+
+.PHONY: event-hooks-archive event-hooks-test
+event-hooks-archive: $(SP_RT_MT_EV_LIB)
+
+# The tracer demo (tools/event_trace.c) over test/event_hooks/*.rb.
+event-hooks-test: $(SP_RT_MT_EV_LIB)
+	@sh tools/event_trace_test.sh
+
 # ---- The runtime under AddressSanitizer and UndefinedBehaviorSanitizer ----
 # For `make rt-san-check` (tools/rt_san_check.sh), which runs the corpus
 # against it as san-check compiles the corpus with the instrumented

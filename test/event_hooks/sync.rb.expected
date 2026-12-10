@@ -1,0 +1,17 @@
+10
+[0, 1, 2]
+:woken
+thread_create 4
+thread_begin 4
+thread_end 4
+thread_join 4
+mutex_lock 13
+mutex_unlock 13
+queue_push 3
+queue_pop 3
+cond_signal 1
+cond_wait 1
+created at test/event_hooks/sync.rb:15
+created at test/event_hooks/sync.rb:4
+created at test/event_hooks/sync.rb:4
+created at test/event_hooks/sync.rb:9

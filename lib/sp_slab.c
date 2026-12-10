@@ -75,6 +75,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include "sp_gc.h"
+#include "sp_event.h"
 #include "sp_alloc.h"   /* sp_gc_alloc is here: the collector's bookkeeping around the claim */
 
 /* the slow paths raise SystemStackError with SP_STACK_MARGIN of stack left
@@ -931,8 +932,9 @@ static SP_NOINLINE void *sp_gc_alloc_full(size_t sz, void (*fin)(void *), void (
      allocation that came this way -- one past 256 bytes, a run that ran dry,
      a collection due -- and their next allocations missed on it. The byte
      count was made per-worker for the same reason (sp_gc_bytes_add). */
-  { int ok = sp_gc_stress_checked && sp_slab_on > 0 && !sp_slab_verify_on && !sp_alloc_report_on;
+  { int ok = sp_gc_stress_checked && sp_slab_on > 0 && !sp_slab_verify_on && !sp_alloc_report_on && !SP_HOOKS_ON;
     if (SP_GC_CTR_GET(sp_gc_alloc_fast_ok) != ok) SP_GC_CTR_SET(sp_gc_alloc_fast_ok, ok); }
+  SP_HOOK(sp_hook_alloc((char *)h + sizeof(sp_gc_hdr), sz));
   return (char *)h + sizeof(sp_gc_hdr);
 #else
   SP_HEAP_LOCK();
@@ -951,8 +953,9 @@ static SP_NOINLINE void *sp_gc_alloc_full(size_t sz, void (*fin)(void *), void (
   if (SP_EXPECT(sp_alloc_report_on, 0)) sp_alloc_report_count((void *)scn, sz);
   SP_GC_HEAP_PUSH(h); sp_gc_bytes_add(need);
   if (SP_EXPECT(sp_slab_verify_on, 0)) sp_slab_note(h, 1);
-  SP_GC_CTR_SET(sp_gc_alloc_fast_ok, sp_gc_stress_checked && sp_slab_on > 0 && !sp_slab_verify_on && !sp_alloc_report_on);
+  SP_GC_CTR_SET(sp_gc_alloc_fast_ok, sp_gc_stress_checked && sp_slab_on > 0 && !sp_slab_verify_on && !sp_alloc_report_on && !SP_HOOKS_ON);
   SP_HEAP_UNLOCK();
+  SP_HOOK(sp_hook_alloc((char *)h + sizeof(sp_gc_hdr), sz));
   return (char *)h + sizeof(sp_gc_hdr);
 #endif
 }
@@ -960,6 +963,7 @@ static SP_NOINLINE void *sp_gc_alloc_full(size_t sz, void (*fin)(void *), void (
 void *sp_slab_alloc(size_t need) {
   void *p = sp_slab_alloc_in(need, 0, 0, 1);
   if (SP_EXPECT(sp_slab_verify_on, 0)) sp_slab_note(p, 1);
+  SP_HOOK(sp_hook_alloc(p, need));
   return p;
 }
 /* A block no sweep frees: a container's payload, dying by an explicit free */

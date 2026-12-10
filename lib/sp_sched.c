@@ -121,6 +121,22 @@ void sp_sleep_plain(double seconds, int raise_in_sleep, void (*on_eintr)(void)) 
     if (on_eintr) on_eintr();
   }
 }
+#ifdef SP_EVENT_HOOKS
+/* The hooks' defaults (sp_event.h): a tool's own definitions replace them. */
+#define SP_HOOK_WEAK __attribute__((weak))
+SP_HOOK_WEAK void sp_hook_thread_create(void *t, void **data, const char *file, long line) { (void)t; (void)data; (void)file; (void)line; }
+SP_HOOK_WEAK void sp_hook_thread_switch(void *t, void **data) { (void)t; (void)data; }
+SP_HOOK_WEAK void sp_hook_thread_begin(void *t) { (void)t; }
+SP_HOOK_WEAK void sp_hook_thread_end(void *t) { (void)t; }
+SP_HOOK_WEAK void sp_hook_thread_join(void *t) { (void)t; }
+SP_HOOK_WEAK void sp_hook_mutex_lock(void *m) { (void)m; }
+SP_HOOK_WEAK void sp_hook_mutex_unlock(void *m) { (void)m; }
+SP_HOOK_WEAK void sp_hook_queue_push(void *q) { (void)q; }
+SP_HOOK_WEAK void sp_hook_queue_pop(void *q) { (void)q; }
+SP_HOOK_WEAK void sp_hook_cond_signal(void *cv) { (void)cv; }
+SP_HOOK_WEAK void sp_hook_cond_wait(void *cv) { (void)cv; }
+SP_HOOK_WEAK void sp_hook_alloc(void *p, size_t n) { (void)p; (void)n; }
+#endif
 #ifdef SP_THREADS
 #include <pthread.h>
 static pthread_mutex_t g_sched_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2283,6 +2299,7 @@ static inline void sp_mutex_held_unlink(sp_mutex *m, sp_thread *t) {
 static void sp_mutex_release_held(sp_thread *t) {
   while (t->nheld > 0) {
     sp_mutex *m = t->held[--t->nheld];
+    SP_HOOK(sp_hook_mutex_unlock(m));
     m->depth = 0;
     SP_ATOMIC_STORE(&m->owner_fiber, 0, __ATOMIC_RELAXED);
     SP_ATOMIC_STORE(&m->owner, NULL, __ATOMIC_SEQ_CST);
@@ -3133,6 +3150,8 @@ static void run_thread_once(sp_thread *t) { sp_gc_wb((void*)t);   /* PRE/POST: s
   }
   sp_thread *saved = g_current;
   g_current = t;
+  SP_HOOK(sp_hook_thread_switch(t, &t->ev_data));
+  if (t->fiber->state == 0) SP_HOOK(sp_hook_thread_begin(t));
   if (g_run_taken) { g_run_taken = 0; RUNNABLE_TO_RUNNING(); }   /* taken for this run: runq_take */
   else RUNNING_INC();
   SP_TH_SET_STATE(t, SP_TH_RUNNING);
@@ -3193,7 +3212,9 @@ static void run_thread_once(sp_thread *t) { sp_gc_wb((void*)t);   /* PRE/POST: s
   if (locked) SCHED_LOCK();
   if (own) sp_re_switch_in(&match);
   g_sched_home = NULL;
+  if (t->fiber->state == 3) SP_HOOK(sp_hook_thread_end(t));
   g_current = saved;
+  SP_HOOK(sp_hook_thread_switch(saved, saved ? &saved->ev_data : NULL));
 #ifdef SP_THREADS
   SP_ATOMIC_STORE(&g_wslot[sp_worker_id].cur, NULL, __ATOMIC_SEQ_CST);   /* no longer timing t on this worker */
   /* If the monitor flagged t but it yielded/blocked/died before reaching a poll,
@@ -3627,15 +3648,13 @@ static void sp_sig_run_if_pending_fn(void) { sp_sig_run_if_pending(); }
 /* `file` is the C literal the call site emits (rodata, as birth_file is),
    not a String: it is not rooted, since the mark would read the byte in
    front of the literal for a String header that is not there */
+static sp_thread *thread_spawn(sp_Fiber *f, sp_RbVal arg, int internal, const char *file, sp_int line);
 sp_thread *sp_Thread_spawn_fiber_at(sp_Fiber *f, sp_RbVal arg, const char *file, sp_int line) {SP_GC_ROOT_RBVAL(arg);SP_GC_ROOT(f);
-  sp_thread *t = sp_Thread_spawn_fiber(f, arg);
-  t->birth_file = file;
-  t->birth_line = line;
-  return t;
+  return thread_spawn(f, arg, 0, file, line);
 }
 /* `internal` marks the runtime's own thread. It is set before the thread
    goes on a run queue, so the worker that runs the thread first reads it. */
-static sp_thread *thread_spawn(sp_Fiber *f, sp_RbVal arg, int internal) {
+static sp_thread *thread_spawn(sp_Fiber *f, sp_RbVal arg, int internal, const char *file, sp_int line) {
 #ifdef SP_THREADS
   if (!g_workers_started) {
     if (!sp_sched_ensure_workers())
@@ -3658,6 +3677,9 @@ static sp_thread *thread_spawn(sp_Fiber *f, sp_RbVal arg, int internal) {
   /* CRuby: a new thread starts at its creator's priority */
   t->priority = g_current ? g_current->priority : 0;
   t->report_on_exception = SP_ATOMIC_LOAD(&g_report_default, __ATOMIC_RELAXED);
+  t->birth_file = file;
+  t->birth_line = line;
+  SP_HOOK(sp_hook_thread_create(t, &t->ev_data, file, (long)line));
   SCHED_LOCK();
   t->id = g_next_id++;
   reg_add(t);
@@ -3687,8 +3709,8 @@ static sp_thread *thread_spawn(sp_Fiber *f, sp_RbVal arg, int internal) {
   SCHED_UNLOCK();
   return t;
 }
-sp_thread *sp_Thread_spawn_fiber(sp_Fiber *f, sp_RbVal arg) { return thread_spawn(f, arg, 0); }
-sp_thread *sp_Thread_spawn_internal(sp_Fiber *f) { return thread_spawn(f, sp_box_nil(), 1); }
+sp_thread *sp_Thread_spawn_fiber(sp_Fiber *f, sp_RbVal arg) { return thread_spawn(f, arg, 0, NULL, 0); }
+sp_thread *sp_Thread_spawn_internal(sp_Fiber *f) { return thread_spawn(f, sp_box_nil(), 1, NULL, 0); }
 
 /* Joining the current thread can never finish. Reject it before attempting to
    park, including on the main thread before the timer monitor has started. */
@@ -3771,6 +3793,7 @@ static void sp_thread_reraise_if_exc(sp_thread *t) {
 sp_thread *sp_Thread_join(sp_thread *t) {
   SP_GC_ROOT(t);
   sp_thread_await(t);
+  SP_HOOK(sp_hook_thread_join(t));
   sp_thread_reraise_if_exc(t);
   return t;
 }
@@ -3784,6 +3807,7 @@ sp_thread *sp_Thread_join_timeout(sp_thread *t, double seconds) {
   SP_GC_ROOT(t);
   sp_thread_check_join_target(t);
   if (SP_TH_STATE(t) == SP_TH_DEAD) {
+    SP_HOOK(sp_hook_thread_join(t));
     sp_thread_reraise_if_exc(t);
     return t;
   }
@@ -3798,6 +3822,7 @@ sp_thread *sp_Thread_join_timeout(sp_thread *t, double seconds) {
   while (woken > 0 && SP_TH_STATE(t) != SP_TH_DEAD);
   if (woken < 0) sp_raise_cls("NoMemoryError", "failed to schedule thread join timeout");
   if (!woken) return NULL;
+  SP_HOOK(sp_hook_thread_join(t));
   sp_thread_reraise_if_exc(t);
   return t;
 #else
@@ -3813,7 +3838,7 @@ sp_thread *sp_Thread_join_timeout(sp_thread *t, double seconds) {
     SCHED_LOCK();
     int dead = (SP_TH_STATE(t) == SP_TH_DEAD);
     SCHED_UNLOCK();
-    if (dead) { sp_thread_reraise_if_exc(t); return t; }
+    if (dead) { SP_HOOK(sp_hook_thread_join(t)); sp_thread_reraise_if_exc(t); return t; }
   }
   return NULL;
 #endif
@@ -3822,6 +3847,7 @@ sp_thread *sp_Thread_join_timeout(sp_thread *t, double seconds) {
 sp_RbVal sp_Thread_value(sp_thread *t) {
   SP_GC_ROOT(t);
   sp_thread_await(t);
+  SP_HOOK(sp_hook_thread_join(t));
   sp_thread_reraise_if_exc(t);
   return t->retval;
 }
@@ -5295,7 +5321,7 @@ static void sp_sched_block_wl(sp_waitq *waitq, sp_wlock *wl, int defer_inject, s
   SP_ATOMIC_STORE(&self->state, SP_TH_BLOCKED, __ATOMIC_RELEASE);
   if (held) sp_fiber_inject_release(inj, 0);
   wl_unlock(wl);
-  if (release) { sp_mutex_held_unlink(release, self); SP_ATOMIC_STORE(&release->owner, NULL, __ATOMIC_SEQ_CST); sp_mutex_wake_waiter(release); }
+  if (release) { SP_HOOK(sp_hook_mutex_unlock(release)); sp_mutex_held_unlink(release, self); SP_ATOMIC_STORE(&release->owner, NULL, __ATOMIC_SEQ_CST); sp_mutex_wake_waiter(release); }
   if (self == &g_main_thread) {
     SCHED_LOCK();
     for (;;) {
@@ -5393,6 +5419,7 @@ static int sp_sched_block_timeout(sp_waitq *waitq, double deadline, sp_mutex *mu
   wl_unlock(wl);
   sp_sysmon_nudge(nudge);
   if (mutex) {   /* released once we are on the list (ConditionVariable#wait) */
+    SP_HOOK(sp_hook_mutex_unlock(mutex));
     sp_mutex_held_unlink(mutex, self);
     SP_ATOMIC_STORE(&mutex->owner, NULL, __ATOMIC_SEQ_CST);
     sp_mutex_wake_waiter(mutex);
@@ -5765,6 +5792,7 @@ static int sp_queue_push_impl(sp_queue *q, sp_RbVal v, int non_block,
   sp_gc_wb((void *)q);
   q->buf[(q->head + q->len) % q->cap] = v;
   q->len++;
+  SP_HOOK(sp_hook_queue_push(q));
   sp_thread *w = wl_take_one(&q->pop_waiters);   /* hand the new value to a waiting popper */
   wl_unlock(&q->wl);
   if (w) sched_wake_unlinked(w);
@@ -5786,6 +5814,7 @@ sp_bool sp_Queue_push_timeout(sp_queue *q, sp_RbVal v, double seconds) {
 /* Take the head item; q->wl held on entry, dropped on return. A SizedQueue's
    freed slot goes to a parked pusher. */
 static sp_RbVal sp_queue_take(sp_queue *q) {
+  SP_HOOK(sp_hook_queue_pop(q));
   sp_RbVal v = q->buf[q->head];
   q->head = (q->head + 1) % q->cap;
   q->len--;
@@ -5999,6 +6028,7 @@ void sp_Mutex_lock(sp_mutex *m) {
     sp_raise_cls("ThreadError", "can't be called from trap context");
   sp_mutex_held_reserve(g_current);
   int fresh = sp_mutex_lock_thread(m);
+  SP_HOOK(sp_hook_mutex_lock(m));
   SP_ATOMIC_STORE(&m->owner_fiber, sp_fiber_current_uid(), __ATOMIC_RELAXED);
   if (fresh) sp_mutex_held_link(m, g_current);
 }
@@ -6063,6 +6093,7 @@ static int sp_mutex_lock_thread(sp_mutex *m) {
 
 void sp_Mutex_unlock(sp_mutex *m) {
   sp_thread *self = g_current;
+  SP_HOOK(sp_hook_mutex_unlock(m));
   /* depth is the owner's own field, so reading it as the owner needs no lock;
      a non-owner fails the exchange below and takes the slow path, which is
      where the ThreadError is raised. */
@@ -6128,6 +6159,7 @@ sp_bool sp_Mutex_try_lock(sp_mutex *m) {
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
     if (r) { SP_ATOMIC_STORE(&m->owner_fiber, sp_fiber_current_uid(), __ATOMIC_RELAXED); sp_mutex_held_link(m, g_current); }
   }
+  if (r) SP_HOOK(sp_hook_mutex_lock(m));
   SCHED_UNLOCK();
   return r;
 }
@@ -6173,6 +6205,7 @@ static void sp_CondVar_wait_timeout_blocking(sp_mutex *m, double seconds) {
     SCHED_UNLOCK();
     sp_mutex_unlock_raise(m);
   }
+  SP_HOOK(sp_hook_mutex_unlock(m));
   sp_mutex_held_unlink(m, g_current);
   SP_ATOMIC_STORE(&m->owner, NULL, __ATOMIC_SEQ_CST);
   sp_mutex_wake_waiter(m);   /* under m's own wait lock */
@@ -6223,6 +6256,7 @@ static sp_RbVal sp_CondVar_wait_nb_impl(sp_condvar *cv, sp_mutex *m) {
     SCHED_LOCK();
   }
   sp_fiber_defer_inject();
+  SP_HOOK(sp_hook_mutex_unlock(m));
   sp_mutex_held_unlink(m, g_current);
   SP_ATOMIC_STORE(&m->owner, NULL, __ATOMIC_SEQ_CST);
   sp_mutex_wake_waiter(m);   /* under m's own wait lock */
@@ -6249,6 +6283,7 @@ sp_RbVal sp_CondVar_wait(sp_condvar *cv, sp_mutex *m) {
   SP_GC_ROOT(m);
   int d = sp_cv_depth_take(m);
   sp_RbVal r = sp_CondVar_wait_impl(cv, m);
+  SP_HOOK(sp_hook_cond_wait(cv));
   m->depth = d;
   return r;
 }
@@ -6262,6 +6297,7 @@ sp_RbVal sp_CondVar_wait_timeout(sp_condvar *cv, sp_mutex *m, double seconds) {
   if (seconds < 0.0) sp_raise_cls("ArgumentError", "time interval must not be negative");
   int d = sp_cv_depth_take(m);
   sp_RbVal r = sp_CondVar_wait_timeout_impl(cv, m, seconds);
+  SP_HOOK(sp_hook_cond_wait(cv));
   m->depth = d;
   return r;
 }
@@ -6269,17 +6305,20 @@ sp_RbVal sp_CondVar_wait_nb(sp_condvar *cv, sp_mutex *m) {
   SP_GC_ROOT(m);
   int d = sp_cv_depth_take(m);
   sp_RbVal r = sp_CondVar_wait_nb_impl(cv, m);
+  SP_HOOK(sp_hook_cond_wait(cv));
   m->depth = d;
   return r;
 }
 
 void sp_CondVar_signal(sp_condvar *cv) {
+  SP_HOOK(sp_hook_cond_signal(cv));
   wl_lock(&cv->wl);
   sp_thread *t = wl_take_one(&cv->waiters);
   wl_unlock(&cv->wl);
   if (t) sched_wake_unlinked(t);
 }
 void sp_CondVar_broadcast(sp_condvar *cv) {
+  SP_HOOK(sp_hook_cond_signal(cv));
   /* Snapshot the current FIFO waiter count under cv->wl and wake that many in
      allocation-free stack batches (avoiding malloc OOM deadlocks). */
   wl_lock(&cv->wl);

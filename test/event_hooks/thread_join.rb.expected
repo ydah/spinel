@@ -1,0 +1,16 @@
+30
+:done
+thread_create 4
+thread_begin 4
+thread_end 4
+thread_join 8
+mutex_lock 0
+mutex_unlock 0
+queue_push 0
+queue_pop 0
+cond_signal 0
+cond_wait 0
+created at test/event_hooks/thread_join.rb:2
+created at test/event_hooks/thread_join.rb:2
+created at test/event_hooks/thread_join.rb:2
+created at test/event_hooks/thread_join.rb:5

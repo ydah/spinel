@@ -20,6 +20,7 @@
 
 #include <poll.h>
 #include "sp_fiber.h"
+#include "sp_event.h"
 
 typedef enum { SP_TH_RUNNABLE, SP_TH_RUNNING, SP_TH_BLOCKED, SP_TH_DEAD } sp_thread_state;
 
@@ -135,6 +136,9 @@ typedef struct sp_thread {
   int               park;        /* SP_PK_RUN / PARKING / PARKED / WOKEN (sp_sched.c), atomic */
   sp_wlock         *wait_lock;   /* the lock of the object whose waiter list holds it, or NULL
                                     when that list is under the scheduler lock */
+#ifdef SP_EVENT_HOOKS
+  void             *ev_data;     /* the event hooks' word for this thread (sp_event.h) */
+#endif
 } sp_thread;
 
 /* Called once from main()'s prologue (on the root fiber, after sp_tu_init) when
