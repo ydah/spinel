@@ -970,8 +970,13 @@ SP_RT_UNITHOST_LIB = lib/libspinel_rt_unithost.a
 UNITHOST_DEF = -DSP_RT_VISIBLE
 $(eval $(call RT_VARIANT_RULES,$(SP_RT_UNITHOST_LIB),build/unithost,$$(COPT),$$(UNITHOST_DEF),,$$(PLATFORM_OBJ)))
 
+# The same with threads (-DSP_THREADS), for a host that runs threads: a
+# unit it loads is compiled with -DSP_THREADS -fPIC.
+SP_RT_MT_UNITHOST_LIB = lib/libspinel_rt_mt_unithost.a
+$(eval $(call RT_VARIANT_RULES,$(SP_RT_MT_UNITHOST_LIB),build/mt-unithost,$$(COPT),$$(MT_DEF) $$(UNITHOST_DEF),,$$(PLATFORM_MT_OBJ)))
+
 .PHONY: runtime-unithost
-runtime-unithost: $(SP_RT_UNITHOST_LIB)
+runtime-unithost: $(SP_RT_UNITHOST_LIB) $(SP_RT_MT_UNITHOST_LIB)
 
 # ---- ThreadSanitizer build of the threaded runtime (Phase 1 validation) ----
 # Not built by default (TSan slows the build and binary); `make tsan-archive` on demand.

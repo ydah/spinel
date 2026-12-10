@@ -52,10 +52,15 @@ cc host.c root.o geo.o -Wl,-export_dynamic \
 The shared object links no runtime; it calls the host's. The host links
 the whole runtime and exports it.
 
+A host with threads builds every unit and itself with `-DSP_THREADS`
+(a shared object with `-DSP_THREADS -fPIC`) and links
+`lib/libspinel_rt_mt_unithost.a`, also made by `make runtime-unithost`,
+with `-lpthread`. `test/units/threads_so` loads a unit while a thread of
+another unit runs.
+
 ## Limits
 
 - A unit's objects answer `==`, `hash`, `<=>` and the conversions through
   the runtime only inside the unit.
 - A unit's Ruby globals are its own.
 - The class ids of a unit are fixed when it is compiled.
-- Units built with threads are not tested yet.

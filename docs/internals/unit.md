@@ -65,7 +65,9 @@ A shared object of a unit links no runtime. The host links
 `lib/libspinel_rt_unithost.a` (`make runtime-unithost`, the runtime with
 its helpers not hidden) whole, with `-force_load` or `--whole-archive`,
 and exports its symbols (`-rdynamic`, `-Wl,-export_dynamic` on macOS).
-`test/units/runtime_so` is the example.
+`test/units/runtime_so` is the example. A host with threads links
+`lib/libspinel_rt_mt_unithost.a` the same way, and its units are compiled
+with `-DSP_THREADS` (`test/units/threads_so`).
 
 ## Limits
 
@@ -78,4 +80,3 @@ and exports its symbols (`-rdynamic`, `-Wl,-export_dynamic` on macOS).
   another `--unit-base`. Moving the base to link time needs every class
   id the compiler writes to go through one helper.
 - A unit's Ruby globals (`$x`) are its own.
-- A unit built with threads (`SP_THREADS`) is not tested yet.

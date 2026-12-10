@@ -20,6 +20,7 @@ lib/libspinel_rt_pic.a
 lib/libspinel_rt_mt_pic.a
 lib/libspinel_rt_mt_tsan.a
 lib/libspinel_rt_unithost.a
+lib/libspinel_rt_mt_unithost.a
 lib/libspinel_rt_noexc.a
 lib/libspinel_rt_noexc_report.a
 lib/wasm32-wasi/
