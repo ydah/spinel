@@ -228,7 +228,7 @@ static void bk_report_failure(const char *log) {
     fprintf(stderr, "spinel: %.*s:%d: %s%s%.*s\n", colon ? (int)(colon - from) : 0, from, line,
             name ? name : "", name ? ": " : "", (int)(err - msg), msg);
   }
-  else fprintf(stderr, "spinel: stage 0 of `# spinel: bake` failed:\n%s", t.p);
+  else fprintf(stderr, "spinel: stage 0 of `# spinel: bake` failed: %s", t.p);
   free(t.p);
 }
 

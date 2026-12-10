@@ -1,0 +1,1 @@
+spinel: lib/err_mark.rb:3: `# spinel: bake` must come right before the write of a constant (`NAME = value`)

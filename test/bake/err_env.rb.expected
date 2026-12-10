@@ -1,0 +1,1 @@
+spinel: lib/err_env.rb:3: ErrEnv::HOME: ENV["HOME"] is read at build time (stage 0 of `# spinel: bake`); allow it with --bake-allow=ENV:HOME

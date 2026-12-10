@@ -1,0 +1,1 @@
+spinel: lib/kana.rb:4: lib/../data/kana.tsv is read and is not an input at build time (stage 0 of `# spinel: bake`); declare it with --bake-input=GLOB
