@@ -26,6 +26,16 @@ spinel app.rb --bake-input='data/*.tsv'
 CRuby and Fluxpinel read the mark as a comment, so the same source computes
 the value at startup there.
 
+In a spin project, `spin.toml` declares the inputs and what stage 0 may
+read, and `spin build` passes them on. A change of an input file builds the
+program again.
+
+```toml
+[bake]
+inputs = ["data/*.tsv"]   # globs from the root of the project
+allow = ["ENV:LANG"]
+```
+
 ## Where a mark can go
 
 - The mark is on the line right before the write of a constant
@@ -45,13 +55,26 @@ the value at startup there.
    it. An exception there stops the build with its backtrace. What stage 0
    prints shows in the log of the build.
 2. The build. The constant's kind is the one Spinel infers from the right
-   side, as without the mark. The code of the right side does not run: the
-   C holds the Marshal bytes, loads them where the constant was written,
-   converts the value to the constant's kind, and freezes again what was
-   frozen.
+   side, as without the mark. The code of the right side does not run.
+   Spinel reads the Marshal bytes back, and writes the value in one of three
+   ways, which the build prints for each constant:
+   - `static`: a frozen Array of Integers, of Floats, or of frozen Strings
+     in UTF-8 is a static object in the binary. Nothing runs at startup, and
+     its elements lie in read-only memory (docs/internals/bake.md).
+   - `Hash of Strings to Integers`: such a Hash is built at startup straight
+     from its keys and values.
+   - `marshal`: any other value. The C holds the Marshal bytes, loads them
+     where the constant was written, converts the value to the constant's
+     kind, and freezes again what was frozen.
 
 Marshal keeps the shared and cyclic parts of a value. A value of a class of
 the program bakes too.
+
+`--bake-mode=marshal` writes every value as Marshal bytes, and
+`--bake-mode=static` prints why a value cannot be static. The default,
+`auto`, takes `static` whenever the value allows it: it was the faster and
+the smaller in each measurement, from 1000 to 10000000 elements
+(spinel-bake, `bench/bake/m0.md`).
 
 ## What stage 0 may read
 
@@ -88,17 +111,34 @@ The results are under `$SPINEL_CACHE_DIR/bake` (else
 `$XDG_CACHE_HOME/spinel/bake`, else `~/.cache/spinel/bake`).
 `SPINEL_BAKE_LOG=1` prints `stage 0 cached` when the cache answers.
 
+## Which constants to bake
+
+`spinel bake --suggest app.rb [-- ARGS]` builds the program with a timer
+around each constant write, runs it once with ARGS, and lists the
+constants worth a mark: each took 1 ms or more, read nothing of the build
+machine, and lies in a file of definitions only. For the others it says
+why not. It does not add a mark.
+
+```
+candidates:
+      14.550 ms  Dict::WORDS  lib/dict.rb:9  (reads data/words.txt: declare it with --bake-input)
+not candidates:
+       0.019 ms  Conf::USER  lib/conf.rb:2: reads the build machine: ENV["USER"] is read
+```
+
 ## Limits
 
 - A constant path write (`Mod::NAME = value`) does not take a mark yet.
 - A value Marshal cannot write does not bake (`docs/limitations.md`).
 - `object_id` of a baked object differs from a run that computes it.
-- The binary holds the Marshal bytes of each value: a large value makes a
-  large binary. The build prints the size of each value.
-- The load is `Marshal.load` into a general Array or Hash, then a copy into
-  the constant's kind. For a big Hash this is slower than building it from
-  its text: 58 ms against 21 ms for 100000 words on an Apple M4 Pro. Bake
-  a small table, or a value that is slow to compute, not a big dictionary.
+- The binary holds each value: a large value makes a large binary. The
+  build prints the size of each value.
+- A `marshal` value is loaded by `Marshal.load` into a general Array or
+  Hash, then copied into the constant's kind. For a big nested value this
+  can be slower than computing it from its text. A Hash of Strings to
+  Integers and a static Array avoid that load.
+- A static Array is one object for each run of its write: a write that runs
+  twice (in a loop) gives the same object twice, where CRuby makes two.
 - Stage 0 runs on the build machine. With `--target=wasm32-wasi`, an
   Integer of a value that does not fit 32 bits stops the build.
 
