@@ -8419,7 +8419,7 @@ sp_RbVal sp_bm_call_spread(sp_BoundMethod *m, sp_Proc *blk, sp_RbVal arr, int kw
 }
 
 /* --- Cold runtime helpers moved from lib/spinel_rt.h --- */
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(SP_RT_VISIBLE)
 /* Keep internal cold runtime helpers out of .dynsym / --debug backtraces
    while preserving normal static-archive linkage. */
 #pragma GCC visibility push(hidden)
@@ -13692,7 +13692,7 @@ const char *sp_poly_pack(sp_RbVal recv, const char *fmt) {
   return sp_str_empty;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(SP_RT_VISIBLE)
 #pragma GCC visibility pop
 #endif
 
@@ -16438,7 +16438,7 @@ sp_int sp_proc_curry_max(sp_Proc *p, sp_sym req_id, sp_sym opt_id, sp_sym rest_i
 }
 
 /* Evicted PolyArray / EqlSet / sort / boxed-receiver cold helpers from spinel_rt.h. */
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(SP_RT_VISIBLE)
 #pragma GCC visibility push(hidden)
 #endif
 sp_RbVal sp_ary_lift_kinds(sp_RbVal a, int kinds) {
@@ -17267,11 +17267,11 @@ sp_bool sp_PolyArray_include(sp_PolyArray *a, sp_RbVal v) {
   }
   return FALSE;
 }
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(SP_RT_VISIBLE)
 #pragma GCC visibility pop
 #endif
 /* Evicted ORange / Enumerator / boxed-collection cold helpers from spinel_rt.h. */
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(SP_RT_VISIBLE)
 #pragma GCC visibility push(hidden)
 #endif
 sp_Enumerator *sp_enum_with_gsub(sp_Enumerator *e, sp_RbVal src, sp_RbVal pat, const char *meth) {
@@ -17900,11 +17900,11 @@ sp_RbVal sp_enum_first_boxed(sp_RbVal v) {
 sp_RbVal sp_enum_next_boxed(sp_RbVal v) {
   return sp_Enumerator_next((sp_Enumerator *)v.v.p);
 }
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(SP_RT_VISIBLE)
 #pragma GCC visibility pop
 #endif
 /* Evicted PolyHash / OpenStruct / Object-ivar cold helpers from spinel_rt.h. */
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(SP_RT_VISIBLE)
 #pragma GCC visibility push(hidden)
 #endif
 sp_bool sp_poly_arr_include_eq(sp_RbVal recv, sp_RbVal v) {
@@ -18384,6 +18384,6 @@ sp_PolyPolyHash *sp_PolyPolyHash_rehash(sp_PolyPolyHash *h) {
 }
 sp_SymPolyHash*sp_SymPolyHash_compare_by_identity(sp_SymPolyHash*h){if (SP_UNLIKELY(!h)) sp_nil_recv("compare_by_identity"); if (h->ident)return h;if(sp_gc_is_frozen(h))sp_raise_frozen_hash_at(h,SP_BUILTIN_SYM_POLY_HASH);h->ident=TRUE;return h;}
 sp_PolyPolyHash*sp_PolyPolyHash_compare_by_identity(sp_PolyPolyHash*h){if (SP_UNLIKELY(!h)) sp_nil_recv("compare_by_identity"); if (h->ident)return h;if(sp_gc_is_frozen(h))sp_raise_frozen_hash_at(h,SP_BUILTIN_POLY_POLY_HASH);h->ident=TRUE;if(h->len>0)sp_PolyPolyHash_rehash(h);return h;}
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(SP_RT_VISIBLE)
 #pragma GCC visibility pop
 #endif

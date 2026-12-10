@@ -35,6 +35,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 
 #include <unistd.h>
@@ -520,7 +521,12 @@ static void usage(void) {
     "  --ext-class C,..   Export the instance methods of these classes (or `all`)\n"
     "               by name: sp_ext_send and sp_ext_methods in the contract\n"
     "  --ext cruby        Also generate the CRuby extension shim (<out>_ext.c)\n"
-    "  --no-inline-hot  Do not force small leaf methods inline (default: do).\n"
+    "  --unit NAME   Emit a unit that shares the runtime of a root kernel\n"
+    "               (with -c; NAME_init runs its top level, NAME_ prefixes\n"
+    "               its exported symbols; docs/units.md)\n"
+    "  --unit-base N  The first class id of the unit (default 0)\n"
+    "  --unit-root   With --ext-init: a kernel that units join (it keeps\n"
+    "               the Symbol table and the class names of the process)\n"    "  --no-inline-hot  Do not force small leaf methods inline (default: do).\n"
     "                 Forcing is worth a sixth of optcarrot's frame rate and\n"
     "                 costs up to twice the C compile time\n"
     "  --decisions-log=FILE  Write the key of each optimization decision that\n"
@@ -1239,6 +1245,9 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     else if (sp_streq(a, "--ext-init"))  { g_ext_init_name = ext_option_value(argc, argv, &i, a); }
     else if (sp_streq(a, "--ext-entry")) { g_ext_entries = ext_option_value(argc, argv, &i, a); }
     else if (sp_streq(a, "--ext-class")) { g_ext_classes = ext_option_value(argc, argv, &i, a); }
+    else if (sp_streq(a, "--unit"))      { g_unit_name = ext_option_value(argc, argv, &i, a); }
+    else if (sp_streq(a, "--unit-root")) { g_unit_root = 1; i++; }
+    else if (sp_streq(a, "--unit-base")) { const char *v = ext_option_value(argc, argv, &i, a); g_unit_base = v ? atoi(v) : 0; }
     else if (sp_streq(a, "--ext") && i + 1 < argc) { g_ext_target = argv[i + 1]; i += 2; }
     else if (parse_flag(a))                { i++; }
     else if (sp_streq(a, "-c"))            { o->c_only = 1; i++; }
@@ -2064,6 +2073,26 @@ int main(int argc, char **argv) {
     free(o.eval_src.p);
     free(o.link_extra);
     return exit_code;
+  }
+
+  /* --unit NAME is a kernel whose init is NAME_init (docs/units.md) */
+  if (g_unit_name) {
+    for (const char *q = g_unit_name; *q; q++)
+      if (!(isalnum((unsigned char)*q) || *q == '_') || (q == g_unit_name && isdigit((unsigned char)*q))) {
+        fprintf(stderr, "spinel: --unit %s: the name must be a C identifier\n", g_unit_name);
+        return 1;
+      }
+    if (!g_ext_init_name) {
+      size_t n = strlen(g_unit_name) + 6;
+      char *init = sp_xmalloc(n);
+      snprintf(init, n, "%s_init", g_unit_name);
+      g_ext_init_name = init;
+    }
+  }
+  else if (g_unit_base) { fprintf(stderr, "spinel: --unit-base needs --unit\n"); return 1; }
+  if (g_unit_root && (g_unit_name || !g_ext_init_name)) {
+    fprintf(stderr, "spinel: --unit-root needs --ext-init and no --unit\n");
+    return 1;
   }
 
   /* -e: materialize the inline source as a temp .rb. */

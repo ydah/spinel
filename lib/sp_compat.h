@@ -198,7 +198,11 @@
 /* Run before main. There is no standard spelling; a compiler without it
    leaves the hook unrun, so it is kept even under SP_PORTABLE (the
    generated program would otherwise start with its hooks missing). */
-#if SP_HAS_ATTRIBUTE(constructor) || defined(__GNUC__) || defined(__clang__)
+#if defined(SPINEL_UNIT) && (defined(__GNUC__) || defined(__clang__))
+/* a unit sets its hooks when it joins the process (lib/sp_unit.h) */
+# define SP_CONSTRUCTOR __attribute__((unused))
+# define SP_DESTRUCTOR  __attribute__((destructor))
+#elif SP_HAS_ATTRIBUTE(constructor) || defined(__GNUC__) || defined(__clang__)
 # define SP_CONSTRUCTOR __attribute__((constructor))
 # define SP_DESTRUCTOR  __attribute__((destructor))
 #else

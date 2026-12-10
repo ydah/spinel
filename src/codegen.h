@@ -37,6 +37,9 @@ extern const char *g_ext_classes;
 extern const char *g_ext_target;
 extern const char *g_ext_feature;
 extern char *g_ext_header_text;
+extern const char *g_unit_name;
+extern int g_unit_base;
+extern int g_unit_root;
 extern char *g_ext_shim_text;
 void unit_incremental_set(int on);   /* codegen_util.c: --incremental's unit pragmas */
 

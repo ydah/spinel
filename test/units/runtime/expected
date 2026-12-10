@@ -1,0 +1,11 @@
+geo point: Point (3, 4)
+shop shows it: "(3, 4)"
+shop point: Point 1
+same symbol: true
+names: ["a", "b"]
+guard: "rescued GeoError: from geo"
+catch: 42
+to_proc: "SHOP"
+geo keep: "geo global"
+shop keep: "shop global"
+geo at_exit

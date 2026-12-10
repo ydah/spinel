@@ -1,0 +1,81 @@
+# Units: one runtime, several compiled parts
+
+A unit is a kernel (`--ext-init`) that joins the runtime of the process
+it runs in. One heap, one collector, one exception stack, one Symbol table.
+`spinel --unit NAME` emits one. The user guide is `docs/units.md`.
+
+A process with units has one root: a kernel compiled with `--unit-root`.
+The root keeps the state of the process, the Symbol table and the names
+of the builtin classes. The host program calls `root_init()` (the root's
+`--ext-init`), then `NAME_init()` of each unit.
+
+## The state of a translation unit
+
+`lib/spinel_rt.h` is included by every generated C file. What it defines,
+a unit must not define again. A unit includes the header with
+`SPINEL_UNIT`, which implies `SPINEL_EXT_HOST`: every state a host takes
+from the kernel, a unit takes from the root.
+
+| State | In a program | In a unit |
+|---|---|---|
+| Heap, collector, exception and catch stacks, scheduler | `lib/*.c` | the same |
+| `sp_argv`, `sp_argf_obj`, `$/`, `ENV`, the pending exception, `_sp_proc_*` | the program's TU | the root's (`SPINEL_EXT_HOST`) |
+| `$0`, `$\`, the `at_exit` table and its lock, the catch, break and proc-home counters, the tags of `catch(nil/true/false)` | `static` in the TU | the root's (`SP_UNIT_STATE`); a kernel defines them |
+| Symbol table (`sp_sym_to_s`, `sp_sym_intern`) | the TU's | the root's; the unit's literals read `NAME_syms` |
+| Class names (`sp_class_to_s`) | the TU's | `NAME_class_to_s` names the unit's classes and asks the process for others |
+| Runtime hooks (`sp_class_name_fn`, `sp_obj_inspect_fn`, `sp_obj_to_s_fn`, `sp_obj_cls_name_fn`, `sp_gc_mark_globals_hook`, `sp_user_exc_parent_fn`) | set by `sp_tu_init` | set by the unit's `sp_tu_init`, then passed on by class id (`lib/sp_unit.c`) |
+| Method table of `send` (`sp_dsend_install`) | the program's | the unit's, for its class ids (`sp_dsend_install_unit`) |
+| Other runtime hooks (`sp_obj_eq_hook`, `sp_obj_hash_hook`, ...) | set by `sp_tu_init` | the unit's while it runs `sp_tu_init`; see Limits |
+| Constructors of the header (`SP_CONSTRUCTOR`) | run before `main` | do not run; the unit's init calls the one of the collector |
+| Frozen String table, the cache of `Symbol#name`, `instance_exec` binding, regexp state | `static` in the TU | `static` in the unit: a cache, or state that one call uses |
+
+## Symbols
+
+A Symbol literal of a unit is `(sp_sym)NAME_syms[i]`, where `i` is the
+compiler's id. `NAME_bind_syms()` fills `NAME_syms` from the names with
+the root's `sp_sym_intern_n`, so `:foo` of every unit is one Symbol.
+
+A static initializer cannot read `NAME_syms`. The arrays that hold
+Symbols in one (the parameters of a Proc) hold the compiler's ids, and
+`NAME_fix_syms()` turns them into the process's. The rows of the unit's
+`send` table are sorted again after the same change.
+
+## Class ids
+
+A unit's classes take the ids from `--unit-base N` up. The first line of
+code of the entry file starts with `N` empty modules under
+`SpinelUnitBase`, which take the ids below `N`. `sp_unit_join` stops the
+process when the ids of two units meet. The root's ids start at 0.
+
+A hook of the runtime passes an id to the unit that holds it (a name to
+the first unit that knows it, for an exception class), and any other id
+to the root's hook.
+
+## Names
+
+The names a kernel exports take the unit's name: `NAME_init`,
+`NAME_init_try`, `NAME_class_to_s`, `NAME_ext_methods`, `NAME_ext_send`,
+`NAME_ext_send_block`, `NAME_ext_send_kw`, `NAME_exc_subclass_ids`,
+`NAME_exc_subclass_count`, `NAME_syms`. The method bodies are `static`.
+The header of a unit declares these names and has a guard of its own.
+
+## Loading a unit at run time
+
+A shared object of a unit links no runtime. The host links
+`lib/libspinel_rt_unithost.a` (`make runtime-unithost`, the runtime with
+its helpers not hidden) whole, with `-force_load` or `--whole-archive`,
+and exports its symbols (`-rdynamic`, `-Wl,-export_dynamic` on macOS).
+`test/units/runtime_so` is the example.
+
+## Limits
+
+- The hooks of the second list (equality, hash, `<=>`, `coerce`, the
+  conversions, the exception text and layout) are not passed on by class
+  id yet. A unit's objects answer them only inside the unit; elsewhere the
+  root's hook takes them and falls back to the default.
+- The class ids are fixed when the unit is compiled. A link or a load
+  that finds two units with overlapping ids stops; compile one again with
+  another `--unit-base`. Moving the base to link time needs every class
+  id the compiler writes to go through one helper.
+- A unit's Ruby globals (`$x`) are its own.
+- A unit built with threads (`SP_THREADS`) is not tested yet.

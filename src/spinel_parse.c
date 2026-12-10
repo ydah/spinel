@@ -6329,6 +6329,39 @@ static void sp_entry_data_attach(SpGraphFile *r, size_t n, const char *path) {
    file is flattened: its requires resolved (each target file a file of the
    graph, read in its turn) and the names it uses added to `facts`. 0 when it
    could not be read or parsed (reported). */
+/* --unit-base N: the unit's classes take the ids from N on. The entry's first
+   line of code starts with N modules that take the ids below N: one
+   constant, SpinelUnitBase, and the lines keep their numbers. The magic
+   comments above that line stay where they are. */
+extern int g_unit_base;
+static char *sp_unit_pad(char *text, size_t *lenp) {
+  if (!text || g_unit_base <= 0) return text;
+  size_t at = 0, n = *lenp;
+  int in_doc = 0;
+  while (at < n) {
+    size_t e = at;
+    while (e < n && text[e] != '\n') e++;
+    size_t q = at;
+    while (q < e && (text[q] == ' ' || text[q] == '\t' || text[q] == '\r')) q++;
+    if (in_doc) in_doc = !(e - at >= 4 && !strncmp(text + at, "=end", 4));
+    else if (e - at >= 6 && !strncmp(text + at, "=begin", 6)) in_doc = 1;
+    else if (q < e && text[q] != '#') break;
+    at = e < n ? e + 1 : e;
+  }
+  size_t cap = 32 + (size_t)g_unit_base * 24, pl = 0;
+  char *out = malloc(n + cap + 1);
+  if (!out) { fprintf(stderr, "spinel_parse: out of memory\n"); exit(1); }
+  memcpy(out, text, at);
+  pl += (size_t)snprintf(out + at + pl, cap - pl, "module SpinelUnitBase;");
+  for (int i = 1; i < g_unit_base; i++) pl += (size_t)snprintf(out + at + pl, cap - pl, "module P%d;end;", i);
+  pl += (size_t)snprintf(out + at + pl, cap - pl, "end;");
+  memcpy(out + at + pl, text + at, n - at);
+  out[n + pl] = 0;
+  *lenp = n + pl;
+  free(text);
+  return out;
+}
+
 static int sp_graph_read(SpLoadGraph *g, int f, const char *source_file, SpNames *facts) {
   const char *path = f ? g->file[f] : source_file;
   if (!f) sp_main_path = source_file;
@@ -6349,6 +6382,7 @@ static int sp_graph_read(SpLoadGraph *g, int f, const char *source_file, SpNames
        declarations beside the link) */
     tlen = 0;
     char *text = sp_lib_text_appended(read_file_len(path, &tlen), &tlen, f ? g->found[f] : source_file, tier);
+    if (!f) text = sp_unit_pad(text, &tlen);
     if (!text) { fprintf(stderr, "spinel_parse: cannot open '%s'\n", path); return 0; }
     r->text = text;
     r->text_len = tlen;

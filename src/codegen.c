@@ -718,6 +718,9 @@ const char *g_ext_classes = NULL;      /* --ext-class: classes whose instance me
 const char *g_ext_target = NULL;       /* --ext cruby: generate the host shim */
 const char *g_ext_feature = NULL;      /* Init_<feature> / require name (from -o) */
 char *g_ext_header_text = NULL;
+const char *g_unit_name = NULL;      /* --unit: a unit that joins the runtime of a root kernel */
+int g_unit_base = 0;                 /* --unit-base: the first class id of the unit */
+int g_unit_root = 0;                 /* --unit-root: a kernel that units join */
 char *g_ext_shim_text = NULL;
 
 /* --repr-check (#7100 Phase E, R1): each return of emit_boxed and
@@ -11548,12 +11551,18 @@ static void emit_proc_literal_here(Compiler *c, int create, Buf *b) {
          kinds this particular proc uses */
       comp_sym_intern(c, "req");
       comp_sym_intern(c, "opt");
-      buf_printf(&g_procs, "static const sp_sym _proc_kinds_%s[] = {", pid);
-      for (int k = 0; k < meta_count; k++) buf_printf(&g_procs, "%s(sp_sym)%d", k ? ", " : "", comp_sym_intern(c, pkind[k]));
+      /* (a unit's hold its own ids until it joins: unit_sym_fix) */
+      const char *cq = g_unit_name ? "" : "const ", *cast = g_unit_name ? "" : "(sp_sym)";
+      buf_printf(&g_procs, "static %ssp_sym _proc_kinds_%s[] = {", cq, pid);
+      for (int k = 0; k < meta_count; k++) buf_printf(&g_procs, "%s%s%d", k ? ", " : "", cast, comp_sym_intern(c, pkind[k]));
       buf_puts(&g_procs, "};\n");
-      buf_printf(&g_procs, "static const sp_sym _proc_names_%s[] = {", pid);
-      for (int k = 0; k < meta_count; k++) buf_printf(&g_procs, "%s(sp_sym)%d", k ? ", " : "", pname[k]);
+      buf_printf(&g_procs, "static %ssp_sym _proc_names_%s[] = {", cq, pid);
+      for (int k = 0; k < meta_count; k++) buf_printf(&g_procs, "%s%s%d", k ? ", " : "", cast, pname[k]);
       buf_puts(&g_procs, "};\n");
+      if (g_unit_name) {
+        unit_sym_fix(c, "_proc_kinds_", pid, meta_count);
+        unit_sym_fix(c, "_proc_names_", pid, meta_count);
+      }
       snprintf(meta_args, sizeof meta_args, "_proc_kinds_%s, _proc_names_%s", pid, pid);
     }
     else snprintf(meta_args, sizeof meta_args, "NULL, NULL");
@@ -22916,6 +22925,8 @@ static void scan_prologue_features(Compiler *c) {
        fallbacks only when BOTH are absent. */
     if (g_emit_sym_rt || g_emit_class_names) { g_emit_sym_rt = 1; g_emit_class_names = 1; }
   }
+  /* the units name their Symbols and their classes through the root's */
+  if (g_unit_root) { g_emit_sym_rt = 1; g_emit_class_names = 1; }
 }
 
 /* ---- collect-mode unit state ----
@@ -26142,6 +26153,92 @@ static uint32_t sym_hash_n(const char *s, size_t n) {
   "for(size_t i=0;i<n;i++){h^=(unsigned char)s[i];h*=16777619u;}" \
   "h^=h>>16;h*=0x7feb352du;h^=h>>15;return h;}\n"
 
+/* --unit: the names a kernel exports take the unit's name, so units with
+   classes and methods of the same names link into one program
+   (docs/internals/unit.md). */
+static const char *const unit_renamed[] = {
+  "sp_class_to_s", "sp_ext_methods", "sp_ext_send", "sp_ext_send_block", "sp_ext_send_kw",
+  "sp_exc_subclass_ids", "sp_exc_subclass_count", NULL
+};
+static void emit_unit_prelude(Buf *b) {
+  buf_puts(b, "#define SPINEL_UNIT 1\n");
+  for (int i = 0; unit_renamed[i]; i++)
+    buf_printf(b, "#define %s %s_%s\n", unit_renamed[i], g_unit_name, unit_renamed[i] + 3);
+}
+
+/* --unit: the header names what the unit exports by the unit's names, and
+   one program includes the headers of several units. */
+static void unit_header_names(Buf *hb) {
+  Buf o = {0};
+  char guard[300];
+  snprintf(guard, sizeof guard, "SPINEL_UNIT_%s_H", g_unit_name);
+  for (const char *p = hb->p; *p; ) {
+    if (!strncmp(p, "SPINEL_EXT_H\n", 13)) { buf_puts(&o, guard); p += 12; continue; }
+    int hit = 0;
+    for (int i = 0; unit_renamed[i] && !hit; i++) {
+      size_t n = strlen(unit_renamed[i]);
+      if (!strncmp(p, unit_renamed[i], n) && p[n] == '(') {
+        buf_printf(&o, "%s_%s", g_unit_name, unit_renamed[i] + 3);
+        p += n;
+        hit = 1;
+      }
+    }
+    if (!hit) buf_putn(&o, p++, 1);
+  }
+  free(hb->p);
+  *hb = o;
+}
+
+/* --unit: an array of Symbols in a static initializer holds the unit's ids,
+   which the unit's init turns into the root's (NAME_fix_syms). */
+static Buf g_unit_symfix;
+void unit_sym_fix(Compiler *c, const char *pre, const char *name, int n) {
+  (void)c;
+  buf_printf(&g_unit_symfix, "for(int i=0;i<%d;i++)if(%s%s[i]>=0)%s%s[i]=%s_syms[%s%s[i]];",
+             n, pre, name, pre, name, g_unit_name, pre, name);
+}
+static void emit_unit_symfix(Buf *b) {
+  buf_printf(b, "static void %s_fix_syms(void){%s}\n", g_unit_name, g_unit_symfix.p ? g_unit_symfix.p : "");
+  free(g_unit_symfix.p);
+  memset(&g_unit_symfix, 0, sizeof g_unit_symfix);
+}
+
+/* --unit: the unit's Symbols are the root's. Each literal reads the id the
+   root gave its name, from NAME_syms, which NAME_bind_syms fills before the
+   unit's code runs. */
+static void emit_unit_syms(Compiler *c, Buf *b) {
+  int ns = c->nsymbols;
+  buf_printf(b, "sp_sym %s_syms[%d];\n", g_unit_name, ns > 0 ? ns : 1);
+  buf_printf(b, "static void %s_bind_syms(void){", g_unit_name);
+  if (ns > 0) buf_printf(b, "for(int i=0;i<%d;i++)%s_syms[i]=sp_sym_intern_n(sp_sym_names[i],sp_str_byte_len(sp_sym_names[i]));", ns, g_unit_name);
+  buf_puts(b, "}\n");
+}
+
+/* --unit: a Symbol literal `(sp_sym)N` reads the unit's table. All the
+   literals of the C are of this form, and no other text is: the compiler
+   writes an id it interned as `(sp_sym)%d`. */
+/* ponytail: a pass over the text; a literal written as a bare `%d` is
+   missed. Route the literals through one helper if one turns up. */
+static void unit_sym_literals(Buf *b) {
+  if (!b->p) return;
+  Buf o = {0};
+  const char *p = b->p, *q;
+  while ((q = strstr(p, "(sp_sym)")) != NULL) {
+    q += 8;
+    buf_putn(&o, p, (size_t)(q - p));
+    if (*q >= '0' && *q <= '9') {
+      const char *e = q;
+      while (*e >= '0' && *e <= '9') e++;
+      buf_printf(&o, "%s_syms[%.*s]", g_unit_name, (int)(e - q), q);
+      q = e;
+    }
+    p = q;
+  }
+  buf_puts(&o, p);
+  free(b->p);
+  *b = o;
+}
+
 /* The symbol table runtime (under g_emit_sym_rt), emitted after all method and
    main bodies are generated so symbols interned during emission are included in
    sp_sym_names[] and sp_sym_htab[]. */
@@ -26178,6 +26275,7 @@ static void emit_sym_rt(Compiler *c, Buf *b) {
       }
       buf_puts(b, "};\n");
     }
+    if (g_unit_name) { emit_unit_syms(c, b); return; }
     /* sp_sym_intern_n finds a static name through this open-addressing table
        rather than by comparing it with every name: a slot holds the name's
        hash in its high half and its id + 1 in its low half (0 is empty). It
@@ -26456,7 +26554,8 @@ static void emit_class_name_rt(Compiler *c, Buf *b) {
     buf_puts(b, "case -176:return SPL(\"Thread::Queue\");case -177:return SPL(\"Thread::SizedQueue\");");
     buf_puts(b, "case -178:return SPL(\"Thread::ConditionVariable\");case -179:return SPL(\"Fiber\");");
     buf_puts(b, "case -180:return SPL(\"MatchData\");");
-    buf_puts(b, "default:return sp_str_empty;} }\n\n");
+    /* (a unit names a class of another unit or of the root through the process) */
+    buf_puts(b, g_unit_name ? "default:return sp_unit_class_name(c);} }\n\n" : "default:return sp_str_empty;} }\n\n");
     /* sp_class_to_s is the class's identity key (a Class.new class keeps the
        compiler's name for it, which raise, rescue and sp_class_eq resolve by).
        A Class.new class prints as its constant once one is assigned and as
@@ -27649,6 +27748,7 @@ char *codegen_program(const NodeTable *nt) {
      external linkage so a host TU including the emitted header resolves to
      THIS TU's definitions; the macro flips the header's prototypes off
      `static` before the include (ext-design.md, Layer 1). */
+  if (g_unit_name) emit_unit_prelude(&b);
   if (g_ext_init_name) buf_puts(&b, "#define SPINEL_EXT_KERNEL 1\n");
   /* --gc=none: the program defines the collector pointer itself, as NULL
      (the runtime's is weak, lib/sp_alloc.c), so nothing names the collector;
@@ -27671,6 +27771,7 @@ char *codegen_program(const NodeTable *nt) {
   if (c->n_cext_extensions) buf_puts(&b, "#define SP_CEXT 1\n/* SPINEL_USES_CEXT */\n");
   tcg = cg_phase(tcg, "cg_prepare");
   emit_runtime_include(c, &b, 0);
+  if (g_unit_name) buf_printf(&b, "#include \"sp_unit.h\"\nstatic void %s_fix_syms(void);\n", g_unit_name);
   if (g_gc_none) buf_puts(&b, "void (*sp_gc_collect_fn)(void) = NULL;   /* --gc=none */\n");
   if (c->n_cext_extensions) {
     buf_puts(&b, "#include \"sp_cext.h\"\nstatic void _sp_cext_setup(void);\nstatic sp_RbVal _sp_cext_dispatch(int, const char *, sp_RbVal, int, const sp_RbVal *, sp_Proc *);\n");
@@ -27691,7 +27792,7 @@ char *codegen_program(const NodeTable *nt) {
   /* the static symbol table goes here once all bodies have finished interning
      symbols (codegen can intern late symbols during emission) */
   size_t sym_at = b.len;
-  if (g_emit_sym_rt) g_has_dyn_syms = 1;
+  if (g_emit_sym_rt && !g_unit_name) g_has_dyn_syms = 1;   /* (a unit's are the root's) */
   emit_class_name_rt(c, &b);
   /* Threaded-runtime marker: the driver greps for this and links the
      -DSP_THREADS runtime variant (libspinel_rt_mt.a) plus -lpthread instead of
@@ -28207,10 +28308,22 @@ char *codegen_program(const NodeTable *nt) {
       "  return 1;\n}\n", g_ext_init_name,
       /* (a message built when it is read: sp_super_nomethod_text) */
       prog_super_names_class(c) ? "sp_exc_msg_resolve(sp_exc_msg[sp_exc_top], sp_exc_obj[sp_exc_top])" : "sp_exc_msg[sp_exc_top]");
+    if (g_unit_name)
+      buf_printf(body, "static sp_Unit %s_unit = { \"%s\", %d, %d };\n",
+                 g_unit_name, g_unit_name, g_unit_base, c->nclasses);
     buf_printf(body, "void %s(void){\n", g_ext_init_name);
     buf_puts(body, "    SP_GC_SAVE();\n");
     main_frame_ins = body->len;
-    if (g_re_init_needed) buf_puts(body, "    sp_tu_init();\n");
+    if (g_unit_name) {
+      /* the unit's Symbols, then its hooks, which sp_unit_join takes off the
+         runtime's (lib/sp_unit.h) */
+      buf_puts(body, "    { sp_UnitHooks _uh;\n");
+      if (g_emit_sym_rt) buf_printf(body, "    %s_bind_syms(); %s_fix_syms();\n", g_unit_name, g_unit_name);
+      buf_puts(body, "    sp_unit_save(&_uh);\n#ifndef SP_GC_NONE\n    sp_gc_install_tu_hooks();\n#endif\n");
+      if (g_re_init_needed) buf_puts(body, "    sp_tu_init();\n");
+      buf_printf(body, "    sp_unit_join(&%s_unit, &_uh); }\n", g_unit_name);
+    }
+    else if (g_re_init_needed) buf_puts(body, "    sp_tu_init();\n");
     /* the library's top level searches $LOAD_PATH as the program's would */
     emit_load_path_seed(c, body);
     if (g_uses_threads || g_uses_thread_current) buf_puts(body, "    sp_sched_init();\n");
@@ -28450,6 +28563,7 @@ char *codegen_program(const NodeTable *nt) {
   }
   if (g_emit_sym_rt && !g_tu_poly_values)
     buf_insert_at(&b, no_poly_at, "#define SP_TU_NO_POLY_VALUES 1\n");
+  if (g_unit_name) { unit_sym_literals(&b); emit_unit_symfix(&b); }
   if (g_debug) bt_block_table(&b);
   if (g_line_map) line_map_reanchor(&b);
   free(g_procs.p); free(g_proc_protos.p);
@@ -28476,6 +28590,7 @@ char *codegen_program(const NodeTable *nt) {
     buf_puts(&hb, "#define SPINEL_EXT_HOST 1  /* runtime globals resolve to the kernel TU */\n");
     emit_runtime_include(c, &hb, 1);
     buf_printf(&hb, "void %s(void);\n", g_ext_init_name);
+    if (g_unit_name) buf_printf(&hb, "const char *%s_class_to_s(sp_Class c);   /* the names of the unit's classes */\n", g_unit_name);
     buf_printf(&hb, "int %s_try(void (*fn)(void *), void *ctx, const char **cls, const char **msg);\n\n",
                g_ext_init_name);
     Buf sigs; memset(&sigs, 0, sizeof sigs);
@@ -28488,6 +28603,7 @@ char *codegen_program(const NodeTable *nt) {
     free(sigs.p);
     if (g_ext_classes && *g_ext_classes) ext_emit_contract_decls(&hb);
     buf_puts(&hb, "\n#endif\n");
+    if (g_unit_name) unit_header_names(&hb);
     free(g_ext_header_text);
     g_ext_header_text = hb.p;
     if (g_ext_target && sp_streq(g_ext_target, "cruby"))

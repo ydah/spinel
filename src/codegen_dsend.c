@@ -454,7 +454,8 @@ void emit_dsend_table(Compiler *c, Buf *b) {
       if (ok) {
         Buf r = {0};
         n = dt_emit_rows(c, k, side, &fns, &r);
-        if (n) buf_printf(&rows, "static const sp_DsendRow sp_dtab_r%d_%d[] = {\n%s};\n", k, side, r.p);
+        /* (a unit's rows hold its own Symbol ids until it joins, sp_dsend_install_unit) */
+        if (n) buf_printf(&rows, "static %ssp_DsendRow sp_dtab_r%d_%d[] = {\n%s};\n", g_unit_name ? "" : "const ", k, side, r.p);
         free(r.p);
       }
       if (n) buf_printf(&cls, "  { sp_dtab_r%d_%d, %d, %d },\n", k, side, n, dt_parent(c, k));
@@ -476,8 +477,12 @@ void emit_dsend_table(Compiler *c, Buf *b) {
               "  sp_exc_stage_recv(recv);\n"
               "  return sp_raise_nomethod(sp_sprintf(\"%s method '%s' called for %s\", why == SP_DSEND_MISS_PRIVATE ? \"private\" : \"protected\", m, sp_nomethod_recv_desc(recv)));\n"
               "}\n");
-  buf_printf(b, "static const sp_DsendTable sp_dtab_root = { %d, sp_dtab_inst, sp_dtab_meta, (sp_sym)%d, sp_dtab_miss };\n",
-             c->nclasses, g_dt.mm >= 0 ? comp_sym_intern(c, "method_missing") : -1);
-  buf_puts(b, "static void sp_dtab_install(void) { sp_dsend_install(&sp_dtab_root); }\n");
+  buf_printf(b, "static %ssp_DsendTable sp_dtab_root = { %d, sp_dtab_inst, sp_dtab_meta, %s%d, sp_dtab_miss };\n",
+             g_unit_name ? "" : "const ", c->nclasses, g_unit_name ? "" : "(sp_sym)",
+             g_dt.mm >= 0 ? comp_sym_intern(c, "method_missing") : -1);
+  if (g_unit_name)
+    buf_printf(b, "static void sp_dtab_install(void) { sp_dsend_install_unit(&sp_dtab_root, %d, %s_syms); }\n",
+               g_unit_base, g_unit_name);
+  else buf_puts(b, "static void sp_dtab_install(void) { sp_dsend_install(&sp_dtab_root); }\n");
   free(fns.p); free(rows.p); free(cls.p);
 }

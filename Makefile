@@ -785,7 +785,7 @@ build/sp_cold.o: lib/sp_cold.c $(RT_HDRS)
 
 SP_RT_LIB = lib/libspinel_rt.a
 
-RT_MEMBERS = sp_bigint sp_crypto sp_pack sp_time sp_core sp_net sp_system sp_gc sp_slab sp_alloc sp_dtoa sp_marshal sp_format sp_format_nf sp_string sp_inspect sp_poly_cold sp_array sp_str sp_str_cold sp_str_crypt sp_hash sp_proc sp_exc sp_re sp_random sp_fiber sp_sched sp_io sp_iobuffer sp_cold sp_enum_str sp_process sp_process_status sp_rtclass sp_dsend
+RT_MEMBERS = sp_bigint sp_crypto sp_pack sp_time sp_core sp_net sp_system sp_gc sp_slab sp_alloc sp_dtoa sp_marshal sp_format sp_format_nf sp_string sp_inspect sp_poly_cold sp_array sp_str sp_str_cold sp_str_crypt sp_hash sp_proc sp_exc sp_re sp_random sp_fiber sp_sched sp_io sp_iobuffer sp_cold sp_enum_str sp_process sp_process_status sp_rtclass sp_dsend sp_unit
 
 # Opt-in runtime for carried C extensions. The regular archive has no hook
 # branches or extension state, preserving its instruction stream.
@@ -961,6 +961,17 @@ BUNDLED_NATIVE_PIC_OBJS = $(BUNDLED_NATIVE_OBJS:.o=_pic.o)
 BUNDLED_NATIVE_MT_PIC_OBJS = $(BUNDLED_NATIVE_OBJS:.o=_mt_pic.o)
 
 runtime-pic: $(BUNDLED_NATIVE_PIC_OBJS) $(BUNDLED_NATIVE_MT_PIC_OBJS)
+
+# ---- The runtime of a host that loads units (docs/units.md) ----
+# A unit loaded at run time (dlopen) links no runtime: it calls the host's.
+# The host links this archive whole (-force_load / --whole-archive) and
+# exports its symbols (-rdynamic); its helpers are not hidden.
+SP_RT_UNITHOST_LIB = lib/libspinel_rt_unithost.a
+UNITHOST_DEF = -DSP_RT_VISIBLE
+$(eval $(call RT_VARIANT_RULES,$(SP_RT_UNITHOST_LIB),build/unithost,$$(COPT),$$(UNITHOST_DEF),,$$(PLATFORM_OBJ)))
+
+.PHONY: runtime-unithost
+runtime-unithost: $(SP_RT_UNITHOST_LIB)
 
 # ---- ThreadSanitizer build of the threaded runtime (Phase 1 validation) ----
 # Not built by default (TSan slows the build and binary); `make tsan-archive` on demand.

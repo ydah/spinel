@@ -5,6 +5,7 @@
  * this file.
  */
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "sp_alloc.h"   /* sp_raise_cls, sp_box_sym */
@@ -40,6 +41,42 @@ static inline unsigned sp_dsend_cache_slot(const sp_DsendClass *tab, int32_t ci,
 void sp_dsend_install(const sp_DsendTable *t) {
   sp_dsend_tab = t;
   memset(sp_dsend_cache, 0, sizeof sp_dsend_cache);
+}
+
+/* The tables of the units (spinel --unit): a unit's table answers the class
+   ids from its base up to its ncls, the root's table the rest. */
+#define SP_DSEND_UNITS_MAX 64
+static struct { const sp_DsendTable *t; int32_t base; } sp_dsend_units[SP_DSEND_UNITS_MAX];
+static int sp_dsend_nunits;
+
+static int sp_dsend_row_cmp(const void *a, const void *b) {
+  sp_sym x = ((const sp_DsendRow *)a)->sym, y = ((const sp_DsendRow *)b)->sym;
+  return (x > y) - (x < y);
+}
+
+/* The unit's rows name its Symbols by its own ids: each takes the id of the
+   process (syms), and the rows are sorted again for sp_dsend_own. */
+void sp_dsend_install_unit(sp_DsendTable *t, int32_t base, const sp_sym *syms) {
+  if (sp_dsend_nunits == SP_DSEND_UNITS_MAX) sp_raise_cls("RuntimeError", "spinel: too many units with a method table");
+  for (int side = 0; side < 2; side++) {
+    const sp_DsendClass *tab = side ? t->meta : t->inst;
+    for (int32_t ci = 0; ci < t->ncls; ci++) {
+      sp_DsendRow *rows = (sp_DsendRow *)tab[ci].rows;
+      for (int32_t i = 0; i < tab[ci].n; i++) rows[i].sym = syms[rows[i].sym];
+      if (tab[ci].n > 1) qsort(rows, (size_t)tab[ci].n, sizeof *rows, sp_dsend_row_cmp);
+    }
+  }
+  if (t->mm_sym != (sp_sym)-1) t->mm_sym = syms[t->mm_sym];
+  sp_dsend_units[sp_dsend_nunits].t = t;
+  sp_dsend_units[sp_dsend_nunits].base = base;
+  sp_dsend_nunits++;
+  memset(sp_dsend_cache, 0, sizeof sp_dsend_cache);
+}
+
+static const sp_DsendTable *sp_dsend_table_of(int32_t ci) {
+  for (int i = sp_dsend_nunits - 1; i >= 0; i--)
+    if (ci >= sp_dsend_units[i].base && ci < sp_dsend_units[i].t->ncls) return sp_dsend_units[i].t;
+  return sp_dsend_tab;
 }
 
 /* The row of `name` in class ci's own rows, or NULL. */
@@ -85,7 +122,8 @@ static sp_RbVal sp_dsend_call(const sp_DsendTable *t, const sp_DsendRow *r, sp_R
 }
 
 sp_RbVal sp_dsend_dyn(sp_RbVal recv, sp_sym name, int argc, const sp_RbVal *argv, struct sp_Proc *blk, int kwpos, int public_only) {
-  const sp_DsendTable *t = sp_dsend_tab;
+  const sp_DsendTable *t = sp_dsend_nunits && (recv.tag == SP_TAG_OBJ || recv.tag == SP_TAG_CLASS)
+                           ? sp_dsend_table_of(recv.cls_id) : sp_dsend_tab;
   if (!t) sp_raise_cls("NotImplementedError", "spinel: no method table for a send by a run-time name");
   const sp_DsendClass *tab = NULL;
   int32_t ci = -1;

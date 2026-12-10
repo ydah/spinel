@@ -2,6 +2,22 @@
 #ifndef SP_RUNTIME_H
 #define SP_RUNTIME_H
 
+/* A unit (spinel --unit) shares the runtime of the process it joins: the
+   state a program's TU defines is the root kernel's, as it is for a host
+   (docs/internals/unit.md). */
+#if defined(SPINEL_UNIT) && !defined(SPINEL_EXT_HOST)
+#define SPINEL_EXT_HOST 1
+#endif
+/* State there is one of per process: static in a program's one TU, defined
+   by a kernel, and the kernel's in a unit. */
+#if defined(SPINEL_UNIT)
+#define SP_UNIT_STATE(decl, ...) extern decl
+#elif defined(SPINEL_EXT_KERNEL)
+#define SP_UNIT_STATE(decl, ...) decl __VA_ARGS__
+#else
+#define SP_UNIT_STATE(decl, ...) static decl __VA_ARGS__
+#endif
+
 /* Platform feature-test macros (_DARWIN_C_SOURCE for MAP_ANON) live at the top
    of sp_types.h so every translation unit that includes it defines them before
    the first system header. Must precede <stdio.h>. */
@@ -1510,9 +1526,9 @@ sp_Argv sp_argv;   /* type in sp_argf.h; storage here, populated by main() */
 #endif
 /* ARGV as the general Array (sp_argf.h), in lib/sp_poly_cold.c */
 sp_PolyArray *sp_get_ARGV_poly(void);
-static const char *sp_program_name = SPL("");
+SP_UNIT_STATE(const char *sp_program_name, = SPL(""));
 /* `$\ = s`: what Kernel#print writes after its arguments; NULL (nil) until assigned */
-static const char *sp_ors = NULL;
+SP_UNIT_STATE(const char *sp_ors, = NULL);
 
 /* ARGF: a pseudo-IO that reads the files named in ARGV in sequence, or stdin
    when ARGV is empty (a `-` filename also means stdin). The state is a single
@@ -13111,9 +13127,11 @@ static inline void sp_catch_check_depth(void) {
 }
 /* shared counter (not SP_TLS) so `catch { |tag| }` autotags are globally
    unique; see sp_brk_seq for the same shape */
-static sp_int sp_catch_seq = 0;
+SP_UNIT_STATE(sp_int sp_catch_seq, = 0);
 /* markers for the catch/throw tags that are single objects: nil, true, false */
-static const char sp_catch_nil_tag, sp_catch_true_tag, sp_catch_false_tag;
+SP_UNIT_STATE(const char sp_catch_nil_tag, );
+SP_UNIT_STATE(const char sp_catch_true_tag, );
+SP_UNIT_STATE(const char sp_catch_false_tag, );
 /* The tag and the kind a boxed value makes: a Symbol or a String matches by
    name (kind 0), an Integer by value and anything else by identity (kind 1).
    A boxed tag's kind is not known until it is thrown or caught (#4523). */
@@ -13205,7 +13223,7 @@ extern SP_TLS int *sp_brk_recur_mark;            /* walk-path depth at scope ent
 extern SP_TLS volatile int sp_brk_top;
 /* shared counter (not SP_TLS) so serials are globally unique; see
    sp_proc_home_seq for the same shape */
-static sp_int sp_brk_seq = 1;
+SP_UNIT_STATE(sp_int sp_brk_seq, = 1);
 static sp_int sp_brk_push(void) {
   /* Fixed-depth stack like sp_exc / sp_catch: guard the push so pathological
      nesting (e.g. deep recursion through .each/.map) fails loudly instead of
@@ -13310,7 +13328,7 @@ static void sp_mark_brk_vals(void) {
    are globally unique across workers (a lambda may be called on a different
    worker than it was created on); the bump is atomic in the threaded build. */
 extern SP_TLS sp_proc_home *sp_proc_ret_head;
-static sp_int sp_proc_home_seq = 0;
+SP_UNIT_STATE(sp_int sp_proc_home_seq, = 0);
 static sp_int sp_proc_home_next(void) {
 #ifdef SP_THREADS
   return SP_ATOMIC_FETCH_ADD(&sp_proc_home_seq, 1, __ATOMIC_RELAXED);
@@ -13856,8 +13874,8 @@ sp_IntArray *sp_file_binread_bytes(const char *path);
 #define SP_AT_EXIT_MAX 256
 #endif
 struct sp_Proc;
-static struct sp_Proc *sp_at_exit_hooks[SP_AT_EXIT_MAX];
-static sp_int sp_at_exit_count = 0;
+SP_UNIT_STATE(struct sp_Proc *sp_at_exit_hooks[SP_AT_EXIT_MAX], );
+SP_UNIT_STATE(sp_int sp_at_exit_count, = 0);
 /* Threaded build: the table is shared by every worker, and on the exit, abort
    and uncaught-raise paths the drain runs on main while the helper workers are
    still executing green threads (CRuby keeps them alive across the hooks too),
@@ -13866,7 +13884,7 @@ static sp_int sp_at_exit_count = 0;
    since it may register another. No-op in the single-threaded build, the way
    SP_HEAP_LOCK is, so that build compiles the code it did. */
 #ifdef SP_THREADS
-static pthread_mutex_t sp_at_exit_lock = PTHREAD_MUTEX_INITIALIZER;
+SP_UNIT_STATE(pthread_mutex_t sp_at_exit_lock, = PTHREAD_MUTEX_INITIALIZER);
 #define SP_AT_EXIT_LOCK()   pthread_mutex_lock(&sp_at_exit_lock)
 #define SP_AT_EXIT_UNLOCK() pthread_mutex_unlock(&sp_at_exit_lock)
 #else
@@ -15643,7 +15661,7 @@ void sp_sig_thread_dispatch(void) {
    sp_trap_call does). A trap the program sets replaces it (sp_signal_trap). Armed
    by a program that starts no thread: the signal may arrive on any OS thread of a
    scheduler, and the raise has to land in the main Ruby thread (#7202). */
-#ifndef SPINEL_EXT_HOST
+#if !defined(SPINEL_EXT_HOST) || defined(SPINEL_UNIT)   /* (a unit polls the signals as a program does) */
 extern volatile int sp_sig_pending_flag;
 extern volatile int sp_sig_default_pending[2];
 extern void (*sp_sig_default_raiser)(int);

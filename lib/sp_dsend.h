@@ -59,6 +59,9 @@ typedef struct {
 
 /* The program's table, installed by its sp_tu_init. */
 void sp_dsend_install(const sp_DsendTable *t);
+/* A unit's table (spinel --unit), for the class ids from base up to t->ncls;
+   syms maps the unit's Symbol ids to the process's. */
+void sp_dsend_install_unit(sp_DsendTable *t, int32_t base, const sp_sym *syms);
 /* recv.send(name, *argv, &blk), or public_send with public_only. kwpos as a
    Method call's (1: no keywords, 2: the last argument is the keywords).
    argv is the caller's, rooted. */

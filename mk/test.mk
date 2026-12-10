@@ -593,6 +593,14 @@ test-corpus-summary: test-corpus-results
 # an untyped entry that `new` one class compile, so do a typed entry and an
 # --ext-class table that `new` one class, and an
 # --ext-entry list longer than 2048 bytes exports every method it names.
+# units-test: the programs of test/units, each a root kernel and units that
+# share its runtime (docs/units.md, tools/units_test.sh). A CI job of its
+# own until it is stable, then a leg of the gate.
+.PHONY: units-test
+units-test: $(SPINEL) $(SP_RT_UNITHOST_LIB)
+	@tools/units_test.sh
+	@SPINEL_GC_STRESS=2 SPINEL_GC_VERIFY=1 tools/units_test.sh
+
 ext-test: $(SPINEL) $(SP_RT_LIB) $(SP_RT_MT_LIB) $(SP_RT_PIC_LIB) $(SP_RT_MT_PIC_LIB) $(BUNDLED_NATIVE_PIC_OBJS) $(SPINEL_TIMEOUT) $(PLATFORM_OBJ)
 	@tmp=$$(mktemp -d /tmp/spinel-ext.XXXXXX); ok=1; \
 	$(SPINEL) test/ext/kernel.rb -c --no-line-map \
