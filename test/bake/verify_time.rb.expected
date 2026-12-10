@@ -1,0 +1,1 @@
+spinel: lib/clock.rb:3: --bake-verify: two runs of stage 0 give two values of Clock::NOW; the value depends on something other than its inputs

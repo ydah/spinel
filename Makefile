@@ -2377,6 +2377,12 @@ test-run: load-graph-test decl-test
 load-graph-test: $(SPINEL)
 	@tools/load_graph_check.sh
 
+# Build-time constant initialization, `# spinel: bake` (tools/bake_check.sh,
+# docs/bake.md). A leg of its own for now: not in make test or make gate.
+.PHONY: bake-test
+bake-test: $(SPINEL)
+	@SPINEL=$(abspath $(SPINEL)) tools/bake_check.sh
+
 # The parser's warnings at compile time, -w's under -w (tools/parse_warnings_check.sh).
 .PHONY: parse-warnings-test
 test-run: parse-warnings-test

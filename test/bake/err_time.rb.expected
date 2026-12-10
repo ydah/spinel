@@ -1,0 +1,1 @@
+spinel: lib/err_time.rb:3: ErrTime::STAMP: the clock is read (Time.now) at build time (stage 0 of `# spinel: bake`); allow it with --bake-allow=time

@@ -1,0 +1,1 @@
+spinel: lib/err_not_def.rb:5: not a definition: a file with a `# spinel: bake` constant holds definitions only; move the constant to such a file

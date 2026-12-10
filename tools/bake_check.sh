@@ -1,0 +1,45 @@
+#!/bin/sh
+# make bake-test: build-time constant initialization (docs/bake.md).
+#
+# Each test/bake/NAME.rb builds with the flags of its `# bake-flags:` line.
+# The output of the program, or the first line of the compiler's error,
+# must equal NAME.rb.expected. Then: a second build of the same inputs runs
+# no stage 0, a change of an input runs it again, and a baked program runs
+# with its data gone.
+set -u
+SPINEL=${SPINEL:-$(pwd)/spinel}
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/spinel-bake.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+export SPINEL_CACHE_DIR="$tmp/cache"
+export BAKE_GREETING=hello
+pass=0
+fail=0
+ok() { pass=$((pass + 1)); }
+ng() { fail=$((fail + 1)); echo "bake-test: FAIL $1"; }
+
+cd test/bake || exit 1
+for t in *.rb; do
+  flags=$(sed -n 's/^# bake-flags: //p' "$t")
+  # shellcheck disable=SC2086
+  if "$SPINEL" "$t" -o "$tmp/bin" $flags >/dev/null 2>"$tmp/err"; then
+    "$tmp/bin" >"$tmp/out" 2>&1
+  else
+    grep -v '^spinel: bake: ' "$tmp/err" | head -1 >"$tmp/out"
+  fi
+  if cmp -s "$tmp/out" "$t.expected"; then ok; else ng "$t"; diff "$t.expected" "$tmp/out" | head -10; fi
+  rm -f "$tmp/bin"
+done
+
+# The cache, and a program with its data gone.
+cp -R . "$tmp/proj"
+cd "$tmp/proj" || exit 1
+build() { SPINEL_BAKE_LOG=1 "$SPINEL" kana.rb -o "$tmp/kana" --bake-input='data/*' 2>&1 | grep -c 'stage 0 cached'; }
+[ "$(build)" = 0 ] && ok || ng "the first build runs stage 0"
+[ "$(build)" = 1 ] && ok || ng "a second build of the same inputs runs no stage 0"
+printf 'ta\t\343\202\277\n' >>data/kana.tsv
+[ "$(build)" = 0 ] && ok || ng "a changed input runs stage 0 again"
+rm -rf data
+[ "$("$tmp/kana" | tail -1)" = 4 ] && ok || ng "a baked program runs with its data gone"
+
+echo "bake-test: $pass passed, $fail failed"
+[ "$fail" = 0 ]
