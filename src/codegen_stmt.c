@@ -20601,6 +20601,79 @@ static int emit_named_slot_container(Compiler *c, int v, LocalVar *lv, Buf *b) {
   return 1;
 }
 
+/* A frozen Array of n Integers, Floats or Strings, as a static object
+   (sp_StaticIntArray, lib/sp_types.h) that constant `key` takes: no code
+   builds it. el[i] is each element's C text: a constant expression (a
+   String's is its literal's handle). The elements are const, since
+   nothing writes a frozen Array's elements (docs/internals/bake.md). */
+static void emit_static_array(TyKind t, char **el, int n, const char *key, Buf *b, int indent) {
+  const char *et = t == TY_INT_ARRAY ? "sp_int" : t == TY_FLOAT_ARRAY ? "sp_float" : "sp_strelem";
+  const char *st = t == TY_INT_ARRAY ? "Int" : t == TY_FLOAT_ARRAY ? "Float" : "Str";
+  emit_indent(b, indent);
+  buf_puts(b, "{\n");
+  emit_indent(b, indent + 1);
+  /* (a String's handle is not a constant of type const sp_strelem: the
+     elements of Strings are const in the pointer, not in what it points at) */
+  buf_printf(b, "static %s const _sd[%d] = {", et, n);
+  for (int i = 0; i < n; i++) buf_printf(b, "%s%s", i ? "," : "", el[i]);
+  buf_puts(b, "};\n");
+  emit_indent(b, indent + 1);
+  buf_printf(b, "static sp_Static%sArray _so = SP_STATIC_%s_ARRAY(_so, _sd, %d);\n", st,
+             t == TY_INT_ARRAY ? "INT" : t == TY_FLOAT_ARRAY ? "FLOAT" : "STR", n);
+  emit_indent(b, indent + 1);
+  buf_printf(b, "cst_%s = &_so.a;\n", key);
+  emit_indent(b, indent);
+  buf_puts(b, "}\n");
+}
+
+/* The handle of the frozen literal of bytes s, n long, as a constant
+   expression: `(&_fzl_<name>_o.s)` */
+static void emit_static_str_handle(const char *s, size_t n, Buf *b) {
+  Buf t = {0};
+  emit_str_literal_n(&t, s, n, 1);
+  buf_printf(b, "(&_fzl_%s_o.s)", fzl_id_name(fzl_text_id(t.p)));
+  free(t.p);
+}
+
+/* B3: a constant whose value is `[e, ...].freeze`, each e an Integer, a
+   Float or a String literal (the kind of the constant's Array), is a static
+   object (emit_static_array). Only a constant's: a literal elsewhere makes
+   a new Array each time it runs.
+   ponytail: a write that runs twice (in a loop) takes the one object twice,
+   where CRuby makes two equal ones; equal? alone tells them apart. */
+static int emit_static_const_array(Compiler *c, int v, TyKind t, const char *key, Buf *b, int indent) {
+  const NodeTable *nt = c->nt;
+  if (t != TY_INT_ARRAY && t != TY_FLOAT_ARRAY && t != TY_STR_ARRAY) return 0;
+  if (v < 0 || nt_kind(nt, v) != NK_CallNode || !nt_str(nt, v, "name") || strcmp(nt_str(nt, v, "name"), "freeze") != 0 ||
+      nt_ref(nt, v, "arguments") >= 0 || nt_ref(nt, v, "block") >= 0) return 0;
+  int r = nt_ref(nt, v, "receiver");
+  if (r < 0 || nt_kind(nt, r) != NK_ArrayNode) return 0;
+  int n = 0;
+  const int *els = nt_arr(nt, r, "elements", &n);
+  if (n == 0) return 0;
+  NodeKind want = t == TY_INT_ARRAY ? NK_IntegerNode : t == TY_FLOAT_ARRAY ? NK_FloatNode : NK_StringNode;
+  for (int i = 0; i < n; i++) {
+    if (nt_kind(nt, els[i]) != want) return 0;
+    if (want == NK_IntegerNode && nt_str(nt, els[i], "bigval")) return 0;
+    if (want == NK_FloatNode && !nt_content(nt, els[i])) return 0;
+  }
+  char **el = sp_xcalloc((size_t)n, sizeof *el);
+  for (int i = 0; i < n; i++) {
+    Buf e = {0};
+    if (want == NK_IntegerNode) emit_int_lit(&e, nt_int(nt, els[i], "value", 0));
+    else if (want == NK_FloatNode) buf_puts(&e, nt_content(nt, els[i]));
+    else {
+      const char *s = nt_str(nt, els[i], "content");
+      emit_static_str_handle(s ? s : "", s ? nt_str_len(nt, els[i], "content") : 0, &e);
+    }
+    el[i] = e.p;
+  }
+  emit_static_array(t, el, n, key, b, indent);
+  for (int i = 0; i < n; i++) free(el[i]);
+  free(el);
+  return 1;
+}
+
 /* A constant marked `# spinel: bake` (bake.h): its value is the Marshal
    bytes stage 0 wrote, loaded where the value's code stood, which does not
    run. The load answers a general Array or Hash; the constant's kind is
@@ -21111,6 +21184,11 @@ static int emit_attr_global_const_write_stmt(Compiler *c, int id, Buf *b, int in
       return 1;
     }
     if (!isg && emit_baked_const(c, id, lv, key, &h, b, indent)) return 1;
+    if (!isg && !lv->init_guarded && !h.r.handle && emit_static_const_array(c, v, lv->type, key, b, indent)) {
+      emit_const_flag_set(lv, key, b, indent);
+      emit_const_write_last_value(lv, key, b, indent);
+      return 1;
+    }
     if (!isg && lv->init_guarded) {
       /* flag the const as in-progress while its Class.new runs, so a
          self-referential read inside initialize raises NameError */

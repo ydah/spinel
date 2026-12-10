@@ -377,14 +377,33 @@ struct sp_String_s {
    the live bytes. No sweep reaches it, since no list holds it, and it
    holds nothing collectable, so a store of it needs no barrier
    (wb_value_never_young). */
+/* The header of a static GC object `g` (a frozen String literal above, a
+   static frozen Array below): it links to itself, `old`, `pinned` and
+   `frozen`, a size of 0, no scan and no finalizer. */
+#define SP_STATIC_GC_HDR(g) { .next = &(g), .frozen = 1, .pinned = 1, .old = 1 }
 typedef struct sp_StringLiteral { sp_gc_hdr g; struct sp_String_s s; } sp_StringLiteral;
 /* The constant initializer of literal object `o` over its bytes `d`, `len`
    bytes long: a static's initializer cannot be a function's answer. */
 #define SP_STRING_LITERAL_INIT(o, d, len) \
-  { { .next = &(o).g, .frozen = 1, .pinned = 1, .old = 1 }, { (char *)(d), (len), (len) + 1, 0, 0, 0 } }
+  { SP_STATIC_GC_HDR((o).g), { (char *)(d), (len), (len) + 1, 0, 0, 0 } }
 typedef struct sp_String_s *sp_strelem;
 /* head: the slots a shift stepped past (SP_ARR_BUF, above) */
 typedef struct{sp_strelem*data;sp_int len;sp_int cap;int32_t frozen;int32_t head;sp_strelem inline_data[SP_STRARR_INLINE];}sp_StrArray;
+/* A frozen Array of Integers, Floats or frozen Strings that the generated
+   unit defines statically (a constant's `[...].freeze`, a baked value): the
+   header of SP_STATIC_GC_HDR and the Array, whose elements `d` are a static
+   of their own, const when nothing writes them (docs/internals/bake.md).
+   No collector list holds it, and it holds nothing collectable: a String
+   element is a static literal. The header lies right before the Array, as
+   sp_gc_alloc lays them out. */
+typedef struct { sp_gc_hdr g; sp_IntArray a; } sp_StaticIntArray;
+typedef struct { sp_gc_hdr g; sp_FloatArray a; } sp_StaticFloatArray;
+typedef struct { sp_gc_hdr g; sp_StrArray a; } sp_StaticStrArray;
+_Static_assert(offsetof(sp_StaticIntArray, a) == sizeof(sp_gc_hdr) && offsetof(sp_StaticFloatArray, a) == sizeof(sp_gc_hdr) &&
+               offsetof(sp_StaticStrArray, a) == sizeof(sp_gc_hdr), "a static Array's header lies right before it");
+#define SP_STATIC_INT_ARRAY(o, d, n) { SP_STATIC_GC_HDR((o).g), { .data = (sp_int *)(d), .len = (n), .cap = (n), .frozen = 1 } }
+#define SP_STATIC_FLOAT_ARRAY(o, d, n) { SP_STATIC_GC_HDR((o).g), { .data = (sp_float *)(d), .len = (n), .cap = (n), .frozen = 1 } }
+#define SP_STATIC_STR_ARRAY(o, d, n) { SP_STATIC_GC_HDR((o).g), { .data = (sp_strelem *)(d), .len = (n), .cap = (n), .frozen = 1 } }
 /* One representation (string-one-repr-design.md): an element
    of a String container -- an Array's, a Hash's value -- is the String handle,
    so a change through any name shows in the container. The element's faces:
