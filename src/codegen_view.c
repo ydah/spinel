@@ -213,6 +213,16 @@ void view_hold_handle(int slot) {
   if (slot >= 0 && slot < g_n_argov && (g_argov_flag[slot] & ARGOV_HELD)) g_argov_flag[slot] |= ARGOV_HANDLE;
 }
 int view_held_handle(int node) { return view_held(node) && view_latest_has(node, ARGOV_HANDLE); }
+void view_retain(int slot) {
+  if (slot >= 0 && slot < g_n_argov && (g_argov_flag[slot] & ARGOV_RAN))
+    g_argov_flag[slot] |= ARGOV_RETAINED;
+}
+int view_retained(int node) {
+  if (node < 0) return 0;
+  for (int i = g_n_argov - 1; i >= 0; i--)
+    if (g_argov_node[i] == node && (g_argov_flag[i] & ARGOV_RETAINED)) return 1;
+  return 0;
+}
 
 
 /* The stack is full: the program nests more conditionals, rescue modifiers
@@ -238,7 +248,9 @@ static int view_open(Compiler *c, int id, int kind, int v) {
   view_stack[tok].kind = kind;
   view_stack[tok].saved = (int)c->ntype[id];
   view_stack[tok].val = v;
+  unsigned long e0 = comp_ty_edits;
   comp_set_ntype(c, id, (TyKind)v);
+  comp_view_ty_edits += comp_ty_edits - e0;
   view_nodes++;
   return tok;
 }
@@ -542,7 +554,9 @@ void view_nil_test_written(Compiler *c, int recv) {
 int view_push_nilnarrow(Compiler *c, int id, TyKind t) {
   int tok = view_open_mark(VK_NILNARROW, id, (int)t, NULL);
   view_stack[tok].c = c;
+  unsigned long e0 = comp_ty_edits;
   comp_touch_node(c, id);
+  comp_view_ty_edits += comp_ty_edits - e0;
   view_nodes++;
   return tok;
 }
@@ -566,10 +580,15 @@ static void view_close(int tok) {
     if (g_argov_node[view_stack[tok].id] == BIND_PARKED(view_stack[tok].saved)) g_argov_node[view_stack[tok].id] = view_stack[tok].saved;
     return;
   }
-  if (view_stack[tok].kind == VK_TYPE)
+  if (view_stack[tok].kind == VK_TYPE) {
+    unsigned long e0 = comp_ty_edits;
     comp_set_ntype(view_stack[tok].c, view_stack[tok].id, (TyKind)view_stack[tok].saved);
-  else if (view_stack[tok].kind == VK_NILNARROW)
+    comp_view_ty_edits += comp_ty_edits - e0;
+  } else if (view_stack[tok].kind == VK_NILNARROW) {
+    unsigned long e0 = comp_ty_edits;
     comp_touch_node(view_stack[tok].c, view_stack[tok].id);
+    comp_view_ty_edits += comp_ty_edits - e0;
+  }
   view_nodes--;
 }
 
