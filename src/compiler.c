@@ -763,6 +763,7 @@ void comp_free(Compiler *c) {
   analyze_util_caches_free(c);
   codegen_stmt_caches_free();
   ysa_free();
+  free(c->ts_site);
   for (int i = 0; i < 8; i++) free(c->mc_ring[i]);
   free_str_vec(c->rsc_names, c->n_rsc_names);
   for (int i = 0; i < c->n_cext_extensions; i++) { free(c->cext_extensions[i].name); free(c->cext_extensions[i].init); }
@@ -5836,9 +5837,9 @@ static void cv_build(Compiler *c) {
 }
 int comp_class_may_be_value(Compiler *c, int k) {
   if (k < 0 || k >= c->nclasses || !c->nt) return 1;
-  /* A writer's value temporary (emit_setter_assign_value) appends a local
-     variable read at each site it emits, and rebuilding over the whole
-     table for each of them made this most of a large program's codegen. */
+  /* Synthetic local variable reads appended during codegen leave class-value
+     uses unchanged; skip rebuilding over the whole table when only local reads
+     were appended. */
   if (c->cls_value && c->cls_value_n == c->nclasses && c->cls_value_nodes < c->nt->count &&
       nt_appended_only_local_reads(c->nt, c->cls_value_nodes))
     c->cls_value_nodes = c->nt->count;
@@ -6550,7 +6551,7 @@ static void vsite_build(Compiler *c, int toplevel) {
     }
   }
   c->vs.version = nt->version;
-  c->vs.base_ver = nt->version - nt->read_version - nt->str_swap_ver;
+  c->vs.base_ver = nt->version - nt->str_swap_ver;
   c->vs.built_clean = nt->nstr_swaps == 0;
   c->vs.gen = comp_scope_index_gen();
   c->vs.toplevel = toplevel;
@@ -6593,7 +6594,7 @@ static void vsite_sync(Compiler *c) {
       return;
     }
     if (c->vs.built_clean && nt->count >= c->vs.nodes &&
-        (nt->version - nt->read_version - nt->str_swap_ver) == c->vs.base_ver &&
+        (nt->version - nt->str_swap_ver) == c->vs.base_ver &&
         vsite_swaps_harmless(nt)) {
       if (nt->count > c->vs.nodes) {
         int n = nt->count;
@@ -6723,8 +6724,10 @@ int comp_kind_next(const Compiler *c, int id) {
    symbol or string spelling the name (define_method, a dynamic send,
    attr_reader; not the literal a retargeted send's name was), or a symbol
    built at run time, which may reach the call through include, extend
-   or a reopened Object or Kernel. Nor when it reads `$_` through a `print` with no arguments (a
-   symbol or string spelling `print` counts too), or through a unary `~`. Nor
+   or a reopened Object or Kernel. Nor when it may read `$_` through a
+   `print` of splats alone or a `print` it names as a symbol or a string (a
+   `print` with no arguments is given `$_`, and a `~` on a Regexp reads it
+   as `$_` does). Nor
    when it names BasicObject, whose instances have no Kernel#gets, unless the
    call's self is known to have Kernel (kernel_self: a send whose target is
    Kernel's function, cplan_send_kernel_fn): a bare call may run with one as
@@ -6765,17 +6768,11 @@ static int bare_gets_scan(const Compiler *c, const NodeTable *nt) {
       int splats_only = 1;
       for (int k = 0; k < ac; k++)
         if (nt_kind(nt, av[k]) != NK_SplatNode) splats_only = 0;
-      if (cn && sp_streq(cn, "print") && splats_only) found |= BGS_LAST;
-      /* `~re` is Regexp#~, a match against $_. `~5`, `~x` and `~self` are
-         Integer#~ (builtins/integer.rb spells the last in bit_length, so any
-         program that requires securerandom has one), and a bare gets beside
-         them is still ARGF's. Syntax only: a regexp literal, interpolated or
-         not, is the match; a Regexp held in a variable is not seen. */
-      if (cn && sp_streq(cn, "~") && ac == 0) {
-        int rcv = nt_ref(nt, i, "receiver");
-        if (rcv < 0 || nt_kind(nt, rcv) == NK_RegularExpressionNode ||
-            nt_kind(nt, rcv) == NK_InterpolatedRegularExpressionNode) found |= BGS_LAST;
-      }
+      /* a print of splats alone may print $_ (`print(*[])`); one with no
+         arguments is given $_ (desugar_print_last_line), and a ~ on a
+         Regexp reads it as `$_` does (desugar_gets_sets_lastline) */
+      if (cn && sp_streq(cn, "print") && splats_only && ac > 0) found |= BGS_LAST;
+      if (cn && sp_streq(cn, "~") && ac == 0 && nt_ref(nt, i, "receiver") < 0) found |= BGS_LAST;
     }
     if (v && sp_streq(v, "gets")) found |= BGS_OWN;
     if (v && sp_streq(v, "print")) found |= BGS_LAST;
@@ -7103,8 +7100,7 @@ LocalVar *scope_local(Scope *s, const char *name) {
   }
   return NULL;
 }
-/* The index after a local is appended to (kept) or removed from the table
-   (dropped: the slots after it moved). */
+/* Update the name->index hash after a local is appended to `locals`. */
 void scope_locals_appended(Scope *s) {
   if (!s->lidx) return;
   if (s->nlocals * 4 > s->lidx_cap) { free(s->lidx); s->lidx = NULL; s->lidx_cap = 0; }
@@ -7112,10 +7108,6 @@ void scope_locals_appended(Scope *s) {
 }
 static unsigned g_locals_gen = 0;
 unsigned comp_locals_gen(void) { return g_locals_gen; }
-void scope_locals_removed(Scope *s) {
-  g_locals_gen++;
-  free(s->lidx); s->lidx = NULL; s->lidx_cap = 0;
-}
 
 typedef struct { const char *slot, *wr; int frame, decl, node; } LnEntry;
 static int ln_by_slot(const void *x, const void *y) {
@@ -7357,12 +7349,25 @@ const char *comp_super_bowner(Compiler *c, const Scope *s, const char *uname) {
    of the def that won: the method table's "a name runs its last def", asked
    here, at the reader's site, as the table's answer for s's own name. That is
    master's answer; where a call reaches the earlier def it runs the last
-   def's body, owed to the per-site question (one clone per reached version). */
+   def's body, owed to the per-site question (one clone per reached version).
+   A version entry of a class that inherits the name defines none of its own
+   (its versions are an ancestor's): it runs the clone of the nearest
+   ancestor's def, as that ancestor's own entry does. */
 int comp_scope_pf_clone(Compiler *c, const Scope *s) {
   if (s->pf_clone) return s->pf_clone - 1;
   if (!s->pf_by_name || !s->name) return -1;
-  int last = call_target(c, -1, s->class_id, s->name, s->class_id < 0 ? CT_TOP : CT_OWN | (s->is_cmethod ? CT_CMETHOD : 0), NULL);
-  return last >= 0 && last != s->idx && c->scopes[last].pf_clone ? c->scopes[last].pf_clone - 1 : -1;
+  int fl = s->class_id < 0 ? CT_TOP : CT_OWN | (s->is_cmethod ? CT_CMETHOD : 0);
+  int last = call_target(c, -1, s->class_id, s->name, fl, NULL);
+  if (last >= 0 && last != s->idx && c->scopes[last].pf_clone) return c->scopes[last].pf_clone - 1;
+  if (!s->entry || s->class_id < 0) return -1;
+  for (int k = c->classes[s->class_id].parent, steps = 0; k >= 0 && steps < c->nclasses; k = c->classes[k].parent, steps++) {
+    int a = call_target(c, -1, k, s->name, fl, NULL);
+    if (a < 0 || a == s->idx) continue;
+    if (c->scopes[a].pf_clone) return c->scopes[a].pf_clone - 1;
+    if (c->scopes[a].pf_by_name) return comp_scope_pf_clone(c, &c->scopes[a]);
+    return -1;
+  }
+  return -1;
 }
 
 const Scope *comp_super_site(Compiler *c, const Scope *s) {
@@ -7670,6 +7675,10 @@ const char *comp_scope_def_name(Compiler *c, const Scope *s) {
   const char *u = comp_scope_user_name(s);
   /* (a define_method's copy an alias made keeps the name of the method it copies) */
   if (s->name && s->def_node >= 0 && nt_kind(c->nt, s->def_node) != NK_DefNode && s->alias_of) return s->alias_of;
+  /* (the method a define_singleton_method makes in place of the module method it stands in answers that name,
+     dsm_memo_name) */
+  if (s->name && s->def_node >= 0 && nt_kind(c->nt, s->def_node) == NK_CallNode && strncmp(s->name, "__memo ", 7) == 0)
+    return s->name + 7;
   if (!s->name || s->def_node < 0 || nt_kind(c->nt, s->def_node) != NK_DefNode) return u;
   const char *dn = nt_str(c->nt, s->def_node, "name");
   if (!dn) return u;
@@ -7909,6 +7918,11 @@ int allocate_on_own_class(Compiler *c, int id) {
   int recv = nt_ref(nt, id, "receiver");
   /* (a class method `allocate` of the program's own answers the call) */
   if (cplan_own_allocate(c, id, cid)) return -1;
+  /* (self in a reopened builtin's instance method is the builtin's boxed
+     value, or a subclass's, with no struct of the reopening's: its
+     `self.class` is a class value, and so is self in its class method:
+     cplan_class_value_allocate) */
+  if (is_builtin_reopen(c->classes[cid].name)) return -1;
   if (s->is_cmethod) return (recv < 0 || nt_kind(nt, recv) == NK_SelfNode) ? cid : -1;
   return self_class_base_ci(c, recv);
 }
