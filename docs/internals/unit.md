@@ -85,6 +85,34 @@ with no exception text of its own asks the owner (`sp_unit_exc_text`).
 `test/units/hooks` uses another unit's objects as Hash keys, sorts them,
 coerces them and rescues its exception.
 
+## Interfaces and imported classes
+
+`src/unit_iface.c` reads an interface (`spinel iface`, `tools/iface.rb`)
+and builds the prelude: one line put before the entry's first line of
+code (`sp_unit_pad` in `src/spinel_parse.c`). The prelude pads the class
+ids with modules up to each imported unit's base, `require_relative`s
+that unit's stub (written to a temporary file) so its classes get the
+owner's ids, pads up to the unit's own base, and declares the unit's
+public classes in the interface's order. A builtin library the entry
+uses (`builtins/enumerable.rb`) defines its modules before the prelude;
+`unit_pad_check` sees the first pad at another id and runs the compile
+again with that many pads fewer (`SPINEL_UNIT_SHIFT`).
+
+In the importer, every method of a stub class is a forwarder
+(`emit_unit_import_method` in `src/codegen.c`): it boxes self and the
+arguments, finds the owner's thunk once per class through
+`sp_unit_import` and the owner's `NAME_ext_methods` table, calls it and
+unboxes the answer by the declared type. The stub's bodies give an
+example value of the declared type (`[Item.new("", 0)]`), which the seed
+of a container of objects cannot pin; a seeded return of an imported
+method holds as declared (`Scope.unit_import`).
+
+`unit_check` (codegen) refuses a subclass of another unit's class, a
+method added to one, a transparent method that reads an instance
+variable, and an owner whose methods do not match its interface.
+`unit_ctypes` lists the C types at the boundary for the manifest, which
+`spinel link` (`tools/link.rb`) compares.
+
 ## Limits
 
 - A call on a value of unknown class goes to the owner of another unit's

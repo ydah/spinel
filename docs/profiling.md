@@ -430,3 +430,41 @@ error is reported at the generated file. The file's `# spinel: defer-refusals`
 comment (docs/limitations.md) also still applies: the lines under a marker
 defer their refusals as the `.rb` they are in does, whatever file the marker
 names.
+
+## Rebuilds of a program of units
+
+`tools/units_bench.sh` builds the program of `test/scale/gen_units.sh K`
+as one file and as four units (`spinel link --plan`, docs/units.md), and
+times a rebuild after three edits. Wall seconds on an Apple M-series
+laptop (2026-12); the units column names the units compiled again.
+
+| K | build | cold | literal in a body | interface type | transparent body |
+|---|---|---|---|---|---|
+| 100 | one file | 31.0 | 30.6 | - | 27.4 |
+| 100 | one file, --incremental | 4.3 | 2.8 | - | 2.6 |
+| 100 | units | 30.4 | 11.3 (service) | 4.3 (all four) | 30.0 (all four) |
+| 400 | one file | 14.7 | 14.7 | - | 14.7 |
+| 400 | one file, --incremental | 16.9 | 11.0 | - | 10.4 |
+| 400 | units | 143.8 | 58.1 (service) | 43.2 (all four) | 143.0 (all four) |
+
+(At K=400 the plain build splits its C with `--jobs`; at K=100 it does
+not.) The units recompile only what the fingerprints say, but each unit
+is one C file that `cc -O2` compiles whole: the service unit at K=400 is
+10.6 MB of C, 11.5 s of Spinel and 22.5 s of `cc`. Its stubs of the 400
+model classes, their forwarders and their rows in the unit's own method
+table make up a part of it (8.5 MB without the rows, but a dynamic call
+in the unit still needs them).
+`--incremental` splits and caches the C, so it wins every column. A
+change to an interface's type that keeps the C the same is cheap (the
+`.o` is kept by the hash of the C).
+
+The cost of a call, 10^8 calls of a method that answers its argument:
+
+| call | ns per call |
+|---|---|
+| a method of the same unit | 0.23 |
+| a method of another unit (opaque) | 2.3 |
+| a transparent method of another unit | 0.24 |
+
+An opaque call boxes its argument and answer and calls the owner's
+thunk through a pointer, which the C compiler cannot inline.

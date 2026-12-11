@@ -31,6 +31,10 @@ pass=0; fail=0
 for dir in "$@"; do
   dir=${dir%/}
   name=$(basename "$dir")
+  if [ -x "$dir/run.sh" ]; then   # a test of its own (test/units/link)
+    if sh "$dir/run.sh" "$SPINEL"; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
+    continue
+  fi
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/spinel-units.XXXXXX")
   objs=""; so=""; ok=1
   mt=""; whole=$(whole_of libspinel_rt_unithost.a); libs="-lm"

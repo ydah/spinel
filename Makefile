@@ -361,8 +361,8 @@ SPINEL_OBJ  += build/csrc/order_plan.o
 SPINEL_HDRS += src/sha256.h
 SPINEL_OBJ  += build/csrc/sha256.o
 # --incremental's native step: preprocess, split into units, build.
-SPINEL_HDRS += src/unit_cache.h src/pre_const.h
-SPINEL_OBJ  += build/csrc/unit_cache.o build/csrc/pre_const.o
+SPINEL_HDRS += src/unit_cache.h src/pre_const.h src/unit_iface.h
+SPINEL_OBJ  += build/csrc/unit_cache.o build/csrc/pre_const.o build/csrc/unit_iface.o
 
 build/csrc:
 	@mkdir -p build/csrc
@@ -1070,7 +1070,7 @@ regexp: $(SP_RT_LIB) $(SP_BIGINT_NONE_OBJ) $(SP_RT_MT_LIB) $(SP_RT_NOGC_LIB) $(S
 # cc -- the same as the compiler. Each tools/<name>.rb becomes bin/spinel-<name>,
 # beside the compiler, so the `spinel-<name>` command is found next to `spinel`.
 # A tool that no longer fits the subset breaks the build, which keeps them honest.
-TOOL_NAMES = doctor reduce flatten diff bisect cext-build
+TOOL_NAMES = doctor reduce flatten diff bisect cext-build iface link
 TOOL_BINS  = $(addprefix bin/spinel-,$(TOOL_NAMES))
 # A tool links the bundled packages it requires (cext-build: json and tmpdir;
 # spin: tmpdir), so their objects come first. Without them, `make

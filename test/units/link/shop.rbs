@@ -1,0 +1,3 @@
+module Shop
+  def self.run: () -> void
+end

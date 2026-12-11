@@ -1,5 +1,6 @@
 #define SP_NODE_FACT_OWNER 1
 #include <assert.h>
+#include "unit_iface.h"
 #include "compiler.h"
 #include "sp_strtab.h"
 #include "repr.h"
@@ -1804,6 +1805,7 @@ ClassInfo *comp_class_new(Compiler *c, const char *name, int def_node) {
   c->anon_struct_ids_valid = 0;
   memset(ci, 0, sizeof(*ci));
   ci->idx = c->nclasses - 1;
+  if (name) unit_pad_check(name, ci->idx);
   comp_ver_grow(&comp_class_ver, &comp_class_ver_cap, c->nclasses);
   comp_touch_global_r(5);    /* a new class is a change of the tables */
   { ci->ctor_reachable = 1; comp_touch_class(ci->idx); }   /* conservatively, until compute_instantiated's early pass has looked */

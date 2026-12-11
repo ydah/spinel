@@ -238,3 +238,12 @@ sp_RbVal sp_unit_exc_text(void *e, int message) {
   if (f) return sp_box_str_new(f((sp_Exception *)e));
   return sp_exc_message_idbox((sp_Exception *)e);
 }
+
+sp_ext_thunk sp_unit_import(const sp_ext_method *rows, sp_RbVal recv, const char *name, int argc, int singleton) {
+  for (const sp_ext_method *m = rows; m && m->name; m++) {
+    if (m->singleton != singleton || m->block || m->kw || strcmp(m->name, name)) continue;
+    if (m->argc < 0 ? argc >= -m->argc - 1 : argc == m->argc) return m->fn;
+  }
+  sp_raise_nomethod(sp_sprintf("undefined method '%s' for %s of another unit", name, sp_poly_class_name(recv)));
+  return NULL;
+}

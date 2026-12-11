@@ -1,0 +1,19 @@
+# The interface of unit geo.
+class Item
+  def initialize: (String, Integer) -> void
+  def name: () -> String
+  def price: () -> Integer
+  def with_tax: (Float) -> Float
+  %a{spinel:inline}
+  def cheap?: () -> bool
+  def self.make: (Integer) -> Item
+end
+
+class Cart
+  def initialize: () -> void
+  def add: (Item) -> Cart
+  def total: () -> Integer
+  def size: () -> Integer
+  def items: () -> Array[Item]
+  def scale!: (Array[Integer]) -> Array[Integer]
+end

@@ -1,0 +1,7 @@
+class Item
+mark spinel:inline
+meth price int -
+meth name string -
+mark spinel:frozen
+class Cart
+meth total int -

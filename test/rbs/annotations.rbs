@@ -1,0 +1,12 @@
+# Annotations of spinel (docs/units.md) leave a mark line; others do not.
+class Item
+  %a{spinel:inline}
+  def price: () -> Integer
+  %a{deprecated}
+  def name: () -> String
+end
+
+%a{spinel:frozen}
+class Cart
+  def total: () -> Integer
+end

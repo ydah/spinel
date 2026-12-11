@@ -165,6 +165,20 @@ static bool g_self_scope_is_class = false;
  * class table (@cls_cmeth_*). SINGLETON_INSTANCE (def self?.foo)
  * emits both so seed_class_method on the analyzer side hits whichever
  * the source actually defined. */
+/* The annotations of spinel's own (`%a{spinel:inline}`, `%a{spinel:frozen}`,
+ * docs/units.md) as a `mark` line before the line of the item they annotate.
+ * The analyzer reads no `mark` line; `spinel iface` and its checks do. Other
+ * annotations are left out, as before. */
+static void emit_marks(rbs_node_list_t *annotations, FILE *out) {
+    if (annotations == NULL) return;
+    for (rbs_node_list_node_t *cur = annotations->head; cur != NULL; cur = cur->next) {
+        rbs_ast_annotation_t *a = (rbs_ast_annotation_t *) cur->node;
+        size_t n = (size_t) (a->string.end - a->string.start);
+        if (n > 7 && strncmp(a->string.start, "spinel:", 7) == 0)
+            fprintf(out, "mark %.*s\n", (int) n, a->string.start);
+    }
+}
+
 static void emit_method(rbs_parser_t *p, rbs_ast_members_method_definition_t *m,
                         const char *scope, const char *enclosing_scope, FILE *out) {
     if (m->overloads == NULL || m->overloads->head == NULL) return;
@@ -324,6 +338,7 @@ static void emit_method(rbs_parser_t *p, rbs_ast_members_method_definition_t *m,
     if (!emit_inst && !emit_cls) { sbuf_free(&mname); sbuf_free(&ret); sbuf_free(&ptypes); return; }
 
     emit_position(out, m->base.location.start_byte);
+    emit_marks(m->annotations, out);
     if (emit_inst) fprintf(out, "meth %s %s %s\n",  mname.buf, ret.buf, ptypes.buf);
     if (emit_cls)  fprintf(out, "cmeth %s %s %s\n", mname.buf, ret.buf, ptypes.buf);
 
@@ -558,15 +573,18 @@ static void traverse_decl(rbs_parser_t *p, rbs_node_t *node,
     sbuf_init(&leaf);
     rbs_node_list_t *members = NULL;
 
+    rbs_node_list_t *annotations = NULL;
     if (node->type == RBS_AST_DECLARATIONS_CLASS) {
         rbs_ast_declarations_class_t *c = (rbs_ast_declarations_class_t *) node;
         name_of_type_name(p, c->name, &leaf);
         members = c->members;
+        annotations = c->annotations;
     }
 else if (node->type == RBS_AST_DECLARATIONS_MODULE) {
         rbs_ast_declarations_module_t *m = (rbs_ast_declarations_module_t *) node;
         name_of_type_name(p, m->name, &leaf);
         members = m->members;
+        annotations = m->annotations;
     }
 else {
         /* Skip Interface, Constant, Global, TypeAlias, ClassAlias,
@@ -574,6 +592,7 @@ else {
         sbuf_free(&leaf);
         return;
     }
+    if (members != NULL && members->length > 0) emit_marks(annotations, out);
 
     /* qualified = parent_scope (if any) "_" + leaf -- spinel's
      * nested-class storage uses underscore as separator. */

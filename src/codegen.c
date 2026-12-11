@@ -1,6 +1,7 @@
 #include <limits.h>
 #include <ctype.h>
 #include "codegen_internal.h"
+#include "unit_iface.h"
 #include "order_plan.h"
 #include "call_plan.h"
 #include "method_table_check.h"
@@ -8201,6 +8202,246 @@ static void wrap_root_context(Compiler *c, Scope *s, Buf *b, size_t sig_off, siz
 
 static void emit_env_load(Compiler *c, Scope *dm, Buf *b, NameSet *caps, char *capst, size_t cap);
 static void emit_env_decl(Compiler *c, const Scope *dm);
+static int rbs_method_type_into(Compiler *c, Buf *b, Scope *s);
+static int unit_class_index_named(const char *name) {
+  char b[1024];
+  for (int i = 0; g_unit_iface && i < g_unit_iface->ncls; i++)
+    if (sp_streq(unit_iface_cls_name(g_unit_iface->cls[i], b, sizeof b), name)) return 1;
+  for (int i = 0; i < g_unit_nuses; i++)
+    for (int k = 0; k < g_unit_uses[i]->ncls; k++)
+      if (sp_streq(unit_iface_cls_name(g_unit_uses[i]->cls[k], b, sizeof b), name)) return 1;
+  return 0;
+}
+
+static int unit_class_index(Compiler *c, const char *name) {
+  for (int i = 0; i < c->nclasses; i++)
+    if (c->classes[i].name && sp_streq(class_ruby_name(c, i), name)) return i;
+  return -1;
+}
+
+static void unit_refuse(const char *msg, const char *a, const char *b, const char *d) {
+  fprintf(stderr, "spinel: ");
+  fprintf(stderr, msg, a, b, d);
+  fputc('\n', stderr);
+  exit(1);
+}
+
+/* A slot the interface names a scalar or a class: the inferred type must
+   be the one it names. Containers are left to the representation check of
+   the link (their RBS spelling and their layout are not one to one). */
+static int unit_slot_checked(const char *decl) {
+  static const char *const base[] = { "Integer", "Float", "String", "Symbol", "bool", NULL };
+  for (int i = 0; base[i]; i++) if (sp_streq(decl, base[i])) return 1;
+  return g_unit_iface && unit_class_index_named(decl);
+}
+
+/* The checks of a unit against the interfaces (docs/units.md):
+   - a class of another unit (--use) is not subclassed, reopened, or read
+     for its instance variables;
+   - with --iface, each method of the interface is defined, public, takes
+     the parameters the interface gives it, and has the types it gives. */
+static void unit_check(Compiler *c) {
+  for (int ci = 0; ci < c->nclasses; ci++) {
+    if (!c->classes[ci].name) continue;
+    const char *cn = class_ruby_name(c, ci);
+    UnitIface *u = unit_use_of_class(cn);
+    int par = c->classes[ci].parent;
+    if (!u && par >= 0 && c->classes[par].name) {
+      UnitIface *pu = unit_use_of_class(class_ruby_name(c, par));
+      if (pu) unit_refuse("class %s: its superclass %s belongs to unit %s, and a class of another unit cannot be subclassed",
+                          cn, class_ruby_name(c, par), pu->unit);
+    }
+  }
+  for (int si = 1; si < c->nscopes; si++) {
+    Scope *s = &c->scopes[si];
+    if (s->class_id < 0 || !s->name || !c->classes[s->class_id].name) continue;
+    const char *cn = class_ruby_name(c, s->class_id);
+    UnitIface *u = unit_use_of_class(cn);
+    if (!u) continue;
+    UnitIfaceMethod *m = unit_iface_method(u, cn, s->is_cmethod ? 1 : 0, s->name);
+    if (!m) unit_refuse("class %s belongs to unit %s: it cannot be reopened to define `%s`; add the method to that unit's interface",
+                        cn, u->unit, s->name);
+    if (m->inline_ && scope_uses_ivars(c, si))
+      unit_refuse("the transparent method %s#%s reads an instance variable of a class of unit %s; call a method of its interface instead",
+                  cn, s->name, u->unit);
+  }
+  UnitIface *own = g_unit_iface;
+  for (int k = 0; own && k < own->nm; k++) {
+    UnitIfaceMethod *m = &own->m[k];
+    int single = m->single;
+    const char *name = m->name;
+    if (single && sp_streq(name, "new")) { single = 0; name = "initialize"; }
+    int ci = unit_class_index(c, m->cls);
+    if (ci < 0) unit_refuse("--iface %s: the class %s of the interface is not defined%s", own->path, m->cls, "");
+    int def = -1;
+    int si = single ? comp_cmethod_in_chain(c, ci, name, &def) : comp_method_in_chain(c, ci, name, &def);
+    if (si < 0) {
+      /* an attr_* reader or writer, or a class with no initialize, has no scope */
+      if (sp_streq(name, "initialize")) continue;
+      ClassInfo *ki = &c->classes[ci];
+      int attr = 0;
+      for (int i = 0; i < ki->nreaders && !attr; i++) attr = sp_streq(ki->readers[i], name);
+      for (int i = 0; i < ki->nwriters && !attr; i++) {
+        size_t n = strlen(ki->writers[i]);
+        attr = !strncmp(ki->writers[i], name, n) && name[n] == '=' && !name[n + 1];
+      }
+      if (attr) continue;
+      unit_refuse("--iface %s: %s is in the interface, but the unit does not define it", own->path,
+                  m->cls, "");
+    }
+    Scope *s = &c->scopes[si];
+    char what[600];
+    snprintf(what, sizeof what, "%s%s%s", m->cls, m->single ? "." : "#", m->name);
+    if (!single && !sp_streq(name, "initialize") && comp_method_vis_in_chain(c, ci, name) != SP_VIS_PUBLIC)
+      unit_refuse("--iface %s: %s is not public, so no other unit can call it", own->path, what, "");
+    int declared = 0;
+    const char *open = strchr(m->sig, '('), *close = strchr(m->sig, ')');
+    if (open && close && close > open + 1) { declared = 1; for (const char *q = open + 1; q < close; q++) if (*q == ',') declared++; }
+    if (s->nparams != declared || s->rest_idx >= 0 || s->nrequired != s->nparams)
+      unit_refuse("--iface %s: %s must take exactly the required parameters of its interface (%s)", own->path, what, m->sig);
+    /* ponytail: a method of an included module is compiled once per class
+       that includes it, from types the module's own scope does not hold;
+       its slots are not checked here (the seed still types the copy). */
+    if (!single && s->class_id >= 0 && comp_class_ref_is_module(c, s->class_id)) continue;
+    /* each slot against the type the interface gives it */
+    Buf got; memset(&got, 0, sizeof got);
+    rbs_method_type_into(c, &got, s);
+    const char *dp = open + 1, *gp = got.p ? got.p + 1 : "";
+    for (int i = 0; i <= s->nparams; i++) {
+      char dt[256], gt[256];
+      int last = i == s->nparams;
+      const char *de = last ? NULL : strpbrk(dp, ",)"), *ge = last ? NULL : strpbrk(gp, ",)");
+      if (last) {
+        const char *da = strstr(m->sig, "-> "), *ga = strstr(got.p ? got.p : "", "-> ");
+        snprintf(dt, sizeof dt, "%s", da ? da + 3 : "");
+        snprintf(gt, sizeof gt, "%s", ga ? ga + 3 : "");
+        if (sp_streq(name, "initialize")) break;
+      }
+      else {
+        if (!de || !ge) break;
+        snprintf(dt, sizeof dt, "%.*s", (int)(de - dp), dp);
+        snprintf(gt, sizeof gt, "%.*s", (int)(ge - gp), gp);
+        dp = de + 1; gp = ge + 1;
+        while (*dp == ' ') dp++;
+        while (*gp == ' ') gp++;
+      }
+      if (unit_slot_checked(dt) && !sp_streq(dt, gt)) {
+        char slot[64];
+        if (last) snprintf(slot, sizeof slot, "the return");
+        else snprintf(slot, sizeof slot, "parameter %d", i + 1);
+        fprintf(stderr, "spinel: --iface %s: %s: %s is %s in the interface, but the unit makes it %s\n",
+                own->path, what, slot, dt, gt);
+        exit(1);
+      }
+    }
+    free(got.p);
+  }
+}
+
+static UnitIface *unit_import_of_scope(Compiler *c, const Scope *s);
+/* The C types of method scope s at a unit's boundary, `sp_int(sp_String *)`:
+   the parameters, and the return unless it is `new` (initialize answers
+   nothing, the stub's new the object). */
+static void unit_ctype_of(Compiler *c, Scope *s, int is_new, Buf *b) {
+  if (!is_new) { if (method_is_void(s)) buf_puts(b, "void"); else emit_method_ret_ctype(c, s, b); }
+  buf_puts(b, "(");
+  for (int i = 0; i < s->nparams; i++) {
+    LocalVar *p = scope_local(s, s->pnames[i]);
+    if (i) buf_puts(b, ", ");
+    if (p && p->type != TY_UNKNOWN) emit_slot_ctype(c, p, b); else buf_puts(b, "sp_RbVal");
+  }
+  buf_puts(b, ")");
+}
+
+/* g_unit_ctypes: a line `UNIT:Class#name<TAB>ctypes` for each method of the
+   unit's interface (--iface) and each method it imports (--use), which
+   `spinel link` compares: a Hash or an Array of one layout on one side and
+   another on the other would read garbage. */
+static void unit_ctypes(Compiler *c) {
+  Buf b; memset(&b, 0, sizeof b);
+  UnitIface *own = g_unit_iface;
+  for (int k = 0; own && k < own->nm; k++) {
+    UnitIfaceMethod *m = &own->m[k];
+    int is_new = m->single && sp_streq(m->name, "new");
+    int ci = unit_class_index(c, m->cls), def = -1;
+    if (ci < 0) continue;
+    int si = is_new ? comp_method_in_chain(c, ci, "initialize", &def)
+           : m->single ? comp_cmethod_in_chain(c, ci, m->name, &def) : comp_method_in_chain(c, ci, m->name, &def);
+    if (si < 0 || m->inline_) continue;
+    /* a module's method is compiled per includer (unit_check) */
+    if (!m->single && comp_class_ref_is_module(c, c->scopes[si].class_id)) continue;
+    buf_printf(&b, "%s:%s%s%s\t", own->unit, m->cls, m->single ? "." : "#", m->name);
+    unit_ctype_of(c, &c->scopes[si], is_new, &b);
+    buf_puts(&b, "\n");
+  }
+  for (int si = 1; si < c->nscopes; si++) {
+    Scope *s = &c->scopes[si];
+    UnitIface *u = unit_import_of_scope(c, s);
+    if (!u || !s->reachable) continue;   /* (a method the unit never calls) */
+    int is_new = s->is_cmethod && sp_streq(s->name, "new");
+    buf_printf(&b, "%s:%s%s%s\t", u->unit, class_ruby_name(c, s->class_id), s->is_cmethod ? "." : "#", s->name);
+    unit_ctype_of(c, s, is_new, &b);
+    buf_puts(&b, "\n");
+  }
+  free(g_unit_ctypes);
+  g_unit_ctypes = b.p;
+  g_unit_ncls = c->nclasses;
+}
+
+/* The unit (--use) whose interface declares the class of method scope s,
+   when s is an opaque method of it: its body is a call into that unit. */
+static UnitIface *unit_import_of_scope(Compiler *c, const Scope *s) {
+  if (!g_unit_nuses || s->class_id < 0 || !s->name) return NULL;
+  const char *cn = class_ruby_name(c, s->class_id);
+  UnitIface *u = unit_use_of_class(cn);
+  if (!u) return NULL;
+  UnitIfaceMethod *m = unit_iface_method(u, cn, s->is_cmethod ? 1 : 0, s->name);
+  return m && m->inline_ ? NULL : u;
+}
+
+/* The body of an imported method (docs/internals/unit.md): self and the
+   arguments boxed, the thunk of the owner's table (found once for each
+   class of receiver), and its answer unboxed to the type the interface
+   gives the method. */
+static void emit_unit_import_method(Compiler *c, Scope *s, UnitIface *u, Buf *b) {
+  emit_method_signature(c, s, b);
+  buf_puts(b, " {\n");
+  int n = s->nparams;
+  buf_printf(b, "  sp_RbVal _a[%d];\n", n ? n : 1);
+  for (int i = 0; i < n; i++) {
+    LocalVar *p = scope_local(s, s->pnames[i]);
+    TyKind pt = (p && p->type != TY_UNKNOWN) ? p->type : TY_POLY;
+    char lv[300];
+    snprintf(lv, sizeof lv, "lv_%s", s->pnames[i]);
+    buf_printf(b, "  _a[%d] = ", i);
+    if (p && slot_is_oint(p)) buf_printf(b, "%s(%s)", oint_box(pt), lv);
+    else if (p && p->type != TY_UNKNOWN) { Repr r = repr_of_slot(c, p); emit_boxed_text_h(c, r.as_ty, r.handle, lv, b); }
+    else emit_boxed_text(c, pt, lv, b);
+    buf_printf(b, ";\n  SP_GC_ROOT_RBVAL(_a[%d]);\n", i);
+  }
+  if (s->is_cmethod)
+    buf_printf(b, "  sp_RbVal _self = sp_box_class(%s);\n",
+               cmethod_takes_self_cls(c, s) ? "_sp_cls" : "((sp_Class){ 0, NULL })");
+  else buf_puts(b, "  sp_RbVal _self = sp_box_obj(self, (int)self->cls_id);\n");
+  if (s->is_cmethod && !cmethod_takes_self_cls(c, s))
+    buf_printf(b, "  _self.cls_id = %d;\n", s->class_id);
+  /* ponytail: one cached class per method; a call site cache if a method
+     meets many classes */
+  buf_printf(b, "  static sp_ext_thunk _f;\n  static sp_int _fc = -1;\n"
+                "  if (_fc != _self.cls_id) { _f = sp_unit_import(%s_ext_methods((int)_self.cls_id), _self, ",
+             u->unit);
+  emit_str_literal(b, s->name);
+  buf_printf(b, ", %d, %d); _fc = _self.cls_id; }\n", n, s->is_cmethod ? 1 : 0);
+  buf_printf(b, "  sp_RbVal _r = _f(_self, %d, _a);\n", n);
+  if (method_is_void(s)) buf_puts(b, "  (void)_r;\n}\n");
+  else if (method_ret_is_oint(s)) buf_printf(b, "  return %s(_r);\n}\n", oint_unbox(s->ret));
+  else {
+    buf_puts(b, "  return ");
+    emit_unbox_text_h(c, repr_method_ret_ty(s), repr_method_ret_is_handle(s), "_r", b);
+    buf_puts(b, ";\n}\n");
+  }
+}
+
 static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
   { char grp[UNIT_TAG_MAX];
     /* the unit is named after the function, past its sp_ */
@@ -8226,6 +8467,8 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
     g_cg = sv_cg; free(ypr9.p);
     return;
   }
+  { UnitIface *u = unit_import_of_scope(c, s);
+    if (u) { emit_unit_import_method(c, s, u, b); g_cg = sv_cg; free(ypr9.p); return; } }
   /* a `def recv.m` on a receiver that is not one traced object: refused at
      the def statement (sg_refused_def), which is where the program would
      define it; its body, which has no singleton to belong to, is a stub, as
@@ -22326,6 +22569,8 @@ static int program_needs_class_machinery(Compiler *c) {
   /* ...and a class that mixes a module in: module-aware dispatch and
      Module#include? / < walk the chain with the module (sp_class_le_mod) */
   if (c->ntoplevel_includes > 0) return 1;
+  /* ...and the forwarders of another unit's methods unbox their answers */
+  if (g_unit_nuses > 0) return 1;
   /* a method_defined? only the run time answers reads the table the bank
      writes (emit_refl_method_defined) */
   if (refl_md_dynamic_used(c)) return 1;
@@ -27749,6 +27994,7 @@ char *codegen_program(const NodeTable *nt) {
     each_widened_slot(c, warn_widened_slot, NULL);
     g_ws_pass = WS_ALL;
   }
+  if (g_unit_name) { unit_check(c); }
   const char *sym_out = g_opt_emit_symbol_map;
   if (sym_out) {
     char *json = build_symbol_map_json(c);
@@ -27821,7 +28067,12 @@ char *codegen_program(const NodeTable *nt) {
   if (c->n_cext_extensions) buf_puts(&b, "#define SP_CEXT 1\n/* SPINEL_USES_CEXT */\n");
   tcg = cg_phase(tcg, "cg_prepare");
   emit_runtime_include(c, &b, 0);
-  if (g_unit_name) buf_printf(&b, "#include \"sp_unit.h\"\nstatic void %s_fix_syms(void);\n", g_unit_name);
+  if (g_unit_name) {
+    buf_printf(&b, "#include \"sp_unit.h\"\nstatic void %s_fix_syms(void);\n", g_unit_name);
+    /* the method tables of the units this one imports (--use) */
+    for (int i = 0; i < g_unit_nuses; i++)
+      buf_printf(&b, "const sp_ext_method *%s_ext_methods(int cls_id);\n", g_unit_uses[i]->unit);
+  }
   if (g_gc_none) buf_puts(&b, "void (*sp_gc_collect_fn)(void) = NULL;   /* --gc=none */\n");
   if (c->n_cext_extensions) {
     buf_puts(&b, "#include \"sp_cext.h\"\nstatic void _sp_cext_setup(void);\nstatic sp_RbVal _sp_cext_dispatch(int, const char *, sp_RbVal, int, const sp_RbVal *, sp_Proc *);\n");
@@ -28659,7 +28910,7 @@ char *codegen_program(const NodeTable *nt) {
     free(sigs.p);
     if (g_ext_classes && *g_ext_classes) ext_emit_contract_decls(&hb);
     buf_puts(&hb, "\n#endif\n");
-    if (g_unit_name) unit_header_names(&hb);
+    if (g_unit_name) { unit_header_names(&hb); unit_ctypes(c); }
     free(g_ext_header_text);
     g_ext_header_text = hb.p;
     if (g_ext_target && sp_streq(g_ext_target, "cruby"))

@@ -37,6 +37,72 @@ by an ancestor (`rescue StandardError`). A `throw` reaches its `catch`
 across units. A Symbol is one Symbol in every unit. `at_exit` hooks of
 every unit run when the host exits.
 
+## Units that use each other's classes
+
+A unit can call the classes of another unit by their interface, an RBS
+file. Write the interface of the unit that owns the classes, and build
+the units with `spinel link`:
+
+```rbs
+# geo.rbs
+class Item
+  def initialize: (String, Integer) -> void
+  def price: () -> Integer
+  %a{spinel:inline}
+  def cheap?: () -> bool
+end
+```
+
+```
+# app.plan: unit NAME FILE BASE [iface=RBS] [use=A,B] [src=F,G]
+unit geo  geo.rb  100 iface=geo.rbs
+unit shop shop.rb 300 use=geo
+```
+
+```sh
+spinel link --plan app.plan -o app
+```
+
+`spinel link` runs these steps, which can also be run by hand:
+
+1. `spinel iface geo.rbs --unit geo --base 100 --src geo.rb -o geo.iface`
+   reads the RBS alone (no inference) and writes the interface: the
+   classes, the method types, a fingerprint of them, a fingerprint of
+   the transparent items, and a Ruby stub of the classes.
+2. `spinel geo.rb -c --unit geo --unit-base 100 --iface geo.iface -o geo.c`
+   compiles the owner. The interface seeds its method types; a method
+   whose body answers another type, a missing or private method, or a
+   wrong number of parameters stops the compile.
+3. `spinel shop.rb -c --unit shop --unit-base 300 --use geo.iface -o shop.c`
+   compiles a unit that uses the classes. They get the ids the owner
+   gives them, and their types are the declared ones. A call to one of
+   their methods goes to the owner's method, found once per class.
+4. Each compile writes `NAME.unit.json`, its manifest. `spinel link
+   geo.unit.json shop.unit.json -o app` checks the manifests and links.
+   It stops when a unit was compiled against an interface its owner no
+   longer has, when two units were built by different compilers or with
+   another `--int-overflow`, when the units import each other in a
+   cycle, when their class ids meet, or when two sides lay a value out
+   differently. It runs the units' top levels in the order of their
+   imports.
+
+With `--plan`, a unit is compiled again only when its sources change or
+the fingerprint of an interface it uses changes. A change to a method
+body that keeps the interface compiles only the owner.
+
+A method marked `%a{spinel:inline}` is transparent: its source goes into
+the interface, and a unit that uses it compiles it in. A change to it
+compiles its users again. A transparent method must not read an instance
+variable.
+
+What an interface does not take:
+
+- an overload, a union return, an optional, rest or keyword parameter;
+- a block, except in a transparent method;
+- a subclass of another unit's class, or a method added to it.
+
+`Hash[Symbol, String]` crosses as the Symbol-keyed Hash both units use.
+
 ## Loading a unit at run time
 
 A unit can be a shared object that the host loads with `dlopen`:
@@ -64,3 +130,8 @@ another unit runs.
   calls; give a method that only other units call a call or an RBS type.
 - A unit's Ruby globals are its own.
 - The class ids of a unit are fixed when it is compiled.
+- A call to another unit's method boxes its arguments and its answer.
+- A hook that no class id selects (a conversion, an exception's text)
+  answers with the last unit's version.
+- A unit loaded with `dlopen` is not checked against its manifest
+  (`Spinel::Unit.load` is not written yet).

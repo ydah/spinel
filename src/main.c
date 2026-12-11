@@ -28,6 +28,9 @@
 #include "repr.h"
 #include "csplit.h"
 #include "unit_cache.h"
+#include "unit_iface.h"
+
+static const char *g_unit_int_overflow;   /* --int-overflow, for a unit's manifest */
 #include "decide.h"
 #include "method_table_check.h"
 #include "order_plan.h"
@@ -526,7 +529,12 @@ static void usage(void) {
     "               its exported symbols; docs/units.md)\n"
     "  --unit-base N  The first class id of the unit (default 0)\n"
     "  --unit-root   With --ext-init: a kernel that units join (it keeps\n"
-    "               the Symbol table and the class names of the process)\n"    "  --no-inline-hot  Do not force small leaf methods inline (default: do).\n"
+    "               the Symbol table and the class names of the process)\n"
+    "  --iface FILE  With --unit: the unit's own interface (spinel iface); its\n"
+    "               public classes take the first ids, and each method must\n"
+    "               have the type the interface gives it\n"
+    "  --use FILE    With --unit: import the classes of another unit's\n"
+    "               interface (repeatable)\n"    "  --no-inline-hot  Do not force small leaf methods inline (default: do).\n"
     "                 Forcing is worth a sixth of optcarrot's frame rate and\n"
     "                 costs up to twice the C compile time\n"
     "  --decisions-log=FILE  Write the key of each optimization decision that\n"
@@ -625,6 +633,19 @@ static int analysis_dump_flag(const char *a) {
   if (sp_streq(a, "--dump-implicit")) return g_dump_implicit = 1;
   return sp_streq(a, "--dump-load-record") ? (g_dump_load_record = 1) : 0;
 }
+/* --use: the stubs unit_prelude_build wrote, removed however the compile ends */
+static void unit_stub_remove(void) {
+  for (int i = 0; i < g_unit_nuses; i++) if (g_unit_uses[i]->stub_path) remove(g_unit_uses[i]->stub_path);
+}
+
+static char g_unit_rbs_dir[4096];
+static void unit_rbs_remove(void) {
+  char f[4200];
+  snprintf(f, sizeof f, "%s%ciface.rbs", g_unit_rbs_dir, PATH_SEP);
+  remove(f);
+  rmdir(g_unit_rbs_dir);
+}
+
 /* --rbs: the seed file the extractor wrote, removed however the compile
    ends -- a return from main, or a dump flag's exit from inside the
    analysis (--dump-load-record, --dump-traits, --dump-repr) */
@@ -1194,9 +1215,9 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
              sp_streq(a, "--enable-frozen-string-literal")) {
       i++;   /* the default; accepted for CRuby command-line compatibility */
     }
-    else if (!strncmp(a, "--int-overflow=", 15)) { o->int_overflow = a + 15; i++; }
+    else if (!strncmp(a, "--int-overflow=", 15)) { o->int_overflow = a + 15; g_unit_int_overflow = o->int_overflow; i++; }
     else if (sp_streq(a, "--no-bigint"))   { o->no_bigint = 1; i++; }
-    else if (sp_streq(a, "--int-overflow")) { if (++i < argc) o->int_overflow = argv[i]; i++; }
+    else if (sp_streq(a, "--int-overflow")) { if (++i < argc) o->int_overflow = g_unit_int_overflow = argv[i]; i++; }
     else if (sp_streq(a, "-o"))            { if (++i < argc) o->output = argv[i]; i++; }
     else if (sp_streq(a, "--link"))        { if (++i < argc) o->link_extra[o->n_link_extra++] = argv[i]; i++; }
     else if (sp_streq(a, "-O"))            { if (++i < argc) o->opt_level = argv[i]; i++; }
@@ -1248,6 +1269,10 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     else if (sp_streq(a, "--unit"))      { g_unit_name = ext_option_value(argc, argv, &i, a); }
     else if (sp_streq(a, "--unit-root")) { g_unit_root = 1; i++; }
     else if (sp_streq(a, "--unit-base")) { const char *v = ext_option_value(argc, argv, &i, a); g_unit_base = v ? atoi(v) : 0; }
+    else if (sp_streq(a, "--use"))       { const char *v = ext_option_value(argc, argv, &i, a);
+                                           if (v) { g_unit_uses = sp_xrealloc(g_unit_uses, sizeof *g_unit_uses * (size_t)(g_unit_nuses + 1));
+                                                    g_unit_uses[g_unit_nuses++] = unit_iface_read(v); } }
+    else if (sp_streq(a, "--iface"))     { const char *v = ext_option_value(argc, argv, &i, a); if (v) g_unit_iface = unit_iface_read(v); }
     else if (sp_streq(a, "--ext") && i + 1 < argc) { g_ext_target = argv[i + 1]; i += 2; }
     else if (parse_flag(a))                { i++; }
     else if (sp_streq(a, "-c"))            { o->c_only = 1; i++; }
@@ -1459,6 +1484,20 @@ static int write_ext_artifacts(const char *c_path) {
              (int)(cl > 2 && sp_streq(c_path + cl - 2, ".c") ? cl - 2 : cl), c_path);
     if (!write_text_file(s_path, g_ext_shim_text)) return 1;
     fprintf(stderr, "Wrote %s\n", s_path);
+  }
+  /* --unit: the manifest that spinel link reads (docs/units.md) */
+  if (g_unit_name) {
+    char m_path[4096], abi[256];
+    size_t cl = strlen(c_path);
+    snprintf(m_path, sizeof m_path, "%.*s.unit.json",
+             (int)(cl > 2 && sp_streq(c_path + cl - 2, ".c") ? cl - 2 : cl), c_path);
+    snprintf(abi, sizeof abi, "spinel %s; int-overflow %s; int %d bits",
+             SPINEL_BUILD_REV, g_unit_int_overflow ? g_unit_int_overflow : "raise", (int)(sizeof(long long) * 8));
+    char *json = unit_manifest_json(abi);
+    int ok = write_text_file(m_path, json);
+    free(json);
+    if (!ok) return 1;
+    fprintf(stderr, "Wrote %s\n", m_path);
   }
   return 0;
 }
@@ -2054,13 +2093,15 @@ static void cleanup_eval_temp(void) {
 }
 
 int main(int argc, char **argv) {
+  g_unit_argv = argv;
 #ifdef SP_WORK_COUNT
   atexit(work_report);
 #endif
 #if defined(_WIN32)
   SPINEL_PLATFORM_INIT();
 #endif
-  if (argc >= 2 && (sp_streq(argv[1], "diff") || sp_streq(argv[1], "bisect")))
+  if (argc >= 2 && (sp_streq(argv[1], "diff") || sp_streq(argv[1], "bisect") ||
+                    sp_streq(argv[1], "iface") || sp_streq(argv[1], "link")))
     return exec_companion_tool(argv);
   if (argc >= 2 && (sp_streq(argv[1], "run") || sp_streq(argv[1], "irb")))
     return exec_interpreter(argv);
@@ -2089,7 +2130,18 @@ int main(int argc, char **argv) {
       g_ext_init_name = init;
     }
   }
-  else if (g_unit_base) { fprintf(stderr, "spinel: --unit-base needs --unit\n"); return 1; }
+  else if (g_unit_base || g_unit_nuses || g_unit_iface) { fprintf(stderr, "spinel: --unit-base, --use and --iface need --unit\n"); return 1; }
+  if (g_unit_iface && (strcmp(g_unit_iface->unit, g_unit_name) || g_unit_iface->base != g_unit_base)) {
+    fprintf(stderr, "spinel: --iface %s is the interface of unit %s at base %d, not of --unit %s --unit-base %d\n",
+            g_unit_iface->path, g_unit_iface->unit, g_unit_iface->base, g_unit_name, g_unit_base);
+    return 1;
+  }
+  if (g_unit_name) {
+    if (unit_prelude_build(sp_driver_temp_dir())) return 1;
+    atexit(unit_stub_remove);
+    /* an exporting unit: every public method is in its table */
+    if (g_unit_iface && !g_ext_classes) g_ext_classes = "all";
+  }
   if (g_unit_root && (g_unit_name || !g_ext_init_name)) {
     fprintf(stderr, "spinel: --unit-root needs --ext-init and no --unit\n");
     return 1;
@@ -2158,6 +2210,20 @@ int main(int argc, char **argv) {
     if (bl > 3 && strcmp(basename + bl - 3, ".rb") == 0) basename[bl - 3] = '\0';
   }
 
+  /* --iface: the unit's interface seeds its own types, as --rbs would */
+  if (g_unit_iface && g_unit_iface->rbs) {
+    if (o.rbs_dir) { fprintf(stderr, "spinel: --iface and --rbs: give the signatures in the interface\n"); return 1; }
+    make_temp_path(g_unit_rbs_dir, sizeof g_unit_rbs_dir, "unit_rbs", 0, "");
+    char f[4200];
+    snprintf(f, sizeof f, "%s%ciface.rbs", g_unit_rbs_dir, PATH_SEP);
+    if ((mkdir(g_unit_rbs_dir, 0777) != 0 && errno != EEXIST) || !write_text_file(f, g_unit_iface->rbs)) {
+      fprintf(stderr, "spinel: cannot write %s\n", f);
+      return 1;
+    }
+    atexit(unit_rbs_remove);
+    o.rbs_dir = g_unit_rbs_dir;
+    g_opt_strict_rbs = 1;
+  }
   if (extract_rbs_seeds(argv[0], o.rbs_dir)) return 1;
 
   char emit_out[4096];

@@ -57,4 +57,15 @@ sp_RbVal sp_unit_send(const char *name, sp_RbVal recv, int argc, const sp_RbVal 
    answers (the exception text hooks), else the stored message. */
 sp_RbVal sp_unit_exc_text(void *e, int message);
 
+/* The rows of a unit's method table (--ext-class), as its header has them. */
+#ifndef SP_EXT_METHOD_T
+#define SP_EXT_METHOD_T 1
+typedef sp_RbVal (*sp_ext_thunk)(sp_RbVal self, int argc, const sp_RbVal *argv);
+typedef struct { const char *name; int argc; int owner; int singleton; sp_ext_thunk fn; int block; int kw; } sp_ext_method;
+#endif
+/* The thunk of a method another unit imports (spinel --use): the row of
+   name, singleton and argc in rows, the table of the receiver's class.
+   Raises NoMethodError when it has none. */
+sp_ext_thunk sp_unit_import(const sp_ext_method *rows, sp_RbVal recv, const char *name, int argc, int singleton);
+
 #endif

@@ -6329,13 +6329,14 @@ static void sp_entry_data_attach(SpGraphFile *r, size_t n, const char *path) {
    file is flattened: its requires resolved (each target file a file of the
    graph, read in its turn) and the names it uses added to `facts`. 0 when it
    could not be read or parsed (reported). */
-/* --unit-base N: the unit's classes take the ids from N on. The entry's first
-   line of code starts with N modules that take the ids below N: one
-   constant, SpinelUnitBase, and the lines keep their numbers. The magic
-   comments above that line stay where they are. */
-extern int g_unit_base;
+/* A unit (--unit): the entry's first line of code starts with the prelude
+   unit_prelude_build made (src/unit_iface.c): the modules that pad the class
+   ids below --unit-base, the stubs of the units it imports at their ids, and
+   its own public classes. One line, so the lines keep their numbers. The
+   magic comments above that line stay where they are. */
+extern char *g_unit_prelude;
 static char *sp_unit_pad(char *text, size_t *lenp) {
-  if (!text || g_unit_base <= 0) return text;
+  if (!text || !g_unit_prelude || !*g_unit_prelude) return text;
   size_t at = 0, n = *lenp;
   int in_doc = 0;
   while (at < n) {
@@ -6348,13 +6349,11 @@ static char *sp_unit_pad(char *text, size_t *lenp) {
     else if (q < e && text[q] != '#') break;
     at = e < n ? e + 1 : e;
   }
-  size_t cap = 32 + (size_t)g_unit_base * 24, pl = 0;
-  char *out = malloc(n + cap + 1);
+  size_t pl = strlen(g_unit_prelude);
+  char *out = malloc(n + pl + 1);
   if (!out) { fprintf(stderr, "spinel_parse: out of memory\n"); exit(1); }
   memcpy(out, text, at);
-  pl += (size_t)snprintf(out + at + pl, cap - pl, "module SpinelUnitBase;");
-  for (int i = 1; i < g_unit_base; i++) pl += (size_t)snprintf(out + at + pl, cap - pl, "module P%d;end;", i);
-  pl += (size_t)snprintf(out + at + pl, cap - pl, "end;");
+  memcpy(out + at, g_unit_prelude, pl);
   memcpy(out + at + pl, text + at, n - at);
   out[n + pl] = 0;
   *lenp = n + pl;

@@ -780,6 +780,8 @@ typedef struct {
   int is_ext_method;   /* an instance method of an --ext-class class: a DCE
                           root, called by name through the method table the
                           library exports (ext_emit_method_tables) */
+  int unit_import;     /* a method of a class another unit owns (--use): its
+                          body calls that unit, so its seeds are its types */
   int rbs_own_sig;     /* a mixed-in copy that an --rbs signature written for its
                           own class seeded: the module's signature leaves it */
   int ret_rbs_seeded;  /* ret pinned from an --rbs advisory seed: the fixpoint

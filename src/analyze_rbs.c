@@ -11,6 +11,7 @@
 #include "method_table_check.h"
 #include "codegen_internal.h"
 #include "value_origin.h"
+#include "unit_iface.h"
 #include "value_pos.h"
 
 typedef struct {
@@ -422,6 +423,7 @@ int param_seed_takes_bigint(LocalVar *lv, TyKind at) {
    the settled types. */
 int ret_seed_holds(Scope *s, TyKind r) {
   if (!s->ret_rbs_seeded) return 0;
+  if (s->unit_import) return 1;   /* the stub's body is not what runs */
   int symkey = seed_symkey_box_gives_way(s->ret, r);
   int boxed = seed_box_gives_way(s->ret, r) || symkey;
   int form = seed_form_gives_way(s->ret, r);
@@ -665,8 +667,11 @@ static void seed_method(Compiler *c, Scope *s, const char *ret_tok, char *ptypes
                          const char *where, const char *head, int from_rbs, int replay) {
   if (!s) return;
   int ret_nilable = 0;
+  if (g_unit_nuses && s->class_id >= 0 && s->class_id < c->nclasses &&
+      unit_use_of_class(c->classes[s->class_id].name))
+    s->unit_import = 1;
   TyKind rt = parse_seed_type(c, ret_tok, &ret_nilable, NULL);
-  if (rt != TY_UNKNOWN && seed_ret_contradicts_class_body(c, s, rt, 1)) rt = TY_UNKNOWN;
+  if (rt != TY_UNKNOWN && !s->unit_import && seed_ret_contradicts_class_body(c, s, rt, 1)) rt = TY_UNKNOWN;
   if (rt != TY_UNKNOWN) {
     scope_set_ret(s, rt); s->ret_rbs_seeded = 1; s->ret_rbs_type = rt;
     /* `String?` is as nilable as `Integer?`: a bare `const char *` slot
@@ -836,7 +841,10 @@ void apply_seed_family_returns(Compiler *c) {
     SeedFamilyReturn *p = &rs->family_returns[si];
     if (!p->ret) continue;
     Scope *s = &c->scopes[si];
-    if (seed_family_return_agrees(c, s))
+    /* another unit's method: the owner answers each override itself,
+       so each declared return holds as it is */
+    int imported = s->class_id >= 0 && unit_use_of_class(c->classes[s->class_id].name);
+    if (imported || seed_family_return_agrees(c, s))
       seed_method(c, s, p->ret, NULL, p->where, p->head, p->from_rbs, 1);
     else if (p->head)
       inline_warn(p->head, "the return type of %s is not applied: the method is overridden in a related class, "
