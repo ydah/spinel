@@ -20,6 +20,9 @@ typedef struct {
   unsigned char *data;   /* the Marshal bytes stage 0 wrote */
   size_t len;
   char *frozen;          /* the frozen? flags stage 0 wrote ("1" / "0" each) */
+  int vread;             /* bake_value: 0 not read yet, 1 read, -1 failed */
+  Mv v;                  /* ...the value read */
+  char *verr;            /* ...or why it failed */
 } BakeConst;
 
 extern BakeConst *g_bake;
@@ -48,6 +51,9 @@ int bake_stage0_refusals(const void *nt);
 const char *bake_stage0_guards(void);
 /* (codegen) the marked constant written at line `line` of file `shown`, or NULL */
 const BakeConst *bake_find(const char *shown, int line);
+/* the value of bc, read once (bake_marshal_read); 0 and the reason in *err
+   when the bytes hold what a baked value does not */
+int bake_value(const BakeConst *bc, Mv *v, const char **err);
 
 /* `spinel bake --suggest` (A11): each constant write of the program's
    files, and the first line of its file that is not a definition (0: none) */

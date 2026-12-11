@@ -20756,7 +20756,7 @@ static int emit_baked_str_int_hash(Mv v, const char *key, Buf *b, int indent) {
 /* A constant marked `# spinel: bake` (bake.h): its value is the Marshal
    bytes stage 0 wrote, loaded where the value's code stood, which does not
    run. The load answers a general Array or Hash; the constant's kind is
-   the one the value's code infers, and the load converts to it. The
+   the value's (an_baked_type), and the load converts to it. The
    frozen? flags of stage 0 freeze the objects again (Marshal keeps none). */
 static int emit_baked_const(Compiler *c, int id, LocalVar *lv, const char *key, const HolderRef *h, Buf *b, int indent) {
   const NodeTable *nt = c->nt;
@@ -20764,11 +20764,30 @@ static int emit_baked_const(Compiler *c, int id, LocalVar *lv, const char *key, 
                                   (int)nt_int(nt, id, "node_line", 0));
   if (!bc) return 0;
   TyKind t = h->r.as_ty;
+  /* A7.4: the constant took the kind of the baked value (an_baked_type);
+     another write that made it wider is refused, since the value of the
+     slot would not be the value stage 0 computed */
+  TyKind bt = an_baked_type(c, id);
+  if (bt != TY_UNKNOWN && lv->type != bt && lv->type != TY_UNKNOWN) {
+    static const NodeKind wk[] = { NK_ConstantWriteNode, NK_ConstantOrWriteNode, NK_ConstantAndWriteNode,
+                                   NK_ConstantOperatorWriteNode, NK_ConstantTargetNode, NK_ConstantPathTargetNode,
+                                   NK_ConstantPathWriteNode, NK_ConstantPathOrWriteNode,
+                                   NK_ConstantPathAndWriteNode, NK_ConstantPathOperatorWriteNode };
+    for (size_t k = 0; k < sizeof wk / sizeof wk[0]; k++) NT_FOREACH_KIND(nt, wk[k], w) {
+      int at = k >= 6 ? nt_ref(nt, w, "target") : w;
+      if (w != id && at >= 0 && comp_const_at(c, at) == lv) {
+        char msg[512];
+        snprintf(msg, sizeof msg, "bake: %s: another assignment of the constant makes it %s, wider than the baked value (%s); bake a constant with one assignment", bc->name, ty_name(lv->type), ty_name(bt));
+        unsupported_feature(c, id, msg);
+      }
+    }
+  }
   /* the value, read back (A6): a static object for a frozen Array (B4),
      a Hash of Strings to Integers built straight (B7) */
   Mv mv;
-  char *err = NULL, why[128];
-  int have = bake_marshal_read(bc->data, bc->len, bc->frozen, &mv, &err);
+  const char *err = NULL;
+  char why[128];
+  int have = bake_value(bc, &mv, &err);
   const char *no = have ? bake_static_refusal(mv, t, why, sizeof why) : (err ? err : "the bytes are unreadable");
   if (g_bake_mode != BAKE_MARSHAL && !no) {
     fprintf(stderr, "spinel: bake: %s: static, %d elements\n", bc->name, mv.n);
@@ -20804,6 +20823,8 @@ static int emit_baked_const(Compiler *c, int id, LocalVar *lv, const char *key, 
     : t == TY_STR_ARRAY       ? "sp_StrArray_from_poly_array((sp_PolyArray *)_bv.v.p)"
     : t == TY_STR_INT_HASH    ? "sp_StrIntHash_from_poly_hash(sp_PolyPolyHash_from_poly(_bv))"
     : t == TY_STR_STR_HASH    ? "sp_StrStrHash_from_poly_hash(sp_PolyPolyHash_from_poly(_bv))"
+    : t == TY_INT_INT_HASH    ? "sp_IntIntHash_from_poly_hash(sp_PolyPolyHash_from_poly(_bv))"
+    : t == TY_INT_STR_HASH    ? "sp_IntStrHash_from_poly_hash(sp_PolyPolyHash_from_poly(_bv))"
     : t == TY_STR_POLY_HASH   ? "sp_StrPolyHash_from_poly(_bv)"
     : t == TY_SYM_POLY_HASH   ? "sp_SymPolyHash_from_poly(_bv)"
     : t == TY_POLY_POLY_HASH  ? "sp_PolyPolyHash_from_poly(_bv)" : NULL;

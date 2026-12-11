@@ -60,6 +60,7 @@
 #include "builtin_names.h"
 #include "call_plan.h"
 #include "holder.h"
+#include "bake.h"
 
 typedef struct {
   Compiler *c;
@@ -837,4 +838,85 @@ int an_const_read_is_value(Compiler *c, int id) {
   const char *leaf = nt_str(c->nt, id, "name");
   if (!leaf || !c->classes[ci].name || !sp_streq(c->classes[ci].name, leaf)) return 1;
   return 0;
+}
+
+/* A7: a baked constant (bake.h) takes the kind of its value, the one a
+   literal of the value would infer: an Array of Integers alone is an
+   sp_IntArray, a Hash of Strings to Integers an sp_StrIntHash. A value no
+   narrower kind holds is boxed (TY_POLY). */
+static TyKind baked_kind(Compiler *c, Mv v) {
+  switch (v.k) {
+  case MV_NIL: return TY_NIL;
+  case MV_TRUE: case MV_FALSE: return TY_BOOL;
+  case MV_INT: return TY_INT;
+  case MV_BIG: return TY_BIGINT;
+  case MV_FLOAT: return TY_FLOAT;
+  case MV_STR: return TY_STRING;
+  case MV_SYM: return TY_SYMBOL;
+  case MV_RANGE: {
+    /* (an end of nil: a beginless or endless Range of the other's kind) */
+    TyKind b = baked_kind(c, v.a[0]), e = baked_kind(c, v.a[1]);
+    TyKind t = b == TY_NIL ? e : e == TY_NIL || e == b ? b : TY_UNKNOWN;
+    return t == TY_INT ? TY_RANGE : t == TY_FLOAT ? TY_FLOAT_RANGE : t == TY_STRING ? TY_STR_RANGE : TY_POLY;
+  }
+  case MV_ARR: {
+    TyKind e = v.n ? baked_kind(c, v.a[0]) : TY_UNKNOWN;
+    for (int i = 1; i < v.n && e != TY_UNKNOWN; i++)
+      if (baked_kind(c, v.a[i]) != e) e = TY_UNKNOWN;
+    return e == TY_INT || e == TY_FLOAT || e == TY_STRING ? ty_array_of(e) : TY_POLY_ARRAY;
+  }
+  case MV_HASH: {
+    TyKind k = v.n ? baked_kind(c, v.a[0]) : TY_UNKNOWN, e = v.n ? baked_kind(c, v.a[1]) : TY_UNKNOWN;
+    for (int i = 1; i < v.n; i++) {
+      if (baked_kind(c, v.a[2 * i]) != k) k = TY_UNKNOWN;
+      if (baked_kind(c, v.a[2 * i + 1]) != e) e = TY_UNKNOWN;
+    }
+    if (k == TY_SYMBOL) return TY_SYM_POLY_HASH;
+    if (k != TY_STRING && k != TY_INT) return TY_POLY_POLY_HASH;
+    TyKind h = ty_hash_of(k, e == TY_INT || e == TY_STRING ? e : TY_POLY);
+    return h != TY_UNKNOWN ? h : TY_POLY_POLY_HASH;
+  }
+  case MV_OBJ: {
+    int ci = comp_class_at_ruby_path(c, v.s);
+    return ci >= 0 ? ty_object(ci) : TY_POLY;
+  }
+  default: return TY_POLY;
+  }
+}
+
+/* each baked constant's write and kind, found once */
+static struct { const NodeTable *nt; int n; int *wid; TyKind *ty; } bk_an;
+
+static void baked_writes(Compiler *c) {
+  const NodeTable *nt = c->nt;
+  if (bk_an.nt == nt && bk_an.n == g_nbake) return;
+  free(bk_an.wid); free(bk_an.ty);
+  bk_an.nt = nt; bk_an.n = g_nbake;
+  bk_an.wid = sp_xcalloc((size_t)g_nbake, sizeof *bk_an.wid);
+  bk_an.ty = sp_xcalloc((size_t)g_nbake, sizeof *bk_an.ty);
+  for (int i = 0; i < g_nbake; i++) bk_an.wid[i] = -1;
+  NT_FOREACH_KIND(nt, NK_ConstantWriteNode, w) {
+    const BakeConst *bc = bake_find(nt_file_path(nt, (int)nt_int(nt, w, "node_file", -1)), (int)nt_int(nt, w, "node_line", 0));
+    if (bc && bk_an.wid[bc - g_bake] < 0) bk_an.wid[bc - g_bake] = w;
+  }
+}
+
+TyKind an_baked_type(Compiler *c, int w) {
+  if (!g_nbake || nt_kind(c->nt, w) != NK_ConstantWriteNode) return TY_UNKNOWN;
+  baked_writes(c);
+  for (int i = 0; i < g_nbake; i++) {
+    if (bk_an.wid[i] != w) continue;
+    Mv v;
+    if (!bk_an.ty[i]) bk_an.ty[i] = bake_value(&g_bake[i], &v, NULL) ? baked_kind(c, v) : TY_VOID;
+    return bk_an.ty[i] == TY_VOID ? TY_UNKNOWN : bk_an.ty[i];
+  }
+  return TY_UNKNOWN;
+}
+
+TyKind an_baked_value_type(Compiler *c, int id) {
+  if (!g_nbake) return TY_UNKNOWN;
+  baked_writes(c);
+  for (int i = 0; i < g_nbake; i++)
+    if (bk_an.wid[i] >= 0 && nt_ref(c->nt, bk_an.wid[i], "value") == id) return an_baked_type(c, bk_an.wid[i]);
+  return TY_UNKNOWN;
 }

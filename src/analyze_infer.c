@@ -7,6 +7,7 @@
 #include "repr.h"
 #include "holder.h"
 #include "builtin_names.h"
+#include "bake.h"
 #include <prism/pack.h>
 #include <stdint.h>
 #include <limits.h>
@@ -15195,6 +15196,8 @@ TyKind infer_type(Compiler *c, int id) {
      duration, and the cache is left untouched so the receiver's own type is
      unaffected. */
   { TyKind fk = face_of(id); if (fk != TY_UNKNOWN) return fk; }
+  /* a baked constant's value: the kind of the value stage 0 computed (A7) */
+  if (g_nbake) { TyKind bt = an_baked_value_type(c, id); if (bt != TY_UNKNOWN) return bt; }
   /* see an_builtin_answer: the asked call's receiver keeps its own type */
   if (an_builtin_only && id == an_bo_recv && comp_ntype_settled(c, id) != TY_UNKNOWN)
     return comp_ntype_settled(c, id);

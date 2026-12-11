@@ -38,6 +38,14 @@ if "$SPINEL" static.rb -o "$tmp/st" --bake-mode=marshal 2>"$tmp/err" >/dev/null 
 if grep -q '^spinel: bake: St::LOOSE: not static: the Array is not frozen$' "$tmp/err" &&
    grep -q '^spinel: bake: St::INTS: static, 5 elements$' "$tmp/err"; then ok; else ng "--bake-mode=static"; cat "$tmp/err"; fi
 
+# A7: --emit-types shows each baked constant with the kind of its value
+# (types.rb: narrower and wider than inference gives its code).
+"$SPINEL" --emit-types types.rb -o "$tmp/types.json" >/dev/null 2>&1
+sed -n -E 's/.*"kind":"ConstantWriteNode","name":"([^"]*)","type":"([^"]*)".*/\1 \2/p' "$tmp/types.json" >"$tmp/out"
+# (the write of an object has no record: its read)
+sed -n -E 's/.*"kind":"ConstantPathNode","name":"(POINT)","type":"([^"]*)".*/\1 \2/p' "$tmp/types.json" | head -1 >>"$tmp/out"
+if cmp -s "$tmp/out" types.kinds; then ok; else ng "--emit-types of types.rb"; diff types.kinds "$tmp/out"; fi
+
 # spinel bake --suggest (A11): the constants worth a mark, and why the
 # others are not (the times vary: out)
 (cd suggest && USER=someone "$SPINEL" bake --suggest app.rb) | sed -E 's/ +[0-9]+\.[0-9]+ ms/ T ms/' >"$tmp/out"

@@ -158,6 +158,11 @@ int an_class_presence_is_read(const Compiler *c, int ci);
 int an_class_presence_write(Compiler *c, int id);
 ConstReadEffect an_const_read_effect(Compiler *c, int id);
 int an_const_read_keeps_class(Compiler *c, int id);
+/* A7: the kind of the value of baked constant write w (bake.h), or
+   TY_UNKNOWN for a write that is not baked; an_baked_value_type: the same
+   for the write whose value is node id (analyze_const.c) */
+TyKind an_baked_type(Compiler *c, int w);
+TyKind an_baked_value_type(Compiler *c, int id);
 int an_const_read_is_value(Compiler *c, int id);
 /* The program's files (analyze_program.c, #9898):
    their top-level scopes and roots, and what the model refuses for now. */

@@ -1,0 +1,1 @@
+spinel: lib/err_wider.rb:3: bake: ErrWider::INTS: another assignment of the constant makes it poly, wider than the baked value (int_array); bake a constant with one assignment
