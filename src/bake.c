@@ -430,6 +430,17 @@ const BakeConst *bake_find(const char *shown, int line) {
   return NULL;
 }
 
+int bake_value(const BakeConst *bc, Mv *v, const char **err) {
+  BakeConst *m = (BakeConst *)bc;   /* (the cache only) */
+  if (!m->vread) {
+    m->vread = bake_marshal_read(m->data, m->len, m->frozen, &m->v, &m->verr) ? 1 : -1;
+    if (m->vread < 0 && !m->verr) m->verr = strdup("the bytes are unreadable");
+  }
+  *v = m->v;
+  if (err) *err = m->verr;
+  return m->vread > 0;
+}
+
 /* A5: stage 0 refuses what would put a value of the build machine into the
    binary: an environment variable, the clock, an unseeded random number,
    the current directory, a file that is not an input. Stage 0's program

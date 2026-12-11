@@ -54,8 +54,14 @@ allow = ["ENV:LANG"]
    each object in it. Spinel compiles the program (`--bake-stage0`) and runs
    it. An exception there stops the build with its backtrace. What stage 0
    prints shows in the log of the build.
-2. The build. The constant's kind is the one Spinel infers from the right
-   side, as without the mark. The code of the right side does not run.
+2. The build. The constant takes the kind of its value, the kind a literal
+   of the value would take: an Array of Integers alone is an Integer Array,
+   a Hash of Strings to Integers a Hash of that kind, an Array with a nil or
+   of mixed classes a general Array, an object of a class of the program
+   that class. This kind can be narrower or wider than what Spinel infers
+   from the right side. The right side is typed, but its code does not run.
+   `--emit-types` shows the kind. Another assignment of the constant that
+   makes its kind wider stops the build.
    Spinel reads the Marshal bytes back, and writes the value in one of three
    ways, which the build prints for each constant:
    - `static`: a frozen Array of Integers, of Floats, or of frozen Strings
@@ -129,6 +135,9 @@ not candidates:
 ## Limits
 
 - A constant path write (`Mod::NAME = value`) does not take a mark yet.
+- A value the compiler cannot read back (a Hash with a default value, a
+  Struct) takes the kind Spinel infers from the right side, and loads by
+  `Marshal.load`.
 - A value Marshal cannot write does not bake (`docs/limitations.md`).
 - `object_id` of a baked object differs from a run that computes it.
 - The binary holds each value: a large value makes a large binary. The

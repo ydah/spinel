@@ -131,3 +131,32 @@ move those 5.5 ms to the first read. The decision:
   runtime's hash and probe to be a fixed contract between the compiler and
   the runtime, and a static object kind for the Hash (its arrays are
   freed by `sp_StrIntHash_fin`, which a static object never reaches).
+
+## The kind of a baked constant (A7)
+
+The analysis gives a baked constant the kind of its value, not the kind of
+its right side. `infer_type` answers the right side's node with the kind of
+the value stage 0 wrote (`an_baked_value_type`, `analyze_const.c`), so
+every pass that reads the write, and the counted setters, see that kind.
+The nodes inside the right side keep their own kinds; codegen emits none
+of them.
+
+| Value | Kind |
+|---|---|
+| nil, true or false, Integer, Bignum, Float, String, Symbol | the scalar's |
+| Range of Integers, Floats or Strings (an end may be nil) | `range`, `float_range`, `str_range` |
+| Array of Integers, of Floats or of Strings alone | `int_array`, `float_array`, `str_array` |
+| any other Array (empty, a nil, mixed, nested, objects) | `poly_array`; an Array of one class of the program is narrowed later as any is |
+| Hash of String keys | `str_int_hash`, `str_str_hash`, else `str_poly_hash` |
+| Hash of Integer keys | `int_int_hash`, `int_str_hash`, else `poly_poly_hash` |
+| Hash of Symbol keys | `sym_poly_hash` |
+| any other Hash | `poly_poly_hash` |
+| object of a class of the program | that class |
+| anything else | `poly` |
+
+Codegen refuses a baked constant whose slot another assignment made of
+another kind (A7.4): the slot would not hold the value stage 0 computed.
+A pass after the fixpoint that changes the kind (the narrowing of object
+Arrays) is not an assignment; the load converts the value to that kind.
+`test/bake/types.rb` holds a value of each kind, and `make bake-test`
+compares its `--emit-types` with `test/bake/types.kinds`.
