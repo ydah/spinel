@@ -79,6 +79,8 @@ usage: spin <command> [args]
                        build and run test/*.rb against expectations
                        (build and test pass the flags after `--` to the
                         compiler, such as --int-overflow=wrap)
+                       (--race: built with spinel --race, $SPINEL_RACE the
+                        bridge; --schedules=N: run under SPINEL_SCHED=random:1..N)
   trust <name>         always allow <name>'s declared native build steps
                        (one run: --allow-native-build on build/run/test/flags,
                         or SPIN_ALLOW_NATIVE_BUILD=1)
@@ -2066,7 +2068,14 @@ def skip_line(t, out)
   "skip #{t}: #{reason}"
 end
 
-def cmd_test(prj, files, regen, extra)
+# TSan's exit status when it reported a race (spinel-race's bridge).
+RACE_STATUS = 66
+
+# `spin test --race [--schedules=N]`: each test built with `spinel --race`
+# (SPINEL_RACE names the bridge) and, with N, run under the schedules
+# SPINEL_SCHED=random:1..N. A race report fails the test.
+def cmd_test(prj, files, regen, extra, race = false, schedules = 0)
+  extra = extra == "" ? "--race" : "--race " + extra if race
   tests = prj.tests
   spin_die("no test/*.rb files") if tests.empty?
   tests = files.map { |f| File.basename(f) } unless files.empty?
@@ -2197,13 +2206,33 @@ def cmd_test(prj, files, regen, extra)
     end
     exp = File.join(prj.root, "test", t) + ".expected"
     outf = bin + ".out"
-    ran = system("#{bin} > #{outf} 2>&1")
+    # (one run, or one per schedule: the first that fails is the one shown;
+    # the line a policy prints at start is not the program's output)
+    scheds = schedules > 0 ? (1..schedules).map { |k| "random:#{k}" } : [""]
+    ran = true
     how = ""
-    unless ran
-      st = $?.exitstatus
-      how = st ? " (exit status #{st})" : " (signal #{$?.termsig})"
+    actual = ""
+    raced = false
+    scheds.each do |sc|
+      env = sc == "" ? "" : "SPINEL_SCHED=#{sc} "
+      ran = system("#{env}#{bin} > #{outf} 2>&1")
+      how = ""
+      unless ran
+        st = $?.exitstatus
+        how = st ? " (exit status #{st})" : " (signal #{$?.termsig})"
+        raced = race && st == RACE_STATUS
+      end
+      actual = File.exist?(outf) ? File.read(outf) : ""
+      actual = actual.lines.reject { |l| l.start_with?("spinel: SPINEL_SCHED=") }.join if sc != ""
+      how += " under SPINEL_SCHED=#{sc}" if sc != "" && !ran
+      break unless ran
     end
-    actual = File.exist?(outf) ? File.read(outf) : ""
+    if raced
+      puts "RACE #{t}#{how}"
+      print actual
+      fails += 1
+      next
+    end
     if !ran && $?.exitstatus == SKIP_STATUS
       puts skip_line(t, actual)
       skips += 1
@@ -3040,8 +3069,11 @@ when "build", "run", "test", "clean"
       rest = rest[0, di]
     end
     regen = rest.include?("--regen")
+    race = rest.include?("--race")
+    schedules = 0
+    rest.each { |a| schedules = a[12..-1].to_i if a.start_with?("--schedules=") }
     files = rest.reject { |a| a.start_with?("--") }
-    cmd_test(prj, files, regen, extra)
+    cmd_test(prj, files, regen, extra, race, schedules)
   when "clean"
     run_command("rm -rf #{File.join(prj.root, 'build')}")
     puts "cleaned"

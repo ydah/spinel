@@ -505,6 +505,9 @@ static void usage(void) {
     "  -O LEVEL    Optimization level (default: 2)\n"
     "  --instrument=access  Call sp_acc_read/sp_acc_write before each shared\n"
     "              access (lib/sp_access.h); implies -g\n"
+    "  --race[=OBJ]  Build for race detection: --instrument=access, linked with\n"
+    "              the event-hooks runtime, a detector's bridge object (OBJ, or\n"
+    "              $SPINEL_RACE: spinel-race's build/race.o) and ThreadSanitizer\n"
     "  -g          Add debug info (-g) + #line, leaving -O as-is (at -O2 an inlined\n"
     "              method has no frame in Exception#backtrace; --debug keeps them)\n"
     "  --timing    Report on stderr how long each compile phase took (the\n"
@@ -1068,6 +1071,7 @@ typedef struct {
   const char *output;
   const char **link_extra;
   int n_link_extra;
+  int race;   /* --race: the event-hooks runtime, a detector's bridge, TSan */
   const char *cc_cmd;
   const char *opt_level;
   /* --target=wasm32-wasi: the program is a WebAssembly module for a WASI
@@ -1205,6 +1209,19 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     else if (sp_streq(a, "-g"))            { o->debug = 1; o->want_g = 1; i++; }
     /* --instrument=access: a call before each shared memory access (lib/sp_access.h) */
     else if (sp_streq(a, "--instrument=access")) { g_opt_instrument_access = 1; o->debug = 1; o->want_g = 1; i++; }
+    /* --race[=OBJ]: see docs/race.md */
+    else if (sp_streq(a, "--race") || !strncmp(a, "--race=", 7)) {
+      const char *br = a[6] == '=' ? a + 7 : getenv("SPINEL_RACE");
+      if (!br || !*br) {
+        fprintf(stderr, "spinel: --race needs a detector's bridge object: --race=OBJ or SPINEL_RACE=OBJ (spinel-race's build/race.o)\n");
+        *exit_code = 1; return 1;
+      }
+      if (access(br, R_OK) != 0) { fprintf(stderr, "spinel: --race: cannot read %s\n", br); *exit_code = 1; return 1; }
+      g_opt_instrument_access = 1; o->debug = 1; o->want_g = 1; o->race = 1;
+      o->link_extra[o->n_link_extra++] = br;
+      o->link_extra[o->n_link_extra++] = "-fsanitize=thread";
+      i++;
+    }
     else if (!strncmp(a, "--instrument=", 13)) { fprintf(stderr, "spinel: unknown --instrument %s (access)\n", a + 13); *exit_code = 1; return 1; }
     else if (sp_streq(a, "--profile"))     { o->profile = 1; o->want_g = 1; i++; }
     else if (sp_streq(a, "--line-map"))    { o->line_map = 1; i++; }
@@ -1646,6 +1663,7 @@ static void build_cc_command(const CliOpts *o, const char *lib_dir, const char *
        archive have to agree on the storage class of the per-worker globals. */
     bi_put(bi, "cflag", "-ftls-model=initial-exec");
   }
+  if (o->race) { s_add(cmd, "-DSP_EVENT_HOOKS "); bi_put(bi, "define", "-DSP_EVENT_HOOKS"); }
   if (ffi_cflags->p) s_add(cmd, ffi_cflags->p);
   bi_put_toks(bi, "cflag", ffi_cflags->p);
   /* Every flag that changes how the generated C compiles goes before the
@@ -1902,6 +1920,14 @@ static int build_and_link(const CliOpts *o, const char *argv0, const char *ov_de
   const char *rt_lib = runtime_archive(csrc, uses_threads, o->target_wasi, o->exc_abort ? (o->want_g ? 2 : 1) : 0, &uses_cext, &gc_none);
   free(csrc);
   if (!rt_lib) goto fail_early;
+  if (o->race) {
+    char rtp[4096];
+    if (!uses_threads) { fprintf(stderr, "spinel: --race: %s uses no Thread; there is nothing to check\n", o->source); goto fail_early; }
+    if (uses_cext || gc_none) { fprintf(stderr, "spinel: --race takes neither C extensions nor --gc=none\n"); goto fail_early; }
+    rt_lib = "libspinel_rt_mt_ev.a";
+    snprintf(rtp, sizeof rtp, "%s%c%s", lib_dir, PATH_SEP, rt_lib);
+    if (!file_exists(rtp)) { fprintf(stderr, "spinel: --race: %s is not built: run `make event-hooks-archive` in the spinel tree\n", rtp); goto fail_early; }
+  }
   /* wasm has no threads without SharedArrayBuffer and no stack switching
      without asyncify: the runtime archive there is the single-threaded one,
      and a program that reaches for Thread is refused here, where the reason
@@ -2014,7 +2040,23 @@ ready_to_link:;
     return cc_rc;
   }
   double tm_ccall = sp_timing_now();
-  cc_rc = cc_native_build(cmd.p, cc_src_at, cc_src_end, c_path, o->cc_jobs, o->target_wasi, o->want_g, o->cc_cmd);
+  /* --race: the program's C is compiled without -fsanitize=thread (the
+     bridge sees its accesses through the hooks; instrumented, they would
+     count as the runtime's), so the compile and the link are two steps and
+     the flag reaches the link alone */
+  if (o->race) {
+    char obj[4200];
+    snprintf(obj, sizeof obj, "%s.race.o", c_path);
+    size_t n1 = cc_src_end + strlen(obj) + 32, n2 = strlen(cmd.p) + strlen(obj) + 32;
+    char *c1 = sp_xmalloc(n1), *c2 = sp_xmalloc(n2);
+    snprintf(c1, n1, "%.*s -c -o " SP_SHQ "%s" SP_SHQ, (int)cc_src_end, cmd.p, obj);
+    snprintf(c2, n2, "%.*s" SP_SHQ "%s" SP_SHQ " %s", (int)cc_src_at, cmd.p, obj, cmd.p + cc_src_end);
+    cc_rc = system(c1);
+    if (cc_rc == 0) cc_rc = system(c2);
+    remove(obj);
+    free(c1); free(c2);
+  }
+  else cc_rc = cc_native_build(cmd.p, cc_src_at, cc_src_end, c_path, o->cc_jobs, o->target_wasi, o->want_g, o->cc_cmd);
   sp_timing_end(tm_ccall, "cc_total", "");
   free(cmd.p);
   if (cc_rc != 0) {

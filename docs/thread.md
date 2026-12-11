@@ -152,6 +152,7 @@ These are deliberate consequences of real parallelism, listed in
   beyond a StringIO's writes (below).
   Correctness across threads is the program's responsibility via
   `Mutex` / `Queue` / `ConditionVariable`.
+  `spinel --race` finds such races in a run ([race.md](race.md)).
 
   What "race" means here is worth stating rather than leaving as *undefined*,
   because the kinds of state differ (#4166):

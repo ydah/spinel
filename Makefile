@@ -4164,6 +4164,10 @@ writes-recv-check:
 
 # --instrument=access with the counting demo (tools/access_count.c) over
 # test/instrument_access/*.rb.
-.PHONY: instrument-access-test
+.PHONY: instrument-access-test race-test
 instrument-access-test: $(SP_RT_MT_LIB)
 	@sh tools/access_count_test.sh
+
+# test/race/ built with --race (SPINEL_RACE: a detector's bridge object, docs/race.md)
+race-test: $(SP_RT_MT_EV_LIB)
+	@sh tools/race_test.sh

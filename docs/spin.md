@@ -557,6 +557,7 @@ removes `build/`.
 | `spin build [target..] [-- flags]` | compile `bin/` executables into `build/bin/`, passing the flags after `--` to the compiler |
 | `spin run [target] [-- args]` | build, then run one executable |
 | `spin test [file..] [--regen] [-- flags]` | run `test/*.rb` against snapshots, compiled with the flags after `--` |
+| `spin test --race [--schedules=N]` | the same, built with `spinel --race` ([race detection](race.md)) and run under `SPINEL_SCHED=random:1..N`; a race report fails the test |
 | `spin add` / `remove` | edit `[dependencies]` and relock |
 | `spin lock` / `fetch` / `vendor` | pin / warm the cache / copy into `vendor/` |
 | `spin flags` | print the compiler flags this project implies, for a build driven from outside spin |
