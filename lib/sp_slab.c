@@ -970,11 +970,13 @@ void *sp_slab_alloc(size_t need) {
 void *sp_slab_alloc_raw(size_t need) {
   void *p = sp_slab_alloc_in(need, 1, 0, 0);
   if (SP_EXPECT(sp_slab_verify_on, 0)) sp_slab_note(p, 3);
+  SP_HOOK(sp_hook_alloc(p, need));
   return p;
 }
 void *sp_slab_zalloc_raw(size_t need) {
   void *p = sp_slab_alloc_in(need, 1, 0, 1);
   if (SP_EXPECT(sp_slab_verify_on, 0)) sp_slab_note(p, 3);
+  SP_HOOK(sp_hook_alloc(p, need));
   return p;
 }
 /* the header gained a finalizer or a recycler after its allocation */

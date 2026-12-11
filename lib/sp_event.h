@@ -30,7 +30,8 @@ void sp_hook_queue_pop(void *q);
 /* ConditionVariable#signal or #broadcast, and the return from #wait. */
 void sp_hook_cond_signal(void *cv);
 void sp_hook_cond_wait(void *cv);
-/* A collected object of n bytes was allocated at p. */
+/* n bytes at p are new: a collected object (from any allocator, a
+   recycled pool slot too), or a container payload from the slab. */
 void sp_hook_alloc(void *p, size_t n);
 #define SP_HOOK(call) (call)
 #define SP_HOOKS_ON 1

@@ -1148,8 +1148,11 @@ extern int g_gate_raise;  /* codegen has started: the unresolved-call gate
 void emit_line_directive(Compiler *c, int id, Buf *b);
 /* --instrument=access (lib/sp_access.h) */
 int acc_site(Compiler *c, int id);
-int acc_call_recv(Compiler *c, int id, int *write);
-int acc_ivar_ref(Compiler *c, int id, Buf *ref);
+int acc_call_text(Compiler *c, int id, Buf *out);
+int acc_var_ref(Compiler *c, int id, Buf *ref);
+int acc_cell_ref(Compiler *c, int id, const char *nm, Buf *ref);
+int acc_static_ref(Compiler *c, int id, Buf *ref);
+int acc_user_global_name(const char *nm);
 void emit_acc_sites(Compiler *c, Buf *b);
 extern int g_acc_done;
 

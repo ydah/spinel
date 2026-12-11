@@ -2096,7 +2096,7 @@ void emit_expr(Compiler *c, int id, Buf *b) {
   /* (not where the reader wants the slot's oint form: g_oint_read) */
   if (g_opt_instrument_access && id != g_acc_done && !g_oint_read) {
     Buf aref; memset(&aref, 0, sizeof aref);
-    if (acc_ivar_ref(c, id, &aref)) {
+    if (acc_var_ref(c, id, &aref)) {
       Buf eb; memset(&eb, 0, sizeof eb);
       int sv = g_acc_done; g_acc_done = id;
       emit_expr(c, id, &eb);
@@ -2112,25 +2112,25 @@ void emit_expr(Compiler *c, int id, Buf *b) {
     free(aref.p);
   }
   /* --instrument=access: the call's access to its receiver, then the call */
-  { int w, r = acc_call_recv(c, id, &w);
-    if (r >= 0) {
+  { Buf ab; memset(&ab, 0, sizeof ab);
+    if (acc_call_text(c, id, NULL)) {
       /* the call first: it takes the emission state its caller set */
-      Buf cb, rb; memset(&cb, 0, sizeof cb); memset(&rb, 0, sizeof rb);
+      Buf cb; memset(&cb, 0, sizeof cb);
       int sv = g_acc_done; g_acc_done = id;
       emit_expr(c, id, &cb);
       g_acc_done = sv;
-      emit_expr(c, r, &rb);
+      acc_call_text(c, id, &ab);
       /* a call that only raises (an error arm) keeps its shape: its
          readers know it by its first characters, and it touches nothing */
       if (cb.p && !strncmp(cb.p, "({ sp_raise", 11)) buf_puts(b, cb.p);
       /* nor one an emitter has bound to a temp, which it may assign */
       else if (cb.p && strspn(cb.p, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == strlen(cb.p))
         buf_puts(b, cb.p);
-      else buf_printf(b, "(%s((const void *)(%s), %d), %s)", w ? "sp_acc_write" : "sp_acc_read",
-                      rb.p ? rb.p : "", acc_site(c, id), cb.p ? cb.p : "");
-      free(cb.p); free(rb.p);
+      else buf_printf(b, "(%s, %s)", ab.p, cb.p ? cb.p : "");
+      free(cb.p); free(ab.p);
       return;
-    } }
+    }
+    free(ab.p); }
   /* --int-overflow=promote holds a Rational boxed (infer_type); a builtin
      that renders one as an sp_Rational is boxed here, a boxed one passed on.
      A node an emitter has bound to a temp of its own (view_bind) is that
@@ -2528,14 +2528,31 @@ static int emit_local_ivar_write_expr(Compiler *c, int id, Buf *b, const NodeTab
       free(rb3.p);
       return 1;
     }
+    /* --instrument=access: a shared local's read (acc_cell_ref) */
+    Buf acr; memset(&acr, 0, sizeof acr);
+    int acc = g_opt_instrument_access && acc_cell_ref(c, id, lrn, &acr);
     if (slv && repr_of_slot(c, slv).handle) {
       /* Borrow the current contents for a byte consumer. The handle
          remains in the local slot, and a nullable slot reads as NULL. */
+      if (acc) buf_printf(b, "(sp_acc_read((const void *)&(%s), %d), ", acr.p, acc_site(c, id));
       buf_puts(b, "sp_strbuf_read(");
       emit_local_ref(c, id, lrn, b);
       buf_puts(b, ")");
+      if (acc) buf_puts(b, ")");
+      free(acr.p);
       return 1;
     }
+    if (acc) {
+      Buf fb; memset(&fb, 0, sizeof fb);
+      emit_local_read_face(c, id, lrn, slv, &fb);
+      int site = acc_site(c, id);
+      /* the slot itself stays an lvalue */
+      if (fb.p && !strcmp(fb.p, acr.p)) buf_printf(b, "(*(sp_acc_read((const void *)&(%s), %d), &(%s)))", acr.p, site, acr.p);
+      else buf_printf(b, "(sp_acc_read((const void *)&(%s), %d), %s)", acr.p, site, fb.p ? fb.p : "");
+      free(fb.p); free(acr.p);
+      return 1;
+    }
+    free(acr.p);
     emit_local_read_face(c, id, lrn, slv, b); return 1;
   }
   if (ty_k == NK_LocalVariableWriteNode) {
@@ -3193,7 +3210,9 @@ static int emit_ivar_cvar_gvar_expr(Compiler *c, int id, Buf *b, const NodeTable
           emit_cvar_name_error(c, h.cid, rnm, b);
           buf_puts(b, "), ");
         }
+        if (g_opt_instrument_access) buf_printf(b, "(sp_acc_read((const void *)&(%s), %d), ", sref.p, acc_site(c, id));
         emit_strbuf_slot_read(0, sref.p, b);
+        if (g_opt_instrument_access) buf_puts(b, ")");
         if (chk) buf_puts(b, ")");
         free(sref.p);
         return 1;
@@ -3204,7 +3223,9 @@ static int emit_ivar_cvar_gvar_expr(Compiler *c, int id, Buf *b, const NodeTable
         emit_cvar_name_error(c, h.cid, rnm, b);
         buf_puts(b, "), ");
       }
-      buf_puts(b, sref.p);
+      /* --instrument=access: the read of the slot, still an lvalue */
+      if (g_opt_instrument_access) buf_printf(b, "(*(sp_acc_read((const void *)&(%s), %d), &(%s)))", sref.p, acc_site(c, id), sref.p);
+      else buf_puts(b, sref.p);
       if (chk) buf_puts(b, ")");
       free(sref.p);
       /* an oint static read as a plain scalar is its value */
@@ -3524,12 +3545,18 @@ static int emit_ivar_cvar_gvar_expr(Compiler *c, int id, Buf *b, const NodeTable
       /* a global holding the shared handle (#6765) */
       if (gh.r.handle) {
         char sref[256]; snprintf(sref, sizeof sref, "gv_%s", rn);
+        int acc = g_opt_instrument_access && acc_user_global_name(nm);
+        if (acc) buf_printf(b, "(sp_acc_read((const void *)&(%s), %d), ", sref, acc_site(c, id));
         emit_strbuf_slot_read(0, sref, b);
+        if (acc) buf_puts(b, ")");
         return 1;
       }
       /* an oint global read as a plain scalar is its value */
       int want = g_oint_read; g_oint_read = 0;
-      buf_printf(b, gvar_is_oint(c, gv) && !want ? "gv_%s.v" : "gv_%s", rn);
+      if (g_opt_instrument_access && acc_user_global_name(nm))
+        buf_printf(b, "(*(sp_acc_read((const void *)&(gv_%s), %d), &(gv_%s)))%s", rn, acc_site(c, id), rn,
+                   gvar_is_oint(c, gv) && !want ? ".v" : "");
+      else buf_printf(b, gvar_is_oint(c, gv) && !want ? "gv_%s.v" : "gv_%s", rn);
       return 1;
     }
     unsupported(c, id, "global variable read");

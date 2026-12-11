@@ -6,6 +6,7 @@
 #include "sp_types.h"   /* sp_str_hdr, sp_int, sp_float */
 #include "sp_gc.h"      /* sp_gc_collect, sp_oom_die */
 #include "sp_time.h"    /* sp_Time for sp_box_timev */
+#include "sp_event.h"   /* SP_HOOK on the pools' reuse */
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>      /* snprintf for the int/float formatters below */
@@ -889,6 +890,8 @@ static inline sp_PolyArray *sp_PolyArray_new(void) {
     else SP_GC_HEAP_PUSH(ph);
     sp_gc_bytes_add(ph->size);
     sp_PolyArray *a = (sp_PolyArray *)((char *)ph + sizeof(sp_gc_hdr));
+    SP_HOOK(sp_hook_alloc(a, sizeof *a));
+    SP_HOOK(a->data != a->inl ? sp_hook_alloc(a->data, (size_t)a->cap * sizeof *a->data) : (void)0);
     a->len = 0;
     a->frozen = 0;
     return a;

@@ -8350,6 +8350,11 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
   size_t gc_save_off = b->len;
   buf_puts(b, "    SP_GC_SAVE();\n");
   size_t gc_save_len = b->len - gc_save_off;
+  /* --instrument=access: the method's frame, for a report's call stack.
+     The cleanup ends it on every return; a raise that leaves it is ended
+     by the next frame out that returns (sp_acc_leave). */
+  if (g_opt_instrument_access && s->def_node >= 0)
+    buf_printf(b, "    long _acc_fd __attribute__((cleanup(sp_acc_leave))) = sp_acc_enter(%d);\n", acc_site(c, s->def_node));
   if (repr_self_handle(c, (int)(s - c->scopes))) buf_puts(b, "    SP_GC_ROOT(self);\n");
   else if (method_self_root(c, s)) buf_printf(b, "    %s(self);\n", method_self_root(c, s));
   /* a define_method block's locals of its definer are cells it reads through the environment loaded here */
