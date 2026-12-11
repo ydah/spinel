@@ -33,6 +33,9 @@ void sp_hook_cond_wait(void *cv);
 /* n bytes at p are new: a collected object (from any allocator, a
    recycled pool slot too), or a container payload from the slab. */
 void sp_hook_alloc(void *p, size_t n);
+/* A Signal.trap proc begins, or has ended, on the thread that runs it. */
+void sp_hook_trap_enter(void);
+void sp_hook_trap_leave(void);
 #define SP_HOOK(call) (call)
 #define SP_HOOKS_ON 1
 #else

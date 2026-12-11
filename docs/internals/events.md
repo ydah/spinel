@@ -38,6 +38,7 @@ SPINEL_EVENT_TRACE=/dev/stderr ./app   # app built as tools/event_trace_test.sh 
 | `sp_hook_cond_signal(cv)` | `sp_CondVar_signal`, `sp_CondVar_broadcast` | Before the waiters are woken |
 | `sp_hook_cond_wait(cv)` | `sp_CondVar_wait`, `sp_CondVar_wait_timeout`, `sp_CondVar_wait_nb` | The wait returned, with the Mutex held again |
 | `sp_hook_alloc(p, n)` | `sp_gc_alloc_full`, `sp_slab_alloc`, `sp_slab_alloc_raw`, `sp_slab_zalloc_raw`, the pool pops (`SP_POOL_NEW`, the PolyArray pool) | The memory at p is new: an object, or a payload such as an Array's elements. The hooks build turns the lean allocation fronts off, so every object comes through here |
+| `sp_hook_trap_enter()`, `sp_hook_trap_leave()` | `sp_sched_trap_enter`, `sp_sched_trap_leave` (`sp_trap_call`) | A `Signal.trap` proc begins and ends, on the thread that runs it (the trap thread, or main before the first thread). CRuby runs it on the main thread, between two of its steps |
 
 The Mutex events cover `Monitor` too: `builtins/monitor.rb` is written over
 `Mutex`. A thread that dies holding a Mutex releases it in

@@ -1,0 +1,10 @@
+== random:1
+spinel: SPINEL_SCHED=random:1: 1 worker, switching at synchronization points
+nil
+[1, 2, 0]
+true
+== random:7
+spinel: SPINEL_SCHED=random:7: 1 worker, switching at synchronization points
+nil
+[1, 2, 0]
+true

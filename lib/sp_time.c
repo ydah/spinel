@@ -17,6 +17,7 @@
 #include <time.h>
 
 #include "sp_time.h"
+#include "sp_sched.h"   /* sp_sched_clock: the virtual clock under SPINEL_SCHED */
 #include "sp_alloc.h"   /* sp_str_dup_external / sp_str_empty for the GC formatters */
 
 /* Time#floor / #ceil / #round, shared by the typed and the boxed receiver so
@@ -41,7 +42,7 @@ sp_Time sp_timev_round_to(sp_Time t, int64_t ndigits, int mode) {
 
 sp_Time sp_timev_now(void) {
   struct timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);
+  if (!sp_sched_clock || !sp_sched_clock(CLOCK_REALTIME, &ts)) clock_gettime(CLOCK_REALTIME, &ts);
   return (sp_Time){ ts.tv_sec, (int32_t)ts.tv_nsec, 0 };
 }
 

@@ -96,9 +96,42 @@ void (*sp_safepoint_publish_hook)(void) = NULL;   /* set by the generated TU (sp
 /* The monotonic clock, outside the SP_THREADS guard: the monitor uses it for
    deadlines, and so does Thread#join(limit), which is compiled into both
    builds because the codegen emits its symbol unconditionally. */
-static double sp_monotonic_now(void) {
+static double sp_real_monotonic(void) {
   struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+/* Under a SPINEL_SCHED policy the clock is virtual, so a run that sleeps
+   or times out replays the same way: it stands still while a thread runs,
+   and the monitor moves it to the next deadline when every thread waits
+   (sp_vclock_idle_advance). A read the program makes (Process.clock_gettime,
+   Time.now: sp_sched_clock) moves it on 1 us, so a loop that waits for the
+   clock to pass a mark ends. */
+static int g_vclock_on = 0;
+static uint64_t g_vclock_bits = 0;   /* a double, the monotonic seconds */
+static double g_vclock_real0 = 0.0;  /* CLOCK_REALTIME minus CLOCK_MONOTONIC at the start */
+static double vclock_get(void) {
+  uint64_t b = SP_ATOMIC_LOAD(&g_vclock_bits, __ATOMIC_SEQ_CST); double d; memcpy(&d, &b, sizeof d); return d;
+}
+/* Move the clock to at least d, or on by step: answers the new time. */
+static double vclock_move(double d, double step) {
+  uint64_t cur = SP_ATOMIC_LOAD(&g_vclock_bits, __ATOMIC_SEQ_CST);
+  for (;;) {
+    double c; memcpy(&c, &cur, sizeof c);
+    double n = step > 0.0 ? c + step : (d > c ? d : c);
+    uint64_t nb; memcpy(&nb, &n, sizeof nb);
+    if (nb == cur || SP_ATOMIC_CAS(&g_vclock_bits, &cur, nb, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return n;
+  }
+}
+static double sp_monotonic_now(void) {
+  return g_vclock_on ? vclock_get() : sp_real_monotonic();
+}
+int sp_sched_clock(int clk, struct timespec *ts) {
+  if (!g_vclock_on || (clk != CLOCK_MONOTONIC && clk != CLOCK_REALTIME)) return 0;
+  double t = vclock_move(0.0, 1e-6);
+  if (clk == CLOCK_REALTIME) t += g_vclock_real0;
+  ts->tv_sec = (time_t)t;
+  ts->tv_nsec = (long)((t - (double)ts->tv_sec) * 1e9);
+  return 1;
 }
 /* A nanosleep of `seconds` that goes on after EINTR. What is left is read
    from the monotonic clock: the remainder Linux's nanosleep writes includes
@@ -168,10 +201,12 @@ static int sched_replay_choose(int n, int kind) {
   return c;
 }
 static const sp_sched_policy g_policy_replay = { "replay", sched_replay_init, sched_replay_choose };
-/* One choice of n (1 < n), made by the policy and recorded. */
-static int sched_choose(int n, int kind) {
+/* One choice of n (1 < n), made by the policy and recorded. ids names the
+   threads (see sp_sched_policy.choose_threads), or is NULL. */
+static int sched_choose_ids(int n, int kind, const void *const *ids, int nids) {
   if (n > SP_SCHED_MAXN) n = SP_SCHED_MAXN;
-  int c = g_sched_ctl->choose(n, kind);
+  int c = ids && g_sched_ctl->choose_threads ? g_sched_ctl->choose_threads(n, kind, ids, nids)
+                                             : g_sched_ctl->choose(n, kind);
   if (c < 0 || c >= n) c = 0;
   if (g_sched_log_len + 2 > g_sched_log_cap) {
     size_t nc = g_sched_log_cap ? g_sched_log_cap * 2 : 256;
@@ -183,6 +218,7 @@ static int sched_choose(int n, int kind) {
   g_sched_log[g_sched_log_len] = '\0';
   return c;
 }
+static int sched_choose(int n, int kind) { return sched_choose_ids(n, kind, NULL, 0); }
 const char *sp_sched_replay(void) { return g_sched_ctl ? (g_sched_log ? g_sched_log : "") : NULL; }
 /* Read SPINEL_SCHED once, at start-up (sp_sched_init). */
 static void sched_policy_init(void) {
@@ -197,6 +233,11 @@ static void sched_policy_init(void) {
   if (!g_sched_ctl) { fprintf(stderr, "spinel: SPINEL_SCHED: no policy named %.*s\n", (int)len, e); exit(70); }
   if (g_sched_ctl->init) g_sched_ctl->init(colon ? colon + 1 : NULL);
   SP_SAFEPOINT_SET(1);   /* every loop polls (sp_safepoint) */
+  { struct timespec rt; clock_gettime(CLOCK_REALTIME, &rt);
+    double m = sp_real_monotonic();
+    g_vclock_real0 = (double)rt.tv_sec + (double)rt.tv_nsec * 1e-9 - m;
+    vclock_move(m, 0.0);
+    g_vclock_on = 1; }
   fprintf(stderr, "spinel: SPINEL_SCHED=%s: 1 worker, switching at synchronization points\n", e);
 }
 
@@ -215,6 +256,8 @@ SP_HOOK_WEAK void sp_hook_queue_pop(void *q) { (void)q; }
 SP_HOOK_WEAK void sp_hook_cond_signal(void *cv) { (void)cv; }
 SP_HOOK_WEAK void sp_hook_cond_wait(void *cv) { (void)cv; }
 SP_HOOK_WEAK void sp_hook_alloc(void *p, size_t n) { (void)p; (void)n; }
+SP_HOOK_WEAK void sp_hook_trap_enter(void) {}
+SP_HOOK_WEAK void sp_hook_trap_leave(void) {}
 #endif
 #ifdef SP_THREADS
 #include <pthread.h>
@@ -2184,9 +2227,10 @@ static sp_thread *sched_steal(int wid, int take) {
 /* Under a policy: move the thread it chooses to the front of q. PRE: q's lock. */
 static void sched_policy_front(sp_runq *q) {
   int n = 0;
-  for (sp_thread *t = q->head; t; t = t->rq_next) n++;
+  const void *ids[SP_SCHED_MAXN];
+  for (sp_thread *t = q->head; t; t = t->rq_next) { if (n < SP_SCHED_MAXN) ids[n] = t; n++; }
   if (n < 2) return;
-  int k = sched_choose(n, SP_SCHED_PICK);
+  int k = sched_choose_ids(n, SP_SCHED_PICK, ids, n < SP_SCHED_MAXN ? n : SP_SCHED_MAXN);
   if (k == 0) return;
   sp_thread *prev = q->head;
   for (int i = 1; i < k; i++) prev = prev->rq_next;
@@ -4003,7 +4047,21 @@ void sp_sched_point(void) {
   int n, nrun;
   counts_approx(&n, &nrun);
   (void)nrun;
-  if ((n > 0 || g_current != &g_main_thread) && sched_choose(2, SP_SCHED_YIELD)) sp_Thread_pass();
+  if (!(n > 0 || g_current != &g_main_thread)) return;
+  /* the running thread, then the ones that wait to run: main first, when
+     another runs (it is in no queue), then the queues in the order the
+     pick reads them */
+  const void *ids[SP_SCHED_MAXN];
+  int nids = 0;
+  ids[nids++] = g_current ? (const void *)g_current : (const void *)&g_main_thread;
+  if (g_current && g_current != &g_main_thread) ids[nids++] = &g_main_thread;
+  sp_runq *qs[2] = { &g_lrq[sp_worker_id], &g_grq };
+  for (int i = 0; i < 2; i++) {
+    if (i == 0) RQ_LOCK(sp_worker_id);
+    for (sp_thread *t = qs[i]->head; t && nids < SP_SCHED_MAXN; t = t->rq_next) ids[nids++] = t;
+    if (i == 0) RQ_UNLOCK(sp_worker_id);
+  }
+  if (sched_choose_ids(2, SP_SCHED_YIELD, ids, nids)) sp_Thread_pass();
 }
 
 sp_thread *sp_Thread_current(void) { return g_current; }
@@ -4235,6 +4293,18 @@ static int sp_sysmon_missed_start(int busy) {
     if (g_wslot[i].active && SP_ATOMIC_LOAD(&g_wslot[i].cur, __ATOMIC_SEQ_CST)) return 1;
   return 0;
 }
+/* The virtual clock (SPINEL_SCHED): with no thread running or runnable and
+   main waiting, nothing but a deadline can wake anyone, so the clock jumps
+   to the next one. Answers the time to fire timers at. PRE: the monitor. */
+static double sp_vclock_idle_advance(double now) {
+  int rq, ru;
+  counts_approx(&rq, &ru);
+  if (rq || ru || SP_TH_STATE(&g_main_thread) != SP_TH_BLOCKED) return now;
+  for (int i = 0; i < sp_active_workers; i++)
+    if (g_wslot[i].active && SP_ATOMIC_LOAD(&g_wslot[i].cur, __ATOMIC_SEQ_CST)) return now;
+  double d = sp_timer_next();
+  return d > now ? vclock_move(d, 0.0) : now;
+}
 static void *sp_sysmon_main(void *arg) {
   (void)arg;
   /* The monitor must never field a preemption signal itself. */
@@ -4273,6 +4343,7 @@ static void *sp_sysmon_main(void *arg) {
         g_lrq_len_max = 0;
       }
     }
+    if (g_vclock_on) now = sp_vclock_idle_advance(now);
     sp_timer_fire_due(now);
     double nearest = sp_timer_next();
     /* the clock again: the wait below is `nearest - now`, and waking what was
@@ -4431,6 +4502,7 @@ static void *sp_sysmon_main(void *arg) {
       double dt = busy ? SP_PREEMPT_TICK : (nearest != 0.0 ? nearest - now : 0.05);
       if (nearest != 0.0 && nearest - now < dt) dt = nearest - now;
       if (dt > 0.05) dt = 0.05;
+      if (g_vclock_on && dt > 0.001) dt = 0.001;   /* look for idle often: the clock waits for it */
       /* A thread that starts running signals a monitor in a timed wait only
          when the wait ends later than a quantum away (run_thread_once). While
          threads start often, keep the wait within a quantum, so they need not
@@ -4540,6 +4612,7 @@ static int sp_sched_sleep_park(double seconds) {
   if (!g_sysmon_started) {   /* the monitor was not started: plain blocking sleep */
     /* nothing else could wake us; a trap delivered meanwhile runs */
     if (seconds < 0.0) for (;;) { pause(); sp_sig_run_if_pending(); }
+    if (g_vclock_on) { vclock_move(vclock_get() + seconds, 0.0); return 0; }
     sp_sleep_plain(seconds, 0, sp_sig_run_if_pending_fn);
     return 0;
   }
@@ -6138,8 +6211,8 @@ static inline int sp_mutex_spin_acquire(sp_mutex *m, sp_thread *self) {
 /* The trap procs the current thread runs (sp_trap_call), counted on the
    thread, or here before the program has a thread object */
 static int g_trap_depth_main;
-void sp_sched_trap_enter(void) { if (g_current) g_current->in_trap++; else g_trap_depth_main++; }
-void sp_sched_trap_leave(void) { if (g_current) g_current->in_trap--; else g_trap_depth_main--; }
+void sp_sched_trap_enter(void) { if (g_current) g_current->in_trap++; else g_trap_depth_main++; SP_HOOK(sp_hook_trap_enter()); }
+void sp_sched_trap_leave(void) { SP_HOOK(sp_hook_trap_leave()); if (g_current) g_current->in_trap--; else g_trap_depth_main--; }
 /* The re-acquire of Mutex#sleep and ConditionVariable#wait, which released
    the mutex first. In a trap proc the lock raises, as CRuby's does after the
    release; a deferred injection is undone before the raise. */

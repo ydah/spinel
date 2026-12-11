@@ -34,10 +34,19 @@ typedef struct sp_sched_policy {
   const char *name;
   void (*init)(const char *arg);   /* ARG, or NULL */
   int (*choose)(int n, int kind);  /* 0 .. n-1 */
+  /* Optional, used in place of choose when set: the same choice, told the
+     threads as opaque ids. A PICK has n ids, in the order the choice counts
+     them. A YIELD (n == 2) has ids[0] the running thread and ids[1 ..
+     nids-1] the ones waiting to run. */
+  int (*choose_threads)(int n, int kind, const void *const *ids, int nids);
 } sp_sched_policy;
 void sp_sched_register_policy(const sp_sched_policy *p);
 void sp_sched_point(void);
 const char *sp_sched_replay(void);
+/* Under a policy the clock is virtual: fills *ts for CLOCK_MONOTONIC or
+   CLOCK_REALTIME and answers 1, else 0 (read the real clock). */
+struct timespec;
+int sp_sched_clock(int clk, struct timespec *ts) __attribute__((weak));   /* (a runtime without lib/sp_sched.c) */
 
 typedef enum { SP_TH_RUNNABLE, SP_TH_RUNNING, SP_TH_BLOCKED, SP_TH_DEAD } sp_thread_state;
 

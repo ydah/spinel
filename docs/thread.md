@@ -283,14 +283,25 @@ run stops with exit status 70 and names the position.
 `tools/sched_seeds.sh` runs threaded tests with a range of seeds and prints
 the replay string of each failure.
 
-Two things are not reproduced. A wait for a socket, a pipe, a file or a
-child process takes as long as the outside world does. `sleep` and a wait
-with a timeout use the real clock, so the choices around them can differ
-from run to run.
+Under a policy the clock is virtual. It stands still while a thread runs.
+When no thread can run and every thread waits, it jumps to the next
+deadline: of a `sleep`, a `Thread#join(limit)`, a
+`ConditionVariable#wait(m, t)`, a `Queue#pop(timeout:)` or another timed
+wait. So the order of the sleepers follows their deadlines, a run that
+sleeps a second takes no second, and `Process.clock_gettime` and
+`Time.now` read the virtual time. Each read moves the clock on 1
+microsecond, so a loop that waits for the clock to pass a mark ends.
+
+A wait for a socket, a pipe, a file, a child process or a blocking C call
+is not reproduced: it takes as long as the outside world does, on the real
+clock. While a thread waits for one, the virtual clock may jump past it to
+the deadline of a sleeping thread.
 
 A library can add a policy: it calls `sp_sched_register_policy`
 (`lib/sp_sched.h`) from a constructor, and `SPINEL_SCHED=NAME:ARG` selects
-it.
+it. A policy that sets `choose_threads` is told which threads each choice
+is among (as opaque ids, the running one first at a switch point), so it
+can rank them, as a priority schedule does.
 
 ### A note on allocation-heavy threads
 

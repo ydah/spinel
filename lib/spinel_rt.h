@@ -620,7 +620,7 @@ static inline sp_int sp_process_ppid(void) {
 static inline double sp_process_clock_gettime(void) {
 #if defined(CLOCK_MONOTONIC)
   struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
+  if (!sp_sched_clock || !sp_sched_clock(CLOCK_MONOTONIC, &ts)) clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec + ((double)ts.tv_nsec * 1e-9);
 #else
   return 0.0;
@@ -629,7 +629,8 @@ static inline double sp_process_clock_gettime(void) {
 
 static inline int64_t sp_process_clock_units(sp_int clock_id, int64_t ns_per_unit) {
   struct timespec ts;
-  if (clock_gettime((clockid_t)clock_id, &ts) != 0) ts.tv_sec = ts.tv_nsec = 0;
+  if (sp_sched_clock && sp_sched_clock((int)clock_id, &ts)) {}
+  else if (clock_gettime((clockid_t)clock_id, &ts) != 0) ts.tv_sec = ts.tv_nsec = 0;
   return (int64_t)ts.tv_sec * (1000000000LL / ns_per_unit) + (int64_t)ts.tv_nsec / ns_per_unit;
 }
 
