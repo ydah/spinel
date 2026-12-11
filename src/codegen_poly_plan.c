@@ -5215,6 +5215,26 @@ void emit_poly_last_default(Compiler *c, int id, int recv, const char *name, int
   int kept = emit_poly_builtin_default(c, id, recv, name, argc, argv, atmp, atmp_ty, atmp_h, ret, tv, tr, 1, b);
   if (g_plan_check)
     pa_observe(PA_TRIAL, PA_KEY_TRIAL + (done < 0 ? PT_DEFAULT_N : PT_DEFAULT0), -1, TY_UNKNOWN, kept);
+  /* a unit: another unit's object may have the method; its owner answers
+     (sp_unit_send), or raises as below (lib/sp_unit.c) */
+  if (!kept && g_unit_name && nt_ref(c->nt, id, "block") < 0 && (argc == 0 || atmp)) {
+    Buf ab; memset(&ab, 0, sizeof ab);
+    for (int a = 0; a < argc; a++) {
+      char tn[32]; snprintf(tn, sizeof tn, "_t%d", atmp[a]);
+      if (a) buf_puts(&ab, ", ");
+      if (atmp_ty[a] == TY_POLY) buf_puts(&ab, tn);
+      else emit_boxed_text_h(c, atmp_ty[a], atmp_h && atmp_h[a], tn, &ab);
+    }
+    char gen[256];
+    snprintf(gen, sizeof gen, "sp_unit_send(\"%s\", _t%d, %d, (sp_RbVal[]){", c_lit_text(name), tv, argc);
+    Buf g; memset(&g, 0, sizeof g);
+    buf_puts(&g, gen); buf_puts(&g, ab.p ? ab.p : "sp_box_nil()"); buf_puts(&g, "})");
+    if (ret == TY_POLY) buf_printf(b, " default: _t%d = %s; break;", tr, g.p);
+    else if (ret == TY_UNKNOWN || ty_is_nil_or_void(ret) || tr < 0) buf_printf(b, " default: (void)%s; break;", g.p);
+    else { buf_printf(b, " default: _t%d = ", tr); plan_put_result(c, id, ret, g.p, b); buf_puts(b, "; break;"); }
+    free(ab.p); free(g.p);
+    return;
+  }
   /* (a vcall on a boxed self that no class's arm takes, where the owner gives the undefined raise on every self
      the default may run with: CRuby's NameError, naming self as it runs) */
   if (!kept && done == 0 && argc == 0 && nt_ref(c->nt, id, "block") < 0 && cplan_bare_default_nameerror(c, id))

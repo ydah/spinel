@@ -1815,6 +1815,7 @@ int conv_takes_no_args(Compiler *c, int mi);
 void emit_conv_dflt_args(Compiler *c, int mi, Buf *b);
 void emit_str_pattern_expr(Compiler *c, int node, Buf *b);
 void emit_boxed_text(Compiler *c, TyKind t, const char *expr, Buf *b);
+void emit_writer_default(Compiler *c, const char *nm, const char *recv, TyKind at, int at_h, const char *src, Buf *b);
 void emit_boxed_text_h(Compiler *c, TyKind t, int handle, const char *expr, Buf *b);
 /* Did the analysis mark `node`, a new Array of Integers, Floats or Strings
    of kind t, one its holder keeps as the general Array (box_lift_arr: a

@@ -13,4 +13,6 @@ ver v3
 [1, 2]
 #<struct P x=1, y=2>
 true
+[3, 30]
+[7, 7]
 ["GeoError", "geo failed"]

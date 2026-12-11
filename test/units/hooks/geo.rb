@@ -11,6 +11,8 @@ class Ver
   def eql?(o) = self == o
   def hash = n.hash
   def to_s = "v#{n}"
+  def weight = n * 10
+  attr_accessor :mark
   def to_str = to_s
   def coerce(x) = [Ver.new(x), self]
   def +(o) = Ver.new(n + (o.is_a?(Ver) ? o.n : o))

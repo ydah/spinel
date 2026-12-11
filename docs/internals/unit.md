@@ -87,10 +87,12 @@ coerces them and rescues its exception.
 
 ## Limits
 
-- A call that a unit compiles as a switch over its own classes raises
-  NoMethodError in the switch's default arm for another unit's object
-  that has the method; a call to a name no class of the unit defines goes
-  to the owner (`sp_unit_send`).
+- A call on a value of unknown class goes to the owner of another unit's
+  object (`sp_unit_send`): a call to a name no class of the unit defines,
+  and the default arm of a switch over the unit's own classes (a reader,
+  a method, a writer). The arms of a multiple assignment (`a.x, b.y =`)
+  and of `k.new` on a class value of unknown class still raise
+  NoMethodError for another unit's class.
 - A Range of another unit's objects is walked by the unit's own walker.
 - A unit with no interface infers its methods from its own calls only: a
   method nothing in the unit calls takes its parameters as any value.

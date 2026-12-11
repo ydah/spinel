@@ -19386,8 +19386,8 @@ static int emit_call_stmt(Compiler *c, int id, Buf *b, int indent, const NodeTab
               char src[32]; snprintf(src, sizeof src, "_t%d", tval);
               char objp[32]; snprintf(objp, sizeof objp, "_t%d", tp);
               emit_boxed_writer_arms(c, base, nm, objp, src, at, argv[0], -1, tval, 0, 0, -1, b);
-              buf_printf(b, " default: sp_raise_nomethod(sp_nomethod_msg(\"%s\", "
-                            "sp_box_obj((void *)_t%d, _t%d->cls_id))); break;", nm, tp, tp);
+              { char rv[80]; snprintf(rv, sizeof rv, "sp_box_obj((void *)_t%d, _t%d->cls_id)", tp, tp);
+                emit_writer_default(c, nm, rv, at, 0, src, b); }
               buf_puts(b, " } }\n");
               return 1;
             }
@@ -19459,7 +19459,8 @@ static int emit_call_stmt(Compiler *c, int id, Buf *b, int indent, const NodeTab
             char src[32]; snprintf(src, sizeof src, "_t%d", tval);
             char objp[32]; snprintf(objp, sizeof objp, "_t%d.v.p", tv);
             emit_boxed_writer_arms_h(c, base, nm, objp, src, at_eff, at_eff_h, argv[0], tv, tval, 0, 0, -1, b);
-            buf_printf(b, " default: sp_raise_nomethod(sp_nomethod_msg(\"%s\", _t%d)); break;", nm, tv);
+            { char rv[32]; snprintf(rv, sizeof rv, "_t%d", tv);
+              emit_writer_default(c, nm, rv, at_eff, at_eff_h, src, b); }
             buf_puts(b, " } }\n");
             return 1;
           }

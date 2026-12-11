@@ -26219,6 +26219,19 @@ static void emit_unit_syms(Compiler *c, Buf *b) {
    writes an id it interned as `(sp_sym)%d`. */
 /* ponytail: a pass over the text; a literal written as a bare `%d` is
    missed. Route the literals through one helper if one turns up. */
+/* The default arm of a writer's switch over the unit's classes (`x.n = v`):
+   NoMethodError, or in a unit the owner of another unit's object stores it
+   (sp_unit_send); the call answers v either way. */
+void emit_writer_default(Compiler *c, const char *nm, const char *recv, TyKind at, int at_h, const char *src, Buf *b) {
+  if (!g_unit_name) {
+    buf_printf(b, " default: sp_raise_nomethod(sp_nomethod_msg(\"%s\", %s)); break;", nm, recv);
+    return;
+  }
+  buf_printf(b, " default: (void)sp_unit_send(\"%s\", %s, 1, (sp_RbVal[]){", nm, recv);
+  if (at == TY_POLY) buf_puts(b, src); else emit_boxed_text_h(c, at, at_h, src, b);
+  buf_puts(b, "}); break;");
+}
+
 /* A call the unit compiles to NoMethodError because no class of its own
    defines the name, `(sp_raise_nomethod(sp_nomethod_msg_args(ARGS)),
    sp_box_nil())`: another unit's object may define it, so the call goes to

@@ -9,6 +9,8 @@ class Tag
   def eql?(o) = self == o
   def hash = s.hash
   def to_s = s
+  def weight = s.size
+  attr_accessor :mark
   def to_str = s
 end
 
@@ -36,6 +38,10 @@ module Shop
     p xs[0].to_a
     p xs[0]
     p xs[2].inspect.start_with?("#<Ver")
+    p [Tag.new("abc"), xs[2]].map { |x| x.weight }
+    ys = [Tag.new("x"), xs[2]]
+    ys.each { |o| o.mark = 7 }
+    p ys.map(&:mark)
   end
 
   def self.rescue_it(geo)

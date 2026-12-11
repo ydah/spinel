@@ -18159,7 +18159,8 @@ static int emit_poly_index_call(Compiler *c, int id, Buf *b, const NodeTable *nt
       emit_boxed_writer_arms_h(c, base, name, objp, src, at_eff, at_eff_h, argv[0], tv, tval,
                                !call_is_setter_assign(nt, id), 0, -1, b);
       g_writer_arms_empty_lit = sv_empty;
-      buf_printf(b, " default: sp_raise_nomethod(sp_nomethod_msg(\"%s\", _t%d)); break;", name, tv);
+      { char rv[32]; snprintf(rv, sizeof rv, "_t%d", tv);
+        emit_writer_default(c, name, rv, at_eff, at_eff_h, src, b); }
       /* the call answers the value it stored; a shared handle stored where
          the call is read as a String answers the String it holds */
       Repr svr = repr_of(c, id);
