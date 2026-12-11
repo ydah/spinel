@@ -42,8 +42,6 @@ if grep -q '^spinel: bake: St::LOOSE: not static: the Array is not frozen$' "$tm
 # (types.rb: narrower and wider than inference gives its code).
 "$SPINEL" --emit-types types.rb -o "$tmp/types.json" >/dev/null 2>&1
 sed -n -E 's/.*"kind":"ConstantWriteNode","name":"([^"]*)","type":"([^"]*)".*/\1 \2/p' "$tmp/types.json" >"$tmp/out"
-# (the write of an object has no record: its read)
-sed -n -E 's/.*"kind":"ConstantPathNode","name":"(POINT)","type":"([^"]*)".*/\1 \2/p' "$tmp/types.json" | head -1 >>"$tmp/out"
 if cmp -s "$tmp/out" types.kinds; then ok; else ng "--emit-types of types.rb"; diff types.kinds "$tmp/out"; fi
 
 # spinel bake --suggest (A11): the constants worth a mark, and why the
