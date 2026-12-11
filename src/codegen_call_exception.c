@@ -95,7 +95,11 @@ static void emit_exc_result(Compiler *c, int id, const char *name, const char *e
   const char *fn = !exc_has_user_msg_override(c) ? "sp_exc_message_idbox"
                  : is_message_name(name) ? "sp_user_exc_message_v" : "sp_user_exc_to_s_v";
   Buf call = {0};
-  buf_printf(&call, "%s((sp_Exception *)(%s))", fn, e);
+  /* (another unit's exception may have a text of its own: lib/sp_unit.c) */
+  if (g_unit_name && !exc_has_user_msg_override(c))
+    buf_printf(&call, "sp_unit_exc_text((void *)(%s), %d)", e, is_message_name(name));
+  else
+    buf_printf(&call, "%s((sp_Exception *)(%s))", fn, e);
   emit_exc_answer(c, id, call.p, b);
   free(call.p);
 }

@@ -60,7 +60,7 @@ another unit runs.
 
 ## Limits
 
-- A unit's objects answer `==`, `hash`, `<=>` and the conversions through
-  the runtime only inside the unit.
+- A unit compiled without an interface infers its methods from its own
+  calls; give a method that only other units call a call or an RBS type.
 - A unit's Ruby globals are its own.
 - The class ids of a unit are fixed when it is compiled.

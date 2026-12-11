@@ -26219,6 +26219,43 @@ static void emit_unit_syms(Compiler *c, Buf *b) {
    writes an id it interned as `(sp_sym)%d`. */
 /* ponytail: a pass over the text; a literal written as a bare `%d` is
    missed. Route the literals through one helper if one turns up. */
+/* A call the unit compiles to NoMethodError because no class of its own
+   defines the name, `(sp_raise_nomethod(sp_nomethod_msg_args(ARGS)),
+   sp_box_nil())`: another unit's object may define it, so the call goes to
+   sp_unit_send(ARGS), which asks the unit that owns the receiver.
+   ponytail: a switch over the unit's own classes still raises in its
+   default arm for another unit's object; send the call through
+   sp_unit_send there too when a program needs it. */
+static void unit_dyn_sends(Buf *b) {
+  static const char head[] = "(sp_raise_nomethod(sp_nomethod_msg_args(", tail[] = ")), sp_box_nil())";
+  if (!b->p) return;
+  Buf o; memset(&o, 0, sizeof o);
+  const char *p = b->p, *q;
+  while ((q = strstr(p, head)) != NULL) {
+    const char *a = q + sizeof head - 1, *e = a;
+    int depth = 1;
+    for (; *e && depth; e++) {
+      if (*e == '"') { for (e++; *e && *e != '"'; e++) if (*e == '\\' && e[1]) e++; continue; }
+      if (*e == '(') depth++;
+      else if (*e == ')') depth--;
+    }
+    /* e is past the `)` of sp_nomethod_msg_args( */
+    if (depth || strncmp(e - 1, tail, sizeof tail - 1)) {
+      buf_putn(&o, p, (size_t)(a - p));
+      p = a;
+      continue;
+    }
+    buf_putn(&o, p, (size_t)(q - p));
+    buf_puts(&o, "sp_unit_send(");
+    buf_putn(&o, a, (size_t)(e - 1 - a));
+    buf_puts(&o, ")");
+    p = e - 1 + sizeof tail - 1;
+  }
+  buf_puts(&o, p);
+  free(b->p);
+  *b = o;
+}
+
 static void unit_sym_literals(Buf *b) {
   if (!b->p) return;
   Buf o = {0};
@@ -28309,8 +28346,13 @@ char *codegen_program(const NodeTable *nt) {
       /* (a message built when it is read: sp_super_nomethod_text) */
       prog_super_names_class(c) ? "sp_exc_msg_resolve(sp_exc_msg[sp_exc_top], sp_exc_obj[sp_exc_top])" : "sp_exc_msg[sp_exc_top]");
     if (g_unit_name)
-      buf_printf(body, "static sp_Unit %s_unit = { \"%s\", %d, %d };\n",
-                 g_unit_name, g_unit_name, g_unit_base, c->nclasses);
+      if (g_ext_classes && *g_ext_classes)
+        buf_printf(body, "int sp_ext_send(sp_RbVal, const char *, int, const sp_RbVal *, sp_RbVal *);\n"
+                         "static sp_Unit %s_unit = { \"%s\", %d, %d, .send = sp_ext_send };\n",
+                   g_unit_name, g_unit_name, g_unit_base, c->nclasses);
+      else
+        buf_printf(body, "static sp_Unit %s_unit = { \"%s\", %d, %d };\n",
+                   g_unit_name, g_unit_name, g_unit_base, c->nclasses);
     buf_printf(body, "void %s(void){\n", g_ext_init_name);
     buf_puts(body, "    SP_GC_SAVE();\n");
     main_frame_ins = body->len;
@@ -28564,7 +28606,7 @@ char *codegen_program(const NodeTable *nt) {
   }
   if (g_emit_sym_rt && !g_tu_poly_values)
     buf_insert_at(&b, no_poly_at, "#define SP_TU_NO_POLY_VALUES 1\n");
-  if (g_unit_name) { unit_sym_literals(&b); emit_unit_symfix(&b); }
+  if (g_unit_name) { unit_sym_literals(&b); emit_unit_symfix(&b); unit_dyn_sends(&b); }
   if (g_debug) bt_block_table(&b);
   if (g_line_map) line_map_reanchor(&b);
   free(g_procs.p); free(g_proc_protos.p);

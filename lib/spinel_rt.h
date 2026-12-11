@@ -2916,7 +2916,7 @@ static inline void *sp_poly_obj_ptr(sp_RbVal v) {
 typedef sp_RbVal (*sp_user_binop_fn)(const char *op, sp_RbVal a, sp_RbVal b, sp_bool *handled);
 /* The generated unit keeps this hook static, so a hook no code sets folds away; lib/sp_poly_cold.c
    reads sp_user_binop_hook_lib, which SP_INSTALL_HOOK sets beside it. */
-#ifdef SPINEL_EXT_HOST
+#if defined(SPINEL_EXT_HOST) || defined(SPINEL_UNIT)
 extern sp_user_binop_fn sp_user_binop_hook_lib;
 #define sp_user_binop_hook sp_user_binop_hook_lib
 #else
@@ -2934,7 +2934,7 @@ extern SP_TLS int sp_builtin_hook_depth;
    above. handled stays FALSE when no arm takes the receiver and key. */
 typedef void (*sp_user_aset_fn)(sp_RbVal recv, sp_RbVal key, sp_RbVal val, sp_bool *handled);
 /* (kept static, with the copy lib/sp_poly_cold.c reads, as the binop hook) */
-#ifdef SPINEL_EXT_HOST
+#if defined(SPINEL_EXT_HOST) || defined(SPINEL_UNIT)
 extern sp_user_aset_fn sp_user_aset_hook_lib;
 #define sp_user_aset_hook sp_user_aset_hook_lib
 #else
@@ -2943,7 +2943,7 @@ extern sp_user_aset_fn sp_user_aset_hook_lib;
 #endif
 /* eql? alone, through the same kind of table (sp_user_eql_dispatch): uniq
    and the set operations ask a program object's own eql? of any argument */
-#ifdef SPINEL_EXT_HOST
+#if defined(SPINEL_EXT_HOST) || defined(SPINEL_UNIT)
 extern sp_user_binop_fn sp_user_eql_hook_lib;
 #define sp_user_eql_hook sp_user_eql_hook_lib
 #else
@@ -2956,7 +2956,7 @@ extern sp_user_binop_fn sp_user_eql_hook_lib;
    path takes this route whenever the object's type is known at the call site;
    this is the same protocol for an operand that only reads poly (#3960). */
 typedef sp_RbVal (*sp_user_coerce_fn)(const char *op, sp_RbVal recv, sp_RbVal obj, sp_bool *handled);
-#ifdef SPINEL_EXT_HOST
+#if defined(SPINEL_EXT_HOST) || defined(SPINEL_UNIT)
 extern sp_user_coerce_fn sp_user_coerce_hook_lib;
 #define sp_user_coerce_hook sp_user_coerce_hook_lib
 #else
@@ -5878,7 +5878,7 @@ sp_bool sp_poly_hash_eq_cross(sp_RbVal a, sp_RbVal b, sp_bool eql);
 typedef sp_bool (*sp_obj_eq_fn)(sp_RbVal a, sp_RbVal b);
 /* The generated unit keeps this hook static, so a hook no code sets folds away; lib/sp_poly_cold.c
    reads sp_obj_eq_hook_lib, which SP_INSTALL_HOOK sets beside it. */
-#ifdef SPINEL_EXT_HOST
+#if defined(SPINEL_EXT_HOST) || defined(SPINEL_UNIT)
 extern sp_obj_eq_fn sp_obj_eq_hook_lib;
 #define sp_obj_eq_hook sp_obj_eq_hook_lib
 #else
@@ -5954,7 +5954,7 @@ sp_int sp_poly_arr_cmp(sp_RbVal a, sp_RbVal b, sp_bool *comparable);
    user objects so no-block sort/min/max/clamp compare correctly. A nil `<=>`
    result clears *comparable, which the callers turn into an ArgumentError. */
 typedef sp_int (*sp_obj_cmp_fn)(sp_RbVal a, sp_RbVal b, sp_bool *comparable);
-#ifdef SPINEL_EXT_HOST
+#if defined(SPINEL_EXT_HOST) || defined(SPINEL_UNIT)
 extern sp_obj_cmp_fn sp_obj_cmp_hook_lib;
 #define sp_obj_cmp_hook sp_obj_cmp_hook_lib
 extern sp_bool (*sp_obj_comparable_hook_lib)(int cls_id);
@@ -5971,7 +5971,7 @@ extern sp_bool (*sp_obj_comparable_hook_lib)(int cls_id);
    Probe 2 asks instead whether the class is a Numeric, probe 3 whether its
    to_int answers an Integer. */
 typedef sp_RbVal (*sp_obj_succ_fn)(sp_RbVal v, int probe, sp_bool *ok);
-#ifdef SPINEL_EXT_HOST
+#if defined(SPINEL_EXT_HOST) || defined(SPINEL_UNIT)
 extern sp_obj_succ_fn sp_obj_succ_hook_lib;
 #define sp_obj_succ_hook sp_obj_succ_hook_lib
 #else
@@ -8981,7 +8981,7 @@ typedef sp_int  (*sp_obj_hash_fn)(int cls_id, void *p);
 typedef sp_bool (*sp_obj_eql_fn)(int cls_id, void *a, void *b);
 /* The generated unit keeps this hook static, so a hook no code sets folds away; lib/sp_poly_cold.c
    reads sp_obj_hash_hook_lib, which SP_INSTALL_HOOK sets beside it. */
-#ifdef SPINEL_EXT_HOST
+#if defined(SPINEL_EXT_HOST) || defined(SPINEL_UNIT)
 extern sp_obj_hash_fn sp_obj_hash_hook_lib;
 #define sp_obj_hash_hook sp_obj_hash_hook_lib
 #else
@@ -8990,7 +8990,7 @@ extern sp_obj_hash_fn sp_obj_hash_hook_lib;
 #endif
 /* The generated unit keeps this hook static, so a hook no code sets folds away; lib/sp_poly_cold.c
    reads sp_obj_eql_hook_lib, which SP_INSTALL_HOOK sets beside it. */
-#ifdef SPINEL_EXT_HOST
+#if defined(SPINEL_EXT_HOST) || defined(SPINEL_UNIT)
 extern sp_obj_eql_fn sp_obj_eql_hook_lib;
 #define sp_obj_eql_hook sp_obj_eql_hook_lib
 #else
@@ -9980,7 +9980,7 @@ sp_PolyPolyHash*sp_PolyPolyHash_dup(sp_PolyPolyHash*h);  /* fwd */
    reads sp_user_init_copy_hook_lib, which SP_INSTALL_HOOK sets beside it.
    It takes the copy, the original, and whether the copy is a clone (which
    runs the program's initialize_clone, where dup runs its initialize_dup). */
-#ifdef SPINEL_EXT_HOST
+#if defined(SPINEL_EXT_HOST) || defined(SPINEL_UNIT)
 extern void (*sp_user_init_copy_hook_lib)(sp_RbVal, sp_RbVal, int);
 #define sp_user_init_copy_hook sp_user_init_copy_hook_lib
 #else
@@ -9992,7 +9992,7 @@ extern void (*sp_user_init_copy_hook_lib)(sp_RbVal, sp_RbVal, int);
    initialize_copy; *handled stays FALSE for anything else. NULL in a
    program with no such class. sp_poly_dup (lib/sp_poly_cold.c) reads
    sp_bsub_dup_hook_lib, which SP_INSTALL_HOOK sets beside the static. */
-#ifdef SPINEL_EXT_HOST
+#if defined(SPINEL_EXT_HOST) || defined(SPINEL_UNIT)
 extern sp_RbVal (*sp_bsub_dup_hook_lib)(sp_RbVal, int, sp_bool *);
 #define sp_bsub_dup_hook sp_bsub_dup_hook_lib
 #else
@@ -10288,7 +10288,7 @@ sp_bool sp_poly_equal(sp_RbVal a, sp_RbVal b);
    caller (codegen) routes here only when `cn` is a known builtin; a user-class
    target is resolved inline via sp_class_le on the boxed object's cls_id. */
 extern const char *(*sp_user_exc_parent_fn)(const char *);  /* fwd: the program's exception parent table */
-#ifdef SPINEL_EXT_HOST
+#if defined(SPINEL_EXT_HOST) || defined(SPINEL_UNIT)
 extern int (*sp_poly_is_a_hook_lib)(sp_RbVal, sp_Class);
 #define sp_poly_is_a_hook sp_poly_is_a_hook_lib
 #else

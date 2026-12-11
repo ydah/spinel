@@ -11,6 +11,8 @@
 
 #include "sp_gc.h"
 
+#define SP_UNIT_NHOOKS 64   /* (at least SP_UH_N in lib/sp_unit.c) */
+
 typedef struct sp_Unit {
   const char *name;
   int base, ncls;   /* the unit's class ids: [base, ncls) */
@@ -21,6 +23,9 @@ typedef struct sp_Unit {
   void (*mark_globals)(void);
   const char *(*exc_parent)(const char *);
   struct sp_Unit *next;
+  void *h[SP_UNIT_NHOOKS];   /* the other hooks (lib/sp_unit.c, SP_UNIT_HOOKS) */
+  /* NAME_ext_send (--ext-class), or NULL */
+  int (*send)(sp_RbVal recv, const char *name, int argc, const sp_RbVal *argv, sp_RbVal *out);
 } sp_Unit;
 
 /* The hooks before a unit's sp_tu_init runs. */
@@ -31,6 +36,7 @@ typedef struct {
   const char *(*obj_cls_name)(int);
   void (*mark_globals)(void);
   const char *(*exc_parent)(const char *);
+  void *h[SP_UNIT_NHOOKS];
 } sp_UnitHooks;
 
 void sp_unit_save(sp_UnitHooks *h);
@@ -41,5 +47,14 @@ void sp_unit_join(sp_Unit *u, const sp_UnitHooks *h);
 sp_Unit *sp_unit_of(sp_int cls_id);
 /* A class name for a unit's sp_class_to_s: the one of the process. */
 const char *sp_unit_class_name(sp_Class c);
+
+/* A call to a method the calling unit defines nowhere: the unit that owns
+   the receiver's class answers it, else NoMethodError as before. */
+sp_RbVal sp_unit_send(const char *name, sp_RbVal recv, int argc, const sp_RbVal *argv);
+
+/* e.message (message) or e.to_s of an exception a unit's code holds, when
+   the unit has no exception text of its own: the unit that owns e's class
+   answers (the exception text hooks), else the stored message. */
+sp_RbVal sp_unit_exc_text(void *e, int message);
 
 #endif

@@ -69,12 +69,31 @@ and exports its symbols (`-rdynamic`, `-Wl,-export_dynamic` on macOS).
 `lib/libspinel_rt_mt_unithost.a` the same way, and its units are compiled
 with `-DSP_THREADS` (`test/units/threads_so`).
 
+## The other hooks
+
+Every other hook a unit's `sp_tu_init` sets is passed on by class id too
+(`SP_UNIT_HOOKS` in `lib/sp_unit.c`): equality, `eql?` and `hash`, `<=>`,
+`coerce` and the operators, `succ`, the conversions (`to_a`, `to_str`,
+`to_int`, ...), the inspect of a subclass of a builtin, the class
+predicates, and the exception hooks (by the exception class's name). A
+hook goes to the unit that owns the id, else to the root's, else to any
+unit's, whose switch answers an id it does not know as the runtime would
+without the hook. In a unit the hooks the generated code keeps `static`
+in a program (`sp_obj_eq_hook` and its kind) are the runtime's, so the
+unit's own calls go through the same dispatch. `e.message` in a unit
+with no exception text of its own asks the owner (`sp_unit_exc_text`).
+`test/units/hooks` uses another unit's objects as Hash keys, sorts them,
+coerces them and rescues its exception.
+
 ## Limits
 
-- The hooks of the second list (equality, hash, `<=>`, `coerce`, the
-  conversions, the exception text and layout) are not passed on by class
-  id yet. A unit's objects answer them only inside the unit; elsewhere the
-  root's hook takes them and falls back to the default.
+- A call that a unit compiles as a switch over its own classes raises
+  NoMethodError in the switch's default arm for another unit's object
+  that has the method; a call to a name no class of the unit defines goes
+  to the owner (`sp_unit_send`).
+- A Range of another unit's objects is walked by the unit's own walker.
+- A unit with no interface infers its methods from its own calls only: a
+  method nothing in the unit calls takes its parameters as any value.
 - The class ids are fixed when the unit is compiled. A link or a load
   that finds two units with overlapping ids stops; compile one again with
   another `--unit-base`. Moving the base to link time needs every class
