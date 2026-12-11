@@ -2113,10 +2113,12 @@ const char *sp_PtrArray_inspect_k(sp_PtrArray *a);   /* a pointer array by what 
 extern const sp_int sp_exc_subclass_ids[];
 extern const sp_int sp_exc_subclass_count;
 
+/* (in a program of units, the other units' classes: lib/sp_unit.c) */
+extern int (*sp_exc_subclass_more_fn)(sp_int cls_id);
 static inline int sp_is_exc_subclass_cls(sp_int cls_id) {
   for (sp_int i = 0; i < sp_exc_subclass_count; i++)
     if (sp_exc_subclass_ids[i] == cls_id) return 1;
-  return 0;
+  return sp_exc_subclass_more_fn && sp_exc_subclass_more_fn(cls_id);
 }
 const char *sp_poly_to_s(sp_RbVal v);
 /* Symbol#to_s and #id2name return a distinct frozen String. */

@@ -4953,7 +4953,8 @@ static int lit_leaf_row(const char *t, Buf *rows) {
     { "sp_box_int(", "SP_LIT_INT" }, { "sp_box_float(", "SP_LIT_FLT" },
     { "sp_box_bool(", "SP_LIT_BOOL" }, { "sp_box_sym(", "SP_LIT_SYM" },
   };
-  for (size_t i = 0; i < sizeof forms / sizeof forms[0]; i++)
+  /* (not a unit's Symbol: its id is read from the unit's table at run time, unit_sym_literals) */
+  for (size_t i = 0; i < sizeof forms / sizeof forms[0] - (g_unit_name ? 1 : 0); i++)
     if (lit_box_arg(t, forms[i].box, arg, sizeof arg) && arg[0]) {
       buf_printf(rows, "%s(%s),", forms[i].lit, arg);
       return 1;

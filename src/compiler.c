@@ -1,6 +1,7 @@
 #define SP_NODE_FACT_OWNER 1
 #include <assert.h>
 #include "unit_iface.h"
+extern const char *g_unit_name;
 #include "compiler.h"
 #include "sp_strtab.h"
 #include "repr.h"
@@ -5838,6 +5839,12 @@ static void cv_build(Compiler *c) {
 }
 int comp_class_may_be_value(Compiler *c, int k) {
   if (k < 0 || k >= c->nclasses || !c->nt) return 1;
+  /* a unit's pads hold ids only; their arms crowded out its classes */
+  if (g_unit_name) {
+    int top = k;
+    while (c->classes[top].enclosing_class >= 0) top = c->classes[top].enclosing_class;
+    if (c->classes[top].name && !strncmp(c->classes[top].name, "SpinelUnit", 10)) return 0;
+  }
   /* A writer's value temporary (emit_setter_assign_value) appends a local
      variable read at each site it emits, and rebuilding over the whole
      table for each of them made this most of a large program's codegen. */

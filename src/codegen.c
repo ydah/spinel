@@ -28782,11 +28782,11 @@ char *codegen_program(const NodeTable *nt) {
     if (g_unit_name)
       if (g_ext_classes && *g_ext_classes)
         buf_printf(body, "int sp_ext_send(sp_RbVal, const char *, int, const sp_RbVal *, sp_RbVal *);\n"
-                         "static sp_unit_rec %s_unit = { \"%s\", %d, %d, .send = sp_ext_send%s };\n",
+                         "static sp_unit_rec %s_unit = { \"%s\", %d, %d, .send = sp_ext_send%s, .exc_ids = sp_exc_subclass_ids, .exc_n = &sp_exc_subclass_count };\n",
                    g_unit_name, g_unit_name, g_unit_base, c->nclasses,
                    g_unit_has_superclass ? ", .superclass = sp_class_superclass" : "");
       else
-        buf_printf(body, "static sp_unit_rec %s_unit = { \"%s\", %d, %d%s };\n",
+        buf_printf(body, "static sp_unit_rec %s_unit = { \"%s\", %d, %d%s, .exc_ids = sp_exc_subclass_ids, .exc_n = &sp_exc_subclass_count };\n",
                    g_unit_name, g_unit_name, g_unit_base, c->nclasses,
                    g_unit_has_superclass ? ", .superclass = sp_class_superclass" : "");
     buf_printf(body, "static SP_UNUSED int _sp_main_rc;\nvoid %s(void){\n", g_ext_init_name);
@@ -28988,7 +28988,7 @@ char *codegen_program(const NodeTable *nt) {
     emit_obj_to_str_bridge(c, &hooks);
     emit_display_overrides(c, &hooks);
   }
-  if (!g_ext_init_name) emit_cls_user_display_hooks(c, &hooks);
+  if (!g_ext_init_name || g_unit_name) emit_cls_user_display_hooks(c, &hooks);
   emit_super_nomethod_text(c, &hooks);
   emit_exc_text_tail(c, &hooks);
   emit_exc_reinit_dispatch(c, &hooks);

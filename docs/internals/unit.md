@@ -189,11 +189,12 @@ root kernel compiled with `--ext-init root_init --unit-root`, and
 `link-main.c`:
 
 ```c
-void root_init(void); void sp_unit_args(int argc, char **argv);
+void root_init(void); void sp_unit_args(int argc, char **argv); void sp_unit_main_end(void);
 void geo_init(void); void shop_init(void); void app_init(void);
 int main(int argc, char **argv) {
   root_init(); sp_unit_args(argc, argv);
   geo_init(); shop_init(); app_init();   /* the order of the imports */
+  sp_unit_main_end();   /* threads not run yet run here */
   return 0;
 }
 ```
@@ -202,7 +203,8 @@ Each `NAME_init` binds the unit's Symbols to the root's, saves the
 runtime's hooks, runs the unit's `sp_tu_init`, joins (`sp_unit_join`)
 and runs the unit's top level. The objects are the root, the driver and
 the units; `libspinel_rt.a` (or the whole unithost runtime with
-`--dynamic`). Before linking it compares, from the manifests, the
+`--dynamic`). When a unit uses threads, every object is compiled with
+`-DSP_THREADS` and the `_mt` runtime is linked. Before linking it compares, from the manifests, the
 fingerprints each unit imported with its owner's, the abi strings, the
 class id ranges, the import order (no cycle), and the C types of each
 imported method (`ctypes`, and `@typed` and `@layout` lines exactly).

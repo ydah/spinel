@@ -10816,6 +10816,7 @@ static void sp_enum_proc_gen(sp_Fiber *f) {
   f->yielded_value = _sp_proc_poly_ret;
 }
 int (*sp_unit_new_hook)(sp_RbVal cls, sp_int argc, const sp_RbVal *av, sp_RbVal *out);
+int (*sp_exc_subclass_more_fn)(sp_int cls_id);
 sp_RbVal sp_class_value_new_fallback_blk(sp_RbVal cls, const char *cn, sp_int argc, const sp_RbVal *av, sp_Proc *blk) {
   SP_GC_ROOT(blk);
   { sp_RbVal made; if (!blk && cls.tag == SP_TAG_CLASS && sp_unit_new_hook && sp_unit_new_hook(cls, argc, av, &made)) return made; }

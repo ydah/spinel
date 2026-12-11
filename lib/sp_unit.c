@@ -25,6 +25,8 @@ static sp_unit_hooks sp_unit_root;   /* the root's hooks, before the first unit 
 static int sp_unit_rooted;
 
 sp_unit_rec *sp_unit_of(sp_int cls_id) {
+  cls_id = sp_rtclass_site(cls_id);   /* a Class.new class is its site's unit's */
+  if (cls_id >= SP_SCLASS_OFF) cls_id -= SP_SCLASS_OFF;   /* a singleton class is its class's unit's */
   for (sp_unit_rec *u = sp_units; u; u = u->next)
     if (cls_id >= u->base && cls_id < u->ncls) return u;
   return NULL;
@@ -193,6 +195,14 @@ void sp_unit_save(sp_unit_hooks *h) {
 #define SP_UNIT_TAKE(field, hook, disp) \
   do { if (hook != h->field) { u->field = hook; hook = disp; } else u->field = NULL; } while (0)
 
+/* an exception class of a unit, for the runtime's table of the root's */
+static int sp_unit_exc_sub(sp_int id) {
+  sp_unit_rec *u = sp_unit_of(id);
+  for (sp_int i = 0; u && u->exc_ids && i < *u->exc_n; i++)
+    if (u->exc_ids[i] == id) return 1;
+  return 0;
+}
+
 /* `k.new` on another unit's class: its owner makes the object */
 static int sp_unit_new(sp_RbVal cls, sp_int argc, const sp_RbVal *av, sp_RbVal *out) {
   sp_unit_rec *u = sp_unit_of(cls.cls_id);
@@ -222,6 +232,7 @@ void sp_unit_join(sp_unit_rec *u, const sp_unit_hooks *h) {
   u->next = sp_units;
   sp_units = u;
   sp_unit_new_hook = sp_unit_new;
+  sp_exc_subclass_more_fn = sp_unit_exc_sub;
 }
 
 /* A unit's sp_class_to_s names its own classes, and asks here for any
@@ -349,6 +360,12 @@ void sp_unit_args(int argc, char **argv) {
   sp_argv.len = argc > 1 ? argc - 1 : 0;
   sp_argv.data = (const char **)malloc(sizeof(const char *) * (size_t)(argc > 1 ? argc - 1 : 1));
   for (int i = 0; i < argc - 1; i++) sp_argv.data[i] = sp_str_retained(sp_str_dup_external(argv[i + 1]));
+}
+
+/* the end of main: the threads that have not run yet run, as after a
+   program's last statement; a raise one sends main comes here */
+void sp_unit_main_end(void) {
+  sp_sched_drain_runnable();
 }
 
 sp_RbVal sp_unit_exc_text(void *e, int message) {
