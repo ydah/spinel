@@ -39,6 +39,10 @@ int is_object_class_name(const char *n);   /* Object alone: the top level's cons
 int is_object_root(const char *n);    /* Object Kernel BasicObject: the classes every object has */
 int is_send_family(const char *n);    /* send __send__ public_send */
 extern const char *const send_family_names[];   /* the names is_send_family answers, NULL-terminated */
+extern const char *const method_object_maker_names[];   /* the names is_method_object_maker answers, NULL-terminated */
+const char *method_defined_name_at(int i);   /* method_defined? and its public_/private_/protected_ forms, NULL past the last */
+const char *method_list_name_at(int i);   /* the lists a class answers of its instances' methods (the instance-method lists, then methods and its prefixed forms), NULL past the last */
+const char *singleton_list_name_at(int i);   /* the lists an object answers of its own methods (singleton_methods, methods and its prefixed forms), NULL past the last */
 int is_public_send(const char *n);    /* public_send, which enforces visibility */
 extern const char *const dyn_ivar_set_names[]; /* send __send__ public_send instance_variable_set: may set an ivar by a name they are handed, NULL-terminated */
 int is_dyn_ivar_set_name(const char *n); /* a name in dyn_ivar_set_names */
@@ -366,6 +370,7 @@ int is_push_operator(const char *n); /* << push */
 int is_eq_or_eql(const char *n); /* == eql? */
 int is_element_access(const char *n); /* [] []= */
 int is_index_assign(const char *n); /* []= */
+int is_writer_name(const char *n); /* name= []=, not == != <= >= === */
 const char *typed_array_adapter_op(const char *n); /* [] get, []= set, push: a typed array's Method adapter */
 int is_fill_name(const char *n);        /* fill */
 
@@ -988,4 +993,6 @@ const char *allocator_undefined_class_at(int i);
 const char *builtin_enumerator_flag_field(const char *cls);
 int is_forwardable_mod_name(const char *n);
 int is_forwardable_reserved_name(const char *n);
+int is_object_space_name(const char *n);
+int is_pure_numeric_const(const char *mod, const char *name);
 #endif
