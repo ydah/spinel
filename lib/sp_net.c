@@ -12,6 +12,7 @@
 #define _GNU_SOURCE   /* accept4 */
 #endif
 #include "sp_net.h"
+#include "sp_event.h"
 #include "sp_alloc.h"   /* sp_ffi_bin_len: the binary-safe return contract */
 
 
@@ -738,7 +739,7 @@ int sp_net_gethostname(char *buf, int cap) {
     return gethostname(buf, (size_t)cap);
 }
 /* A connected pair of the given domain/type; fds[0]/fds[1] on success. */
-int sp_net_socketpair(int domain, int type, int protocol, int fds[2]) {
+static int sp_net_socketpair_raw(int domain, int type, int protocol, int fds[2]) {
 #ifdef SOCK_CLOEXEC
     return socketpair(domain > 0 ? domain : AF_UNIX,
                       (type > 0 ? type : SOCK_STREAM) | SOCK_CLOEXEC, protocol, fds);
@@ -749,6 +750,11 @@ int sp_net_socketpair(int domain, int type, int protocol, int fds[2]) {
     sp_net_set_cloexec(fds[1]);
     return 0;
 #endif
+}
+int sp_net_socketpair(int domain, int type, int protocol, int fds[2]) {
+  int r = sp_net_socketpair_raw(domain, type, protocol, fds);
+  if (r == 0) SP_HOOK(sp_hook_io_pair(fds[0], fds[1]));
+  return r;
 }
 int sp_net_socket(int domain, int type, int protocol) {
     return sp_net_socket_cloexec(domain, type, protocol);

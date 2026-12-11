@@ -695,6 +695,7 @@ extern const char *(*sp_ivtbl_inspect_fn)(void *tbl);
 
 /* ---- Embedder callbacks supplied by the generated TU ---- */
 extern void (*sp_gc_mark_globals_hook)(void);
+extern void (*sp_share_globals_hook)(void);
 extern void (*sp_gc_mark_static_streams_hook)(void);
 #ifdef SP_CEXT
 extern void (*sp_gc_mark_cext_hook)(void);

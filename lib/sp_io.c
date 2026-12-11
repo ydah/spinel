@@ -10,6 +10,7 @@
 #define _GNU_SOURCE   /* pipe2 */
 #endif
 #include "sp_io.h"
+#include "sp_event.h"
 #include "sp_net.h"
 #include "sp_gc.h"   /* sp_mark_string */
 #include "sp_string.h" /* sp_String, for readpartial into a buffer */
@@ -238,7 +239,7 @@ void sp_fork_exec_unlock(void) {}
 
 /* Returns 0 on success, -1 on error with errno set. Both ends are
    close-on-exec, as CRuby's are; without pipe2, under sp_fork_exec_lock. */
-int sp_io_make_pipe(int fds[2]) {
+static int sp_io_make_pipe_raw(int fds[2]) {
 #if defined(__linux__)
   return pipe2(fds, O_CLOEXEC);
 #elif defined(_WIN32)
@@ -257,6 +258,11 @@ int sp_io_make_pipe(int fds[2]) {
   sp_fork_exec_unlock();
   return 0;
 #endif
+}
+int sp_io_make_pipe(int fds[2]) {
+  int r = sp_io_make_pipe_raw(fds);
+  if (r == 0) SP_HOOK(sp_hook_io_pair(fds[0], fds[1]));
+  return r;
 }
 
 /* The pipe IO.pipe makes, or CRuby's error for one the system refuses
@@ -700,6 +706,7 @@ static int sp_io_fifo_state(sp_File *f) {
     int fl = fcntl(fd, F_GETFL);
     if (fl >= 0 && !(fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     do { r = read(fd, &ch, 1); } while (r < 0 && errno == EINTR);
+    if (r > 0) SP_HOOK(sp_hook_io_read(fd));
     int e = errno;
     if (fl >= 0 && !(fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl);
 #ifdef SP_THREADS
@@ -804,7 +811,9 @@ static ssize_t sp_io_own_read(sp_File *f, int fd, void *buf, size_t n) {
     if (ready == 0) { errno = EAGAIN; return -1; }
     if (ready < 0) return -1;
   }
-  return read(fd, buf, n);
+  ssize_t got = read(fd, buf, n);
+  if (got > 0) SP_HOOK(sp_hook_io_read(fd));
+  return got;
 }
 
 SP_NORETURN static void sp_sock_raise_errno(const char *syscall);
@@ -1460,6 +1469,7 @@ static sp_int sp_sock_write_op(sp_File *f, const char *s, size_t n, const char *
          then sleeps in the kernel until a reader drains the pipe: the price
          of leaving the flags of a descriptor the program did not make. */
       if (!nb && want > PIPE_BUF) want = PIPE_BUF;
+      SP_HOOK(sp_hook_io_write(fd));
       put = write(fd, s + off, want);
     }
     if (put < 0) {
@@ -1507,6 +1517,7 @@ static sp_int sp_io_write_raw(sp_File *f, const char *s, size_t n) {
      flush failure is the same error path as a write failure. */
   if (fflush(f->fp) != 0) sp_file_raise_errno("write", "file");
   while (off < n) {
+    SP_HOOK(sp_hook_io_write(fd));
     ssize_t put = write(fd, s + off, n - off);
     if (put < 0) {
       if (errno == EINTR) continue;
@@ -3463,6 +3474,7 @@ static ssize_t sp_io_read_chunk_timed(sp_File *f, char *buf, size_t count) {
     int saved = sp_io_nb_begin(fd);
     ssize_t got = read(fd, buf, count);
     int error = errno;
+    if (got > 0) SP_HOOK(sp_hook_io_read(fd));
     sp_io_nb_end(fd, saved);
     sp_io_unuse(f);
     if (got >= 0) return got;
@@ -3639,6 +3651,7 @@ const char *sp_File_readpartial_or_nil(sp_File *f, sp_int n) {SP_GC_ROOT(f);
   else {
     funlockfile(fp);
     do { got = SP_SIG_BLOCKING(read(fileno(fp), r, (size_t)n)); } while (got < 0 && errno == EINTR);
+    if (got > 0) SP_HOOK(sp_hook_io_read(fileno(fp)));
   }
   { int e = errno; sp_io_unuse(f); errno = e; }
   if (fe) sp_io_raise_read_error(f, fe, 0);
@@ -3774,6 +3787,7 @@ const char *sp_File_readpartial_into(sp_File *f, sp_int n, sp_String *buf) {SP_G
   else {
     funlockfile(fp);
     do { got = SP_SIG_BLOCKING(read(fileno(fp), tmp, (size_t)n)); } while (got < 0 && errno == EINTR);
+    if (got > 0) SP_HOOK(sp_hook_io_read(fileno(fp)));
   }
   { int e = errno; sp_io_unuse(f); errno = e; }
   if (fe) sp_io_raise_read_error(f, fe, 0);
@@ -3852,6 +3866,7 @@ const char *sp_sock_read_nb(sp_File *f, sp_int len, sp_bool exc, sp_bool is_recv
       int saved = sp_io_nb_begin(fd);
       do { n = read(fd, buf, (size_t)len); } while (n < 0 && errno == EINTR);
       int e = errno;
+      if (n > 0) SP_HOOK(sp_hook_io_read(fd));
       sp_io_nb_end(fd, saved);
       errno = e;
     }
@@ -3905,6 +3920,7 @@ static sp_oint sp_sock_write_nb_len(sp_File *f, const char *data, size_t len, sp
 #endif
   if (!did_nb) {
     int saved = sp_io_nb_begin(fd);
+    SP_HOOK(sp_hook_io_write(fd));
     do { n = write(fd, data ? data : "", len); } while (n < 0 && errno == EINTR);
     we = errno;
     sp_io_nb_end(fd, saved);

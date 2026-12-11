@@ -55,6 +55,7 @@ size_t sp_gc_old_bytes = 0;
 int sp_gc_cycle = 0;
 void (*sp_gc_mark_suspended_fibers_hook)(void) = NULL;
 void (*sp_gc_mark_globals_hook)(void) = NULL;
+void (*sp_share_globals_hook)(void) = NULL;   /* the program's globals alone */
 /* --instrument=access (sp_share): the program shares what threads pass;
    SPINEL_ACC_ALL=1 records the accesses of every object */
 int sp_acc_sharing = 0, sp_acc_all = 0;
@@ -596,8 +597,10 @@ long sp_share_rbval(sp_RbVal v) {
 }
 /* What the program's globals, class variables and constants reach. */
 long sp_share_globals(void) {
-  if (!sp_gc_mark_globals_hook) return 0;
-  sp_share_begin(); sp_gc_mark_globals_hook(); return sp_share_end();
+  /* the program's own hook: the scheduler's marks the running threads too */
+  void (*hook)(void) = sp_share_globals_hook ? sp_share_globals_hook : sp_gc_mark_globals_hook;
+  if (!hook) return 0;
+  sp_share_begin(); hook(); return sp_share_end();
 }
 /* What a shared object holds now: after a store into it. */
 long sp_share_children(void *obj) {

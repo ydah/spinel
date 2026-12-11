@@ -30,7 +30,7 @@ SPINEL_EVENT_TRACE=/dev/stderr ./app   # app built as tools/event_trace_test.sh 
 | `sp_hook_thread_switch(t, data)` | `run_thread_once` | A worker starts or stops running thread `t`. `t` is the thread that runs from now on: the main thread, or `NULL` on a helper worker with no thread |
 | `sp_hook_thread_begin(t)` | `run_thread_once` | Before the first instruction of `t` |
 | `sp_hook_thread_end(t)` | `run_thread_once` | After the last instruction of `t`, before the worker switches away |
-| `sp_hook_thread_join(t)` | `sp_Thread_join`, `sp_Thread_join_timeout`, `sp_Thread_value` | The wait returned and `t` is dead |
+| `sp_hook_thread_join(t)` | `sp_Thread_join`, `sp_Thread_join_timeout`, `sp_Thread_value`; `run_thread_once` | The wait returned and `t` is dead; or `t` is dying with an exception it raises in main (`exit`, `abort_on_exception`) |
 | `sp_hook_mutex_lock(m)` | `sp_Mutex_lock` (and so `sp_mutex_relock`), `sp_Mutex_try_lock` | After the Mutex is taken |
 | `sp_hook_mutex_unlock(m)` | `sp_Mutex_unlock`, `sp_sched_block_wl`, `sp_sched_block_timeout`, the two ConditionVariable timeout paths, `sp_mutex_release_held` | Before the Mutex is released |
 | `sp_hook_queue_push(q)` | `sp_queue_push_impl` | After the value is in the buffer, under the queue's lock |
@@ -39,6 +39,10 @@ SPINEL_EVENT_TRACE=/dev/stderr ./app   # app built as tools/event_trace_test.sh 
 | `sp_hook_cond_wait(cv)` | `sp_CondVar_wait`, `sp_CondVar_wait_timeout`, `sp_CondVar_wait_nb` | The wait returned, with the Mutex held again |
 | `sp_hook_alloc(p, n)` | `sp_gc_alloc_full`, `sp_slab_alloc`, `sp_slab_alloc_raw`, `sp_slab_zalloc_raw`, the pool pops (`SP_POOL_NEW`, the PolyArray pool) | The memory at p is new: an object, or a payload such as an Array's elements. The hooks build turns the lean allocation fronts off, so every object comes through here |
 | `sp_hook_trap_enter()`, `sp_hook_trap_leave()` | `sp_sched_trap_enter`, `sp_sched_trap_leave` (`sp_trap_call`) | A `Signal.trap` proc begins and ends, on the thread that runs it (the trap thread, or main before the first thread). CRuby runs it on the main thread, between two of its steps |
+| `sp_hook_interrupt_send(f)`, `sp_hook_interrupt_take(f)` | `sp_fiber_inject_publish`, `sp_fiber_set_raise_inject_behind_exit`; `sp_fiber_consume_inject`, `sp_fiber_fire_inject_at` | A `#raise`, a `#kill`, or an exception passed on to main (`exit`, `abort_on_exception`) is queued for fiber f, and f takes it |
+| `sp_hook_io_write(fd)`, `sp_hook_io_read(fd)` | The `write(2)` and `read(2)` calls of `lib/sp_io.c` | Bytes go into descriptor fd, or came out of it. Data through a pipe, a socket or a file orders the writer before the reader |
+| `sp_hook_io_pair(a, b)` | `sp_io_make_pipe`, `sp_net_socketpair` | a and b are the two ends of one pipe or socket pair |
+| `sp_hook_signal_escape()` | `sp_fiber_fault_handler` | The fault handler leaves by a raise (a stack overflow) instead of returning |
 
 The Mutex events cover `Monitor` too: `builtins/monitor.rb` is written over
 `Mutex`. A thread that dies holding a Mutex releases it in

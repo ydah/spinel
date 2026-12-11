@@ -258,6 +258,12 @@ SP_HOOK_WEAK void sp_hook_cond_wait(void *cv) { (void)cv; }
 SP_HOOK_WEAK void sp_hook_alloc(void *p, size_t n) { (void)p; (void)n; }
 SP_HOOK_WEAK void sp_hook_trap_enter(void) {}
 SP_HOOK_WEAK void sp_hook_trap_leave(void) {}
+SP_HOOK_WEAK void sp_hook_interrupt_send(void *f) { (void)f; }
+SP_HOOK_WEAK void sp_hook_interrupt_take(void *f) { (void)f; }
+SP_HOOK_WEAK void sp_hook_io_write(int fd) { (void)fd; }
+SP_HOOK_WEAK void sp_hook_io_read(int fd) { (void)fd; }
+SP_HOOK_WEAK void sp_hook_signal_escape(void) {}
+SP_HOOK_WEAK void sp_hook_io_pair(int a, int b) { (void)a; (void)b; }
 #endif
 #ifdef SP_THREADS
 #include <pthread.h>
@@ -2684,6 +2690,7 @@ void sp_sched_init(void) {
   sched_policy_init();
   g_prev_globals_hook = sp_gc_mark_globals_hook;
   sp_gc_mark_globals_hook = sp_sched_globals_mark;
+  sp_share_globals_hook = g_prev_globals_hook;
 #ifdef SP_THREADS
   sp_worker_id = 0;                          /* main is worker 0 */
   g_cnt_me = &g_cnt[0];
@@ -3401,6 +3408,9 @@ static void run_thread_once(sp_thread *t) { sp_gc_wb((void*)t);   /* PRE/POST: s
       /* ... and it ends the program from any wait main is in, ensures and
          at_exit hooks included, as CRuby raises it in the main thread. Ahead
          of the joiners' wake, so a main joining t raises it once. */
+      /* (the raise below runs out of t: what t did reaches main through it) */
+      if (is_exit || SP_ATOMIC_LOAD(&t->abort_on_exception, __ATOMIC_RELAXED) || SP_ATOMIC_LOAD(&g_abort_default, __ATOMIC_RELAXED))
+        SP_HOOK(sp_hook_thread_join(t));
       if (is_exit) {
         if (!locked) SCHED_LOCK();
         sp_thread_raise_main_locked(ec, em, eo);

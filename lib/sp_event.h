@@ -19,7 +19,8 @@ void sp_hook_thread_switch(void *t, void **data);
 /* The first and the last thing thread t runs. */
 void sp_hook_thread_begin(void *t);
 void sp_hook_thread_end(void *t);
-/* Thread#join or #value returned: t is dead. */
+/* Thread#join or #value returned: t is dead. Also when t, dying, raises
+   its exception in main (exit, abort_on_exception). */
 void sp_hook_thread_join(void *t);
 /* A Mutex was taken, or is about to be released. */
 void sp_hook_mutex_lock(void *m);
@@ -36,6 +37,19 @@ void sp_hook_alloc(void *p, size_t n);
 /* A Signal.trap proc begins, or has ended, on the thread that runs it. */
 void sp_hook_trap_enter(void);
 void sp_hook_trap_leave(void);
+/* A #raise, a #kill or an exception another thread passes on (exit,
+   abort_on_exception) was queued for fiber f, or f took one. */
+void sp_hook_interrupt_send(void *f);
+void sp_hook_interrupt_take(void *f);
+/* Bytes are about to be written to descriptor fd, or were read from it. A
+   pipe, a socket or a file then orders the writer before the reader. */
+void sp_hook_io_write(int fd);
+void sp_hook_io_read(int fd);
+/* A fault handler leaves by a raise (a stack overflow): it does not
+   return, so a tool that tracks the handler's entry resets it here. */
+void sp_hook_signal_escape(void);
+/* Descriptors a and b are the two ends of one pipe or socket pair. */
+void sp_hook_io_pair(int a, int b);
 #define SP_HOOK(call) (call)
 #define SP_HOOKS_ON 1
 #else

@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #endif
 #include "sp_fiber.h"
+#include "sp_event.h"
 #if defined(__FreeBSD__)
 #include <pthread_np.h>
 #include <sys/sysctl.h>
@@ -447,6 +448,7 @@ static void sp_fiber_fault_handler(int sig, siginfo_t *si, void *uctx) {
     { extern int __sigreturn(void *, int, uintptr_t);
       __sigreturn(NULL, 0x80000000 /* UC_RESET_ALT_STACK */, 0); }
 #endif
+    SP_HOOK(sp_hook_signal_escape());
     sp_stack_overflow_raise_fn();   /* returns only if no handler is armed */
   }
   if (thread_overflow) {
@@ -1138,6 +1140,7 @@ static int sp_fiber_inject_lock(sp_Fiber*f){
 static void sp_fiber_inject_unlock(sp_Fiber*f,int kind){SP_ATOMIC_STORE(&f->inject,kind,__ATOMIC_RELEASE);}
 /* Publish kind+payload atomically with respect to a concurrent consume. */
 static void sp_fiber_inject_publish(sp_Fiber *f, int kind, const char *cls, const char *msg, void *obj) {
+  SP_HOOK(sp_hook_interrupt_send(f));
   SP_GC_ROOT(f);
   SP_GC_ROOT_STR(msg);
   sp_fiber_inject_lock(f);
@@ -1167,7 +1170,7 @@ static int sp_fiber_inject_next(sp_Fiber*f,struct sp_fiber_inj**out){
    first so a rescue/retry does not re-fire it. */
 /* (an exception raised into a wait ends it: sp_sched_wait_span's mark) */
 void sp_sched_wait_span(int on);
-static void sp_fiber_consume_inject(sp_Fiber*f){SP_GC_ROOT(f);sp_sched_wait_span(0);struct sp_fiber_inj*nx=NULL;int kind=sp_fiber_inject_lock(f);const char*cl=f->inj_cls;const char*ms=f->inj_msg;void*ob=f->inj_obj;sp_fiber_inject_unlock(f,sp_fiber_inject_next(f,&nx));free(nx);if(kind==2)sp_raise_cls(SP_FIBER_KILL_CLS,(&("\xff")[1]));else sp_fiber_reraise(cl,ms,ob);/* kind 1 (Fiber#raise) and 3 (Thread#raise) both re-raise */}
+static void sp_fiber_consume_inject(sp_Fiber*f){SP_GC_ROOT(f);SP_HOOK(sp_hook_interrupt_take(f));sp_sched_wait_span(0);struct sp_fiber_inj*nx=NULL;int kind=sp_fiber_inject_lock(f);const char*cl=f->inj_cls;const char*ms=f->inj_msg;void*ob=f->inj_obj;sp_fiber_inject_unlock(f,sp_fiber_inject_next(f,&nx));free(nx);if(kind==2)sp_raise_cls(SP_FIBER_KILL_CLS,(&("\xff")[1]));else sp_fiber_reraise(cl,ms,ob);/* kind 1 (Fiber#raise) and 3 (Thread#raise) both re-raise */}
 
 /* Thread #kill / #raise support: the scheduler sets a pending inject on a target
    thread's fiber, then fires it (sp_fiber_fire_inject_if_pending) when that
@@ -1192,6 +1195,7 @@ void sp_fiber_set_raise_inject(sp_Fiber*f,const char*cls,const char*msg,void*obj
    made for a raise that has to wait: the caller ends the program. */
 int sp_fiber_set_raise_inject_behind_exit(sp_Fiber *f, const char *cls, const char *msg, void *obj) {
   SP_GC_ROOT(f);
+  SP_HOOK(sp_hook_interrupt_send(f));
   SP_GC_ROOT_STR(msg);
   struct sp_fiber_inj *n = (struct sp_fiber_inj *)malloc(sizeof *n); /* (made ahead of the lock) */
   int kind = sp_fiber_inject_lock(f);
@@ -1304,7 +1308,7 @@ static void sp_fiber_fire_inject_at(int blocking){sp_Fiber*f=sp_fiber_current;if
      delivered in that fiber, and a kill goes on up to the thread's own. */
   if(f->thread_main||f==&sp_fiber_root)return;
   sp_Fiber*m=sp_thread_inject_home();if(!m||!SP_INJECT_PEEK(m)||sp_fiber_masked(f,m,blocking))return;
-  SP_GC_ROOT(m);int kind=sp_fiber_inject_lock(m);const char*cl=m->inj_cls;const char*ms=m->inj_msg;void*ob=m->inj_obj;struct sp_fiber_inj*nx=NULL;sp_fiber_inject_unlock(m,sp_fiber_inject_next(m,&nx));free(nx);
+  SP_GC_ROOT(m);SP_HOOK(sp_hook_interrupt_take(m));int kind=sp_fiber_inject_lock(m);const char*cl=m->inj_cls;const char*ms=m->inj_msg;void*ob=m->inj_obj;struct sp_fiber_inj*nx=NULL;sp_fiber_inject_unlock(m,sp_fiber_inject_next(m,&nx));free(nx);
   if(kind==2)sp_raise_cls(SP_FIBER_KILL_CLS,(&("\xff" SP_FIBER_KILL_MAIN)[1]));else sp_fiber_reraise(cl,ms,ob);}
 /* at a blocking wait (sleep, a join, a lock, a Queue, I/O) */
 void sp_fiber_fire_inject_if_pending(void){sp_fiber_fire_inject_at(1);}
