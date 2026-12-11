@@ -131,8 +131,8 @@ sp_Complex sp_complex_add(sp_Complex a, sp_Complex b) { sp_Complex c; c.re = a.r
    times a zero is no NaN. af, bf: the part is a Float. */
 static double sp_complex_safe_mul(double a, int af, double b, int bf) {
   int az = a == 0, bz = b == 0;
-  if (!az && bz && af && !isnan(a)) a = signbit(a) ? -1.0 : 1.0;
-  if (!bz && az && bf && !isnan(b)) b = signbit(b) ? -1.0 : 1.0;
+  if (!az && bz && (af || isinf(a)) && !isnan(a)) a = signbit(a) ? -1.0 : 1.0;
+  if (!bz && az && (bf || isinf(b)) && !isnan(b)) b = signbit(b) ? -1.0 : 1.0;
   return a * b;
 }
 sp_Complex sp_complex_mul(sp_Complex a, sp_Complex b) {
@@ -454,10 +454,17 @@ sp_Complex sp_complex_pow_c(sp_Complex z, sp_Complex w) {
 sp_Complex sp_complex_pow(sp_Complex a, sp_int e) {
   if (e < 0 && a.re == 0.0 && a.im == 0.0)
     sp_raise_cls("ZeroDivisionError", "divided by 0");   /* (#2965) */
-  sp_Complex r; r.re = 1; r.im = 0; r.fl = 0;
-  sp_int k = e < 0 ? -e : e;
-  for (sp_int i = 0; i < k; i++) r = sp_complex_mul(r, a);
-  if (e < 0) { sp_Complex one; one.re = 1; one.im = 0; one.fl = 0; r = sp_complex_div(one, r); }
+  sp_Complex r = { 1, 0, 0 };
+  if (e == 0) return r;
+  uint64_t k = e < 0 ? (uint64_t)0 - (uint64_t)e : (uint64_t)e;
+  sp_Complex base = a;
+  int has_r = 0;
+  while (k > 0) {
+    if (k & 1) { r = has_r ? sp_complex_mul(r, base) : base; has_r = 1; }
+    k >>= 1;
+    if (k) base = sp_complex_mul(base, base);
+  }
+  if (e < 0) { sp_Complex one = { 1, 0, 0 }; r = sp_complex_div(one, r); }
   return r;
 }
 /* Complex ** Rational: a whole-number exponent (den 1) stays exact via the
@@ -537,13 +544,15 @@ sp_Rational sp_str_to_r_strict(const char *s) { return sp_str_to_r_strict_ex(s, 
    fraction and an exponent, as num/den. 0 for no digit; 2 for a zero with an
    exponent past an int, CRuby's "exponent is too large" (a number that is no
    zero overflows, *ovf, and is valued as before). A zero is not scaled: its
-   exponent only has to be read. */
-static int sp_rstrict_number(const char **pp, sp_int *num, sp_int *den, int *ovf) {
+   exponent only has to be read. *nz is whether a digit is no zero: once the
+   digits overflow they are no longer added up, so *num can be 0 for
+   "0.00000000000000000001", which is no zero. */
+static int sp_rstrict_number(const char **pp, sp_int *num, sp_int *den, int *ovf, int *nzp) {
   const char *p = *pp;
-  int any = 0;
+  int any = 0, nz = 0;
   *num = 0; *den = 1;
   while ((*p >= '0' && *p <= '9') || *p == '_') {
-    if (*p != '_') { *ovf |= !*ovf && sp_rstrict_mul_add(num, 10, *p - '0'); any = 1; }
+    if (*p != '_') { *ovf |= !*ovf && sp_rstrict_mul_add(num, 10, *p - '0'); any = 1; nz |= *p != '0'; }
     p++;
   }
   if (*p == '.') {
@@ -551,24 +560,31 @@ static int sp_rstrict_number(const char **pp, sp_int *num, sp_int *den, int *ovf
     while ((*p >= '0' && *p <= '9') || *p == '_') {
       if (*p != '_') {
         *ovf |= !*ovf && (sp_rstrict_mul_add(num, 10, *p - '0') || sp_rstrict_mul_add(den, 10, 0));
-        any = 1;
+        any = 1; nz |= *p != '0';
       }
       p++;
     }
   }
   if (!any) return 0;
+  *nzp = nz;
   if (*p == 'e' || *p == 'E') {
     const char *q = p + 1;
     int esign = 1, anye = 0, big = 0;
-    sp_int ev = 0;
+    /* in a long long, which holds an int's limits on a build whose sp_int
+       is 32 bits: there INT_MAX + 1 was INT_MIN, and every negative exponent
+       was past it */
+    long long ev = 0;
     if (*q == '+') q++; else if (*q == '-') { esign = -1; q++; }
-    while (*q >= '0' && *q <= '9') { if (!big && sp_rstrict_mul_add(&ev, 10, *q - '0')) big = 1; q++; anye = 1; }
+    while (*q >= '0' && *q <= '9') {
+      if (!big && (ev = ev * 10 + (*q - '0')) > (long long)INT_MAX + 1) big = 1;
+      q++; anye = 1;
+    }
     if (anye) {
-      if (big || ev > (esign > 0 ? (sp_int)INT_MAX : (sp_int)INT_MAX + 1)) {
-        if (*num == 0) return 2;
+      if (big || ev > (esign > 0 ? (long long)INT_MAX : (long long)INT_MAX + 1)) {
+        if (!nz) return 2;
         *ovf = 1;
       }
-      for (sp_int k = 0; *num != 0 && k < ev && !*ovf; k++) *ovf = sp_rstrict_mul_add(esign > 0 ? num : den, 10, 0);
+      for (long long k = 0; nz && k < ev && !*ovf; k++) *ovf = sp_rstrict_mul_add(esign > 0 ? num : den, 10, 0);
       p = q;
     }
   }
@@ -593,24 +609,31 @@ sp_Rational sp_str_to_r_strict_ex(const char *s, int *ovf_out) {SP_GC_ROOT_STR(s
   if (*p == '+') p++;
   else if (*p == '-') { sign = -1; p++; }
   sp_int num = 0, den = 1;
-  int ovf = 0;
-  int got = sp_rstrict_number(&p, &num, &den, &ovf);
+  int ovf = 0, nz = 0;
+  int got = sp_rstrict_number(&p, &num, &den, &ovf, &nz);
   if (got == 0) return sp_rstrict_bad(s);
   if (got == 2) return sp_rstrict_fail("ArgumentError", "exponent is too large");
   if (*p == '/') {
     p++;
     /* the denominator is a number of the same form: "1/2.5" is 2/5 */
     sp_int dn = 0, dd = 1;
-    got = sp_rstrict_number(&p, &dn, &dd, &ovf);
+    /* a zero by its digits, not by dn, which digits past an sp_int leave
+       unsummed, and whatever the numerator's overflow */
+    int dovf = 0, dnz = 0;
+    got = sp_rstrict_number(&p, &dn, &dd, &dovf, &dnz);
     if (got == 0) return sp_rstrict_bad(s);
     if (got == 2) return sp_rstrict_fail("ArgumentError", "exponent is too large");
-    if (dn == 0 && !ovf) return sp_rstrict_fail("ZeroDivisionError", "divided by 0");
+    if (!dnz) return sp_rstrict_fail("ZeroDivisionError", "divided by 0");
+    ovf |= dovf;
     if (!ovf && (sp_rstrict_mul_add(&num, dd, 0) || sp_rstrict_mul_add(&den, dn, 0))) ovf = 1;
   }
   while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v') p++;
   if (*p) return sp_rstrict_bad(s);
   if (ovf && ovf_out) { *ovf_out = 1; return sp_rational_new(0, 1); }
-  if (ovf) return sp_str_to_r_strict_wide(s);
+  /* the text is valid: what the wide reader raises is a value out of range,
+     no failed conversion, so exception: false does not soften it, and the
+     flag is off before the raise could leave it set */
+  if (ovf) { sp_convert_soft = 0; return sp_str_to_r_strict_wide(s); }
   return sp_rational_new(sign * num, den);
 }
 /* The products of two sp_int fit a 128-bit integer on the 64-bit build and a
@@ -1115,16 +1138,6 @@ sp_int sp_rational_idiv(sp_Rational a, sp_Rational b) {
     sp_raise_cls("RangeError", "Rational out of sp_int range");
   return (sp_int)q;
 }
-/* 10^e as a wide integer, raising RangeError past the sp_int range. */
-static sp_rat_wide sp_rat_pow10(uintptr_t e) {
-  sp_rat_wide r = 1;
-  for (uintptr_t i = 0; i < e; i++) {
-    if (r > (sp_rat_wide)INTPTR_MAX / 10)
-      sp_raise_cls("RangeError", "Rational out of sp_int range");
-    r *= 10;
-  }
-  return r;
-}
 /* Rational#round/#truncate with a precision: scale by 10^nd, round or chop to
    an integer, scale back. nd <= 0 yields an integer-valued Rational (den 1);
    codegen realizes the Integer class from the literal precision. */
@@ -1146,15 +1159,72 @@ sp_int sp_rational_round_i_mode(sp_Rational a, int md) {
   return sp_rational_round_i(a);
 }
 enum { SP_RAT_PREC_ROUND, SP_RAT_PREC_FLOOR, SP_RAT_PREC_CEIL, SP_RAT_PREC_TRUNC };
+/* n/d (d > 0) to an integer the way op rounds it, md the tie rule of a
+   round: in the wide type, as the scaled value need not fit an sp_Rational
+   (Rational(1, 10**18).round(-1) scales to 1/10**19, whose denominator
+   no sp_int holds, and the answer is 0) */
+static sp_rat_wide sp_rat_quot_wide(sp_rat_wide n, sp_rat_wide d, int op, int md) {
+  sp_rat_wide q = n / d, r = n % d;
+  if (r == 0 || op == SP_RAT_PREC_TRUNC) return q;
+  if (op == SP_RAT_PREC_FLOOR) return n < 0 ? q - 1 : q;
+  if (op == SP_RAT_PREC_CEIL) return n > 0 ? q + 1 : q;
+  sp_rat_wide ra = r < 0 ? -r : r, rem = d - ra;
+  if (ra > rem || (ra == rem && (md == 1 || (md == 0 && q % 2 != 0)))) q += n < 0 ? -1 : 1;
+  return q;
+}
+/* A precision whose power of ten passes sp_int, in Bignums: the answer may
+   still fit (Rational(1, 3).truncate(-20) is 0, Rational(1, 2).round(20) is
+   1/2). Past sizeof(sp_int) * 8 - 1 digits the answer is the one at that
+   many: a negative precision scales the value below 1/2 there, and a
+   positive one answers a whose denominator divides 10**e, else a
+   denominator no sp_int holds. */
+static sp_Rational sp_rational_prec_big(sp_Rational a, sp_int nd, uintptr_t e, int op, int md) {
+  if (e > sizeof(sp_int) * 8 - 1) e = sizeof(sp_int) * 8 - 1;
+  sp_Bigint *ten = sp_bigint_new_int(10); SP_GC_ROOT(ten);
+  sp_Bigint *p = sp_bigint_new_int(1); SP_GC_ROOT(p);
+  for (uintptr_t i = 0; i < e; i++) p = sp_bigint_mul(p, ten);
+  sp_Bigint *n = sp_bigint_new_int(a.num); SP_GC_ROOT(n);
+  sp_Bigint *d = sp_bigint_new_int(a.den); SP_GC_ROOT(d);
+  if (nd >= 0) n = sp_bigint_mul(n, p); else d = sp_bigint_mul(d, p);
+  sp_Bigint *q = sp_bigint_div(n, d); SP_GC_ROOT(q);   /* floors */
+  sp_Bigint *qd = sp_bigint_mul(q, d); SP_GC_ROOT(qd);
+  sp_Bigint *r = sp_bigint_sub(n, qd); SP_GC_ROOT(r);
+  int up = 0;
+  if (sp_bigint_sign(r) != 0) {
+    if (op == SP_RAT_PREC_CEIL) up = 1;
+    else if (op == SP_RAT_PREC_TRUNC) up = sp_bigint_sign(n) < 0;
+    else if (op == SP_RAT_PREC_ROUND) {
+      sp_Bigint *r2 = sp_bigint_add(r, r); SP_GC_ROOT(r2);
+      int c = sp_bigint_cmp(r2, d);
+      up = c > 0 || (c == 0 && (md == 1 ? sp_bigint_sign(n) > 0
+                                : md == 2 ? sp_bigint_sign(n) < 0
+                                          : !sp_bigint_even_p(q)));
+    }
+  }
+  if (up) q = sp_bigint_add(q, sp_bigint_new_int(1));
+  sp_Bigint *rn = q, *rd = sp_bigint_new_int(1); SP_GC_ROOT(rn); SP_GC_ROOT(rd);
+  if (nd < 0) rn = sp_bigint_mul(q, p);
+  else {
+    sp_Bigint *g = sp_bigint_gcd(q, p); SP_GC_ROOT(g);
+    rn = sp_bigint_div(q, g);
+    rd = sp_bigint_div(p, g);
+  }
+  if (sp_bigint_bit_length(rn) > (intptr_t)(sizeof(sp_int) * 8 - 1) ||
+      sp_bigint_bit_length(rd) > (intptr_t)(sizeof(sp_int) * 8 - 1))
+    sp_raise_cls("RangeError", "Rational out of sp_int range");
+  sp_Rational res;
+  res.num = (sp_int)sp_bigint_to_int(rn); res.den = (sp_int)sp_bigint_to_int(rd);
+  return res;
+}
 static sp_Rational sp_rational_prec_op(sp_Rational a, sp_int nd, int op, int md) {
   uintptr_t e = nd < 0 ? (uintptr_t)0 - (uintptr_t)nd : (uintptr_t)nd;
-  sp_rat_wide p = sp_rat_pow10(e);
-  sp_Rational s = nd >= 0 ? sp_rational_new_wide(SP_RAT_MUL(a.num, p), a.den)
-                          : sp_rational_new_wide(a.num, SP_RAT_MUL(a.den, p));
-  sp_int q = op == SP_RAT_PREC_ROUND ? sp_rational_round_i_mode(s, md)
-           : op == SP_RAT_PREC_FLOOR ? sp_rational_floor_i(s)
-           : op == SP_RAT_PREC_CEIL  ? sp_rational_ceil_i(s)
-                                     : s.num / s.den;   /* toward zero */
+  sp_rat_wide p = 1;
+  for (uintptr_t i = 0; i < e; i++) {
+    if (p > (sp_rat_wide)INTPTR_MAX / 10) return sp_rational_prec_big(a, nd, e, op, md);
+    p *= 10;
+  }
+  sp_rat_wide q = nd >= 0 ? sp_rat_quot_wide(SP_RAT_MUL(a.num, p), a.den, op, md)
+                          : sp_rat_quot_wide(a.num, SP_RAT_MUL(a.den, p), op, md);
   return nd >= 0 ? sp_rational_new_wide(q, p) : sp_rational_new_wide(SP_RAT_MUL(q, p), 1);
 }
 sp_Rational sp_rational_round_prec_mode(sp_Rational a, sp_int nd, int md) {
