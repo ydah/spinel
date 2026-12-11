@@ -73,6 +73,7 @@ UnitIfaceMethod *unit_iface_method(UnitIface *u, const char *cls, int single, co
 /* What codegen tells the manifest (NAME.unit.json): the C types at the
    boundary (unit_ctypes in codegen.c) and the number of class ids. */
 extern char *g_unit_ctypes;
+extern char *g_unit_syms;   /* the unit's Symbol names, a line each */
 extern int g_unit_ncls;
 /* The manifest of the unit, as JSON; facts the driver knows go in abi. */
 char *unit_manifest_json(const char *abi);

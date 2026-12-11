@@ -179,6 +179,8 @@ typedef struct {
   unsigned char delegate_cut;   /* with delegate_undef: what the builtin answers before it calls the undefined delegate (BCUT_*, the delegate row's): the same object answers true (`==`, `===`) or false (`!=`), clamp's nil bounds and min above max answer as CRuby's */
   unsigned char delegate_undef; /* mi is -1 and delegate (`<=>` behind a Comparable operator, `==` behind `!=` and `===`, or the operator's own name where the record proves it undefined itself) is a method the record proves undefined where the call runs (cplan_implied_target's MLW_RECORD): the call raises CRuby's NoMethodError naming it */
   int vis_cell;             /* the history cell + 1 whose visibility cell guards the call (a top-level def's visibility only the run tells, cplan_root_top_def), 0 for none */
+  short imp_use, imp_index; /* an imported method (--use, mi a stub's opaque method): the unit, an index of
+                               g_unit_uses, and the method, an index of its interface's methods; -1 for none */
 } CallPlan;
 
 /* Is plan p a program's method on a root of the builtin classes (Object,
@@ -311,6 +313,10 @@ int cplan_arm_fn(Compiler *c, int t);
 CallPlan cplan_send_arm(Compiler *c, int id);
 CallPlan cplan_exception_render(Compiler *c, int id, int ci);
 CallPlan cplan_user(Compiler *c, int id);
+/* --plan-check: each call whose plan reaches an imported method names the
+   unit and the method its interface gives (lib/sp_unit.c import tables);
+   reports a cplan-conflict for one that does not. */
+void cplan_check_imports(Compiler *c);
 /* The program's def a builtin's wrapper, method mi, stands for in place of
    the builtin where its Method is made (a reopen's def of the name), -1
    where it stands for the builtin, -2 where the record cannot tell */

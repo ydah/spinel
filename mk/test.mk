@@ -597,6 +597,11 @@ test-corpus-summary: test-corpus-results
 # share its runtime (docs/units.md, tools/units_test.sh). A CI job of its
 # own until it is stable, then a leg of the gate.
 .PHONY: units-test
+# each test program built as one unit; outside the gate (slow)
+.PHONY: units-corpus
+units-corpus: $(SPINEL) $(SP_RT_LIB)
+	@tools/units_corpus.sh -j $(or $(JOBS),4)
+
 units-test: $(SPINEL) $(SP_RT_LIB) $(SP_RT_UNITHOST_LIB) $(SP_RT_MT_UNITHOST_LIB) bin/spinel-iface bin/spinel-link
 	@tools/units_test.sh
 	@SPINEL_GC_STRESS=2 SPINEL_GC_VERIFY=1 tools/units_test.sh

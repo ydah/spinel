@@ -35,6 +35,8 @@ module Shop
     p (5 + xs[2]).to_s
     p xs[5].to_a
     p xs[5].sort
+    p xs[5].map { |x| x * 10 }
+    p xs[5].select { |x| x > 1 }
     p xs[0].to_a
     p xs[0]
     p xs[2].inspect.start_with?("#<Ver")

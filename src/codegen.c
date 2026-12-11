@@ -8361,6 +8361,78 @@ static void unit_ctype_of(Compiler *c, Scope *s, int is_new, Buf *b) {
    unit's interface (--iface) and each method it imports (--use), which
    `spinel link` compares: a Hash or an Array of one layout on one side and
    another on the other would read garbage. */
+/* An opaque instance method of a class of unit u that a call can reach
+   with its own C types (OWNER_t_K, emit_unit_typed_entries): every slot of
+   the interface is a scalar or a class of u, which the owner's unit_check
+   holds to that type. The importer's slots must be the plain ones too. */
+static int unit_typed_decl(UnitIface *u, const char *t) {
+  static const char *const base[] = { "Integer", "Float", "String", "Symbol", "bool", "void", NULL };
+  for (int i = 0; base[i]; i++) if (sp_streq(t, base[i])) return 1;
+  char b[1024];
+  for (int k = 0; k < u->ncls; k++)
+    if (!strncmp(u->cls[k], "class ", 6) && sp_streq(unit_iface_cls_name(u->cls[k] + 6, b, sizeof b), t)) return 1;
+  return 0;
+}
+static int unit_typed_sig(UnitIface *u, const char *sig) {
+  const char *o = strchr(sig, '('), *e = o ? strchr(o, ')') : NULL, *r = strstr(sig, "-> ");
+  if (!o || !e || !r || !unit_typed_decl(u, r + 3)) return 0;
+  for (const char *p = o + 1; p < e;) {
+    const char *q = p;
+    while (q < e && *q != ',') q++;
+    char t[256];
+    snprintf(t, sizeof t, "%.*s", (int)(q - p), p);
+    if (!unit_typed_decl(u, t)) return 0;
+    p = q < e ? q + 1 : e;
+    while (*p == ' ') p++;
+  }
+  return 1;
+}
+static int unit_typed_ok(Compiler *c, Scope *s, UnitIfaceMethod *m, UnitIface *u, int importer) {
+  if (!m || m->inline_ || m->single || s->is_cmethod || sp_streq(m->name, "initialize")) return 0;
+  if (s->class_id < 0 || comp_class_ref_is_module(c, s->class_id) || !unit_typed_sig(u, m->sig)) return 0;
+  if (!importer) return 1;
+  if (method_ret_is_oint(s) || (!method_is_void(s) && (s->ret == TY_POLY || s->ret == TY_UNKNOWN))) return 0;
+  for (int i = 0; i < s->nparams; i++) {
+    LocalVar *p = scope_local(s, s->pnames[i]);
+    if (!p || p->type == TY_UNKNOWN || p->type == TY_POLY || slot_is_oint(p)) return 0;
+  }
+  return 1;
+}
+
+/* The C prototype `RET NAME(SELF *self, P1, ...)` of method scope s. */
+static void unit_typed_proto(Compiler *c, Scope *s, int cls, const char *name, Buf *b) {
+  if (method_is_void(s)) buf_puts(b, "void"); else emit_method_ret_ctype(c, s, b);
+  buf_printf(b, " %s(%s *self", name, class_ctype(c, cls));
+  for (int i = 0; i < s->nparams; i++) {
+    buf_puts(b, ", ");
+    emit_slot_ctype(c, scope_local(s, s->pnames[i]), b);
+    buf_printf(b, " lv_%s", s->pnames[i]);
+  }
+  buf_puts(b, ")");
+}
+
+/* --iface: OWNER_t_K, the method of index K of the interface with the C
+   types of its slots, for the typed calls of the units that import it */
+static void emit_unit_typed_entries(Compiler *c, Buf *b) {
+  UnitIface *own = g_unit_iface;
+  for (int k = 0; own && k < own->nm; k++) {
+    UnitIfaceMethod *m = &own->m[k];
+    int ci = unit_class_index(c, m->cls), def = -1;
+    if (ci < 0) continue;
+    int si = comp_method_in_chain(c, ci, m->name, &def);
+    if (si < 0 || !unit_typed_ok(c, &c->scopes[si], m, own, 0)) continue;
+    Scope *s = &c->scopes[si];
+    char name[300];
+    snprintf(name, sizeof name, "%s_t_%d", own->unit, k);
+    unit_typed_proto(c, s, ci, name, b);
+    buf_printf(b, " {\n  %s%s(", method_is_void(s) ? "" : "return ", mc_method(c, s));
+    if (s->class_id != ci) buf_printf(b, "(%s *)", class_ctype(c, s->class_id));
+    buf_puts(b, "self");
+    for (int i = 0; i < s->nparams; i++) buf_printf(b, ", lv_%s", s->pnames[i]);
+    buf_puts(b, ");\n}\n");
+  }
+}
+
 /* `UNIT:Item@layout<TAB>sp_int cls_id; sp_String * iv_name; ...`: the
    fields of class path cls as this unit lays them out */
 static void unit_layout_line(Compiler *c, const char *unit, const char *cls, Buf *b) {
@@ -8406,6 +8478,12 @@ static void unit_ctypes(Compiler *c) {
     buf_printf(&b, "%s:%s%s%s\t", u->unit, class_ruby_name(c, s->class_id), s->is_cmethod ? "." : "#", s->name);
     unit_ctype_of(c, s, is_new, &b);
     buf_puts(&b, "\n");
+    /* a typed call: the owner's C types must be these exactly */
+    if (unit_typed_ok(c, s, unit_iface_method(u, class_ruby_name(c, s->class_id), s->is_cmethod ? 1 : 0, s->name), u, 1)) {
+      buf_printf(&b, "%s:%s%s%s@typed\t", u->unit, class_ruby_name(c, s->class_id), s->is_cmethod ? "." : "#", s->name);
+      unit_ctype_of(c, s, is_new, &b);
+      buf_puts(&b, "\n");
+    }
   }
   /* a frozen class's struct, on the side that owns it and on each side that
      imports it: one layout, or the link stops */
@@ -8415,6 +8493,11 @@ static void unit_ctypes(Compiler *c) {
   free(g_unit_ctypes);
   g_unit_ctypes = b.p;
   g_unit_ncls = c->nclasses;
+  /* the names of the unit's Symbols, which it binds to the root's when it joins */
+  Buf sy; memset(&sy, 0, sizeof sy);
+  for (int i = 0; i < c->nsymbols; i++) buf_printf(&sy, "%s\n", c->symbols[i]);
+  free(g_unit_syms);
+  g_unit_syms = sy.p;
 }
 
 /* The unit (--use) whose interface declares the class of method scope s,
@@ -8436,6 +8519,18 @@ static void emit_unit_import_method(Compiler *c, Scope *s, UnitIface *u, Buf *b)
   emit_method_signature(c, s, b);
   buf_puts(b, " {\n");
   int n = s->nparams;
+  /* the typed entry of the owner, for an object of the class itself */
+  { UnitIfaceMethod *tm = unit_iface_method(u, class_ruby_name(c, s->class_id), s->is_cmethod ? 1 : 0, s->name);
+    if (unit_typed_ok(c, s, tm, u, 1)) {
+      char tn[300];
+      snprintf(tn, sizeof tn, "%s_t_%d", u->unit, (int)(tm - u->m));
+      Buf pr; memset(&pr, 0, sizeof pr);
+      unit_typed_proto(c, s, s->class_id, tn, &pr);
+      buf_printf(b, "  extern %s;\n  if (self->cls_id == %d) %s%s(self", pr.p, s->class_id, method_is_void(s) ? "{ " : "return ", tn);
+      for (int i = 0; i < n; i++) buf_printf(b, ", lv_%s", s->pnames[i]);
+      buf_puts(b, method_is_void(s) ? "); return; }\n" : ");\n");
+      free(pr.p);
+    } }
   buf_printf(b, "  sp_RbVal _a[%d];\n", n ? n : 1);
   for (int i = 0; i < n; i++) {
     LocalVar *p = scope_local(s, s->pnames[i]);
@@ -24388,6 +24483,7 @@ static void ext_emit_method_tables(Compiler *c, Buf *b) {
   ext_emit_method_typedef(b);
   /* the block of the call that sp_ext_send_block makes, for the thunk of a
      block row */
+  if (g_unit_name) emit_unit_typed_entries(c, b);
   buf_puts(b, "static SP_TLS sp_RbVal sp_extm_block;\n");
   /* the keywords of the call, for the thunk of a keyword row */
   buf_puts(b, "static SP_TLS sp_RbVal sp_extm_kw;\n");
@@ -28068,7 +28164,7 @@ char *codegen_program(const NodeTable *nt) {
     each_widened_slot(c, warn_widened_slot, NULL);
     g_ws_pass = WS_ALL;
   }
-  if (g_unit_name) { unit_check(c); }
+  if (g_unit_name) { unit_check(c); if (g_plan_check) cplan_check_imports(c); }
   const char *sym_out = g_opt_emit_symbol_map;
   if (sym_out) {
     char *json = build_symbol_map_json(c);

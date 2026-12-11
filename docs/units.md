@@ -202,7 +202,9 @@ its plugins against one contract. `test/units/plugin` is the example.
   calls; give a method that only other units call a call or an RBS type.
 - A unit's Ruby globals are its own.
 - The class ids of a unit are fixed when it is compiled.
-- A call to another unit's method boxes its arguments and its answer.
+- A call to another unit's method is not inlined. One whose slots are
+  scalars or the owner's classes passes its C types (`OWNER_t_K`); any
+  other boxes its arguments and its answer.
 - A hook that no class id selects (a conversion, an exception's text)
   answers with the last unit's version.
 - A plugin's objects are typed as the contract's class or Object in the

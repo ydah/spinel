@@ -240,6 +240,7 @@ int unit_prelude_build(const char *tmpdir) {
 }
 
 char *g_unit_ctypes = NULL;
+char *g_unit_syms = NULL;
 int g_unit_ncls = 0;
 extern const char *g_unit_name;
 
@@ -293,7 +294,20 @@ char *unit_manifest_json(const char *abi) {
     o = json_str(o, l);
     free(l);
   }
-  o = raw(o, g_unit_iface && g_unit_iface->nm ? "\n  ],\n  \"ctypes\": [" : "],\n  \"ctypes\": [");
+  o = raw(o, g_unit_iface && g_unit_iface->nm ? "\n  ],\n  \"symbols\": [" : "],\n  \"symbols\": [");
+  { int first = 1;
+    for (char *p = g_unit_syms; p && *p;) {
+      char *e = strchr(p, '\n');
+      size_t n = e ? (size_t)(e - p) : strlen(p);
+      char *one = sp_xmalloc(n + 1);
+      memcpy(one, p, n); one[n] = 0;
+      o = raw(o, first ? "" : ", ");
+      first = 0;
+      o = json_str(o, one);
+      free(one);
+      p = e ? e + 1 : p + n;
+    } }
+  o = raw(o, "],\n  \"ctypes\": [");
   int first = 1;
   for (char *p = g_unit_ctypes; p && *p;) {
     char *e = strchr(p, '\n');

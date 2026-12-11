@@ -463,8 +463,13 @@ The cost of a call, 10^8 calls of a method that answers its argument:
 | call | ns per call |
 |---|---|
 | a method of the same unit | 0.23 |
-| a method of another unit (opaque) | 2.3 |
+| a method of another unit (opaque, boxed) | 2.3 |
+| a method of another unit (opaque, typed: `OWNER_t_K`) | 1.3 |
+| the same, linked with `spinel link --lto` | 0.6 |
 | a transparent method of another unit | 0.24 |
 
-An opaque call boxes its argument and answer and calls the owner's
-thunk through a pointer, which the C compiler cannot inline.
+A boxed call boxes its argument and answer and calls the owner's thunk
+through a pointer. A typed call (a method whose slots are scalars or the
+owner's classes, on an object of the class itself) calls the owner's
+`OWNER_t_K` with the C types; without LTO the C compiler cannot inline it.
+(The typed rows were measured on a loaded machine: user time.)

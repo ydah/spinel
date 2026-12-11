@@ -124,6 +124,13 @@ def check(units)
     u[7].each do |k, v|
       owner = by[k.split(":")[0]]
       next if owner.nil? || owner[0] == u[0]
+      if k.end_with?("@typed")
+        # a typed call (UNIT_t_K): one C signature on both sides
+        ov = owner[7][k.sub("@typed", "")]
+        next if ov == v
+        refuse("units " + u[0] + " and " + owner[0] + " give " + k.split(":", 2)[1].sub("@typed", "") + " other C types (" + v + " / " + ov.to_s +
+               "), and " + u[0] + " calls it directly; write its types so that both sides agree")
+      end
       ov = owner[7][k]
       next if ov.nil?   # a transparent method: compiled on this side
       if k.end_with?("@layout")

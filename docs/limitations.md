@@ -798,6 +798,30 @@ the member:
 
 `row[:count]` and `row["class"]` read any member.
 
+### Units (separate compilation)
+
+A program can be split into units (`spinel --unit`, `spinel link`,
+`Spinel::Unit.load`; see `docs/units.md`). Across a unit boundary:
+
+- A call to another unit's method is not inlined and is not specialized
+  per caller. A method whose slots are scalars or the owner's classes is
+  called with its C types; any other boxes its arguments and its answer.
+- An interface takes no overload, union return, optional, rest or keyword
+  parameter, and no block outside a transparent method.
+- Another unit's class cannot be reopened, and can be subclassed only when
+  its interface gives its layout (`%a{spinel:frozen}`). A frozen instance
+  variable cannot be nil.
+- Class ids are fixed when a unit is compiled (`--unit-base`).
+- Ruby globals (`$x`) are per unit.
+- A unit without an interface infers its methods from its own calls only.
+- The writer arms of a multiple assignment (`a.x, b.y = ...`) and `k.new`
+  where the unit types `k` as its own classes raise NoMethodError for an
+  object of another unit.
+- A Range of another unit's objects is walked with the walking unit's
+  `succ` and `<=>`.
+- A program loads plugins against one contract (`interface _X`), and a
+  loaded object's calls go by name.
+
 ---
 
 ## By design (deliberate choices)

@@ -11,6 +11,7 @@
 #include "repr.h"
 #include "codegen_call_arms.h"
 #include "implicit_calls.h"
+#include "unit_iface.h"
 #include "sp_strtab.h"
 #include "implied_calls.h"
 #include "method_table_check.h"
@@ -436,6 +437,22 @@ static void cplan_set(CallPlan *p, int mi, int owner, int via, int dispatch) {
   p->bpath = BSP_NONE;
   p->answers_receiver = 0;
   p->vis_cell = 0;
+  p->imp_use = p->imp_index = -1;
+}
+
+/* The import target of method scope mi: the unit (*use) and the index of
+   the method in its interface (*ix); 0 when mi is no opaque imported
+   method. */
+static int cplan_import_of(Compiler *c, int mi, short *use, short *ix) {
+  *use = *ix = -1;
+  if (mi < 0 || mi >= c->nscopes || !c->scopes[mi].unit_import || c->scopes[mi].class_id < 0) return 0;
+  Scope *s = &c->scopes[mi];
+  const char *cn = class_ruby_name(c, s->class_id);
+  for (int u = 0; u < g_unit_nuses; u++) {
+    UnitIfaceMethod *m = unit_iface_method(g_unit_uses[u], cn, s->is_cmethod ? 1 : 0, s->name);
+    if (m && !m->inline_) { *use = (short)u; *ix = (short)(m - g_unit_uses[u]->m); return 1; }
+  }
+  return 0;
 }
 
 /* The core id of the class a builtin receiver kind is reopened as, or -1. */
@@ -13196,6 +13213,7 @@ CallPlan cplan_user(Compiler *c, int id) {
   int tmp0 = g_tmp;
 #endif
   cplan_resolve(c, id, &res);
+  cplan_import_of(c, res.mi, &res.imp_use, &res.imp_index);
 #ifndef NDEBUG
   assert(g_tmp == tmp0);   /* resolving emits nothing */
 #endif
@@ -13210,6 +13228,7 @@ CallPlan cplan_user_fresh(Compiler *c, int id) {
   cplan_set(&res, -1, -1, UC_NONE, CP_NONE);
   if (id < 0 || id >= c->node_cap) return res;
   cplan_resolve(c, id, &res);
+  cplan_import_of(c, res.mi, &res.imp_use, &res.imp_index);
   return cplan_dep(res);
 }
 
@@ -23463,4 +23482,26 @@ void cplan_vis_refusal_finish(Compiler *c, int id, CplanVisRefusal *out) {
   out->vis = vis;
   out->vcid = vcid;
   out->at_main = at_main;
+}
+
+/* See call_plan.h. The plan's import target against the stub the call
+   runs: the forwarder (emit_unit_import_method) calls the row of the
+   method's name in the owner's table, which is the method of that index
+   of its interface. */
+void cplan_check_imports(Compiler *c) {
+  if (!g_unit_nuses) return;
+  int served = 0;
+  NT_FOREACH_KIND(c->nt, NK_CallNode, id) {
+    CallPlan p = cplan_user(c, id);
+    if (p.mi < 0 || p.mi >= c->nscopes || !c->scopes[p.mi].unit_import) continue;
+    short u, ix;
+    int imported = cplan_import_of(c, p.mi, &u, &ix);
+    const char *nm = nt_str(c->nt, id, "name");
+    if (imported != (p.imp_use >= 0) || u != p.imp_use || ix != p.imp_index ||
+        (imported && !sp_streq(g_unit_uses[u]->m[ix].name, c->scopes[p.mi].name)))
+      fprintf(stderr, "plan-check: cplan-conflict: import node %d %s: plan %d.%d, interface %d.%d\n",
+              id, nm ? nm : "?", p.imp_use, p.imp_index, u, ix);
+    else if (imported) served++;
+  }
+  if (served) fprintf(stderr, "plan-check: cplan-served: import %d\n", served);
 }
