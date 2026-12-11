@@ -5015,8 +5015,11 @@ void emit_poly_defaults_n(Compiler *c, int id, int recv, const char *name, const
     if (!obj_arity && !sum_done && !root_whole && (!dl_open ||
         (!(answer = emit_poly_aset_default(c, name, argc, atmp, atmp_ty, T->atmp_h, ret, tv, tr, b) ? 2 : 0) &&
          !(answer = emit_poly_builtin_default(c, id, recv, name, argc, argv, atmp, atmp_ty, T->atmp_h,
-                                              ret, tv, is_setter_val ? -1 : tr, 0, b) ? 3 : 0))))
-      buf_printf(b, " sp_raise_nomethod(sp_nomethod_msg(\"%s\", _t%d)); break;", c_lit_text(name), tv);
+                                              ret, tv, is_setter_val ? -1 : tr, 0, b) ? 3 : 0)))) {
+      if (is_setter_val || splat_a >= 0 || kw->kwh >= 0 || pos_argc != argc ||
+          !emit_unit_send_arm(c, id, name, argc, atmp, atmp_ty, T->atmp_h, ret, tv, tr, b))
+        buf_printf(b, " sp_raise_nomethod(sp_nomethod_msg(\"%s\", _t%d)); break;", c_lit_text(name), tv);
+    }
     view_unbind(kwvmark);
     /* A declined builtin trial may leave a nested frame behind. Its
        result belongs to this switch, as the plan's trial does. */
@@ -5204,6 +5207,29 @@ void emit_poly_defaults_n(Compiler *c, int id, int recv, const char *name, const
   view_unbind(kwmark);
 }
 
+/* A unit's arm for a receiver no class of its own takes: the unit that
+   owns the receiver's class answers the call (sp_unit_send), or raises.
+   Writes ` _tR = ...; break;` and answers 1; 0 outside a unit, for a call
+   with a block, or when the arguments are in no temps. */
+int emit_unit_send_arm(Compiler *c, int id, const char *name, int argc, const int *atmp, const TyKind *atmp_ty,
+                       const unsigned char *atmp_h, TyKind ret, int tv, int tr, Buf *b) {
+  if (!g_unit_name || nt_ref(c->nt, id, "block") >= 0 || (argc > 0 && !atmp)) return 0;
+  Buf g; memset(&g, 0, sizeof g);
+  buf_printf(&g, "sp_unit_send(\"%s\", _t%d, %d, (sp_RbVal[]){", c_lit_text(name), tv, argc);
+  for (int a = 0; a < argc; a++) {
+    char tn[32]; snprintf(tn, sizeof tn, "_t%d", atmp[a]);
+    if (a) buf_puts(&g, ", ");
+    if (atmp_ty[a] == TY_POLY) buf_puts(&g, tn);
+    else emit_boxed_text_h(c, atmp_ty[a], atmp_h && atmp_h[a], tn, &g);
+  }
+  buf_puts(&g, argc ? "})" : "sp_box_nil()})");
+  if (ret == TY_POLY) buf_printf(b, " _t%d = %s; break;", tr, g.p);
+  else if (ret == TY_UNKNOWN || ty_is_nil_or_void(ret) || tr < 0) buf_printf(b, " (void)%s; break;", g.p);
+  else { buf_printf(b, " _t%d = ", tr); plan_put_result(c, id, ret, g.p, b); buf_puts(b, "; break;"); }
+  free(g.p);
+  return 1;
+}
+
 /* The last `default:` a poly dispatch writes: the builtin surface's answer
    for a receiver no arm took, asked by re-entering the call (a trial), and
    for the zero-argument dispatch (done 0) the raise when it declines; done
@@ -5217,23 +5243,13 @@ void emit_poly_last_default(Compiler *c, int id, int recv, const char *name, int
     pa_observe(PA_TRIAL, PA_KEY_TRIAL + (done < 0 ? PT_DEFAULT_N : PT_DEFAULT0), -1, TY_UNKNOWN, kept);
   /* a unit: another unit's object may have the method; its owner answers
      (sp_unit_send), or raises as below (lib/sp_unit.c) */
-  if (!kept && g_unit_name && nt_ref(c->nt, id, "block") < 0 && (argc == 0 || atmp)) {
-    Buf ab; memset(&ab, 0, sizeof ab);
-    for (int a = 0; a < argc; a++) {
-      char tn[32]; snprintf(tn, sizeof tn, "_t%d", atmp[a]);
-      if (a) buf_puts(&ab, ", ");
-      if (atmp_ty[a] == TY_POLY) buf_puts(&ab, tn);
-      else emit_boxed_text_h(c, atmp_ty[a], atmp_h && atmp_h[a], tn, &ab);
+  if (!kept) {
+    Buf u; memset(&u, 0, sizeof u);
+    if (emit_unit_send_arm(c, id, name, argc, atmp, atmp_ty, atmp_h, ret, tv, tr, &u)) {
+      buf_printf(b, " default:%s", u.p);
+      free(u.p);
+      return;
     }
-    char gen[256];
-    snprintf(gen, sizeof gen, "sp_unit_send(\"%s\", _t%d, %d, (sp_RbVal[]){", c_lit_text(name), tv, argc);
-    Buf g; memset(&g, 0, sizeof g);
-    buf_puts(&g, gen); buf_puts(&g, ab.p ? ab.p : "sp_box_nil()"); buf_puts(&g, "})");
-    if (ret == TY_POLY) buf_printf(b, " default: _t%d = %s; break;", tr, g.p);
-    else if (ret == TY_UNKNOWN || ty_is_nil_or_void(ret) || tr < 0) buf_printf(b, " default: (void)%s; break;", g.p);
-    else { buf_printf(b, " default: _t%d = ", tr); plan_put_result(c, id, ret, g.p, b); buf_puts(b, "; break;"); }
-    free(ab.p); free(g.p);
-    return;
   }
   /* (a vcall on a boxed self that no class's arm takes, where the owner gives the undefined raise on every self
      the default may run with: CRuby's NameError, naming self as it runs) */

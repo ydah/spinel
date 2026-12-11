@@ -13,7 +13,7 @@
 
 #define SP_UNIT_NHOOKS 64   /* (at least SP_UH_N in lib/sp_unit.c) */
 
-typedef struct sp_Unit {
+typedef struct sp_unit_rec {
   const char *name;
   int base, ncls;   /* the unit's class ids: [base, ncls) */
   const char *(*class_name)(sp_Class);
@@ -22,11 +22,11 @@ typedef struct sp_Unit {
   const char *(*obj_cls_name)(int);
   void (*mark_globals)(void);
   const char *(*exc_parent)(const char *);
-  struct sp_Unit *next;
+  struct sp_unit_rec *next;
   void *h[SP_UNIT_NHOOKS];   /* the other hooks (lib/sp_unit.c, SP_UNIT_HOOKS) */
   /* NAME_ext_send (--ext-class), or NULL */
   int (*send)(sp_RbVal recv, const char *name, int argc, const sp_RbVal *argv, sp_RbVal *out);
-} sp_Unit;
+} sp_unit_rec;
 
 /* The hooks before a unit's sp_tu_init runs. */
 typedef struct {
@@ -37,14 +37,14 @@ typedef struct {
   void (*mark_globals)(void);
   const char *(*exc_parent)(const char *);
   void *h[SP_UNIT_NHOOKS];
-} sp_UnitHooks;
+} sp_unit_hooks;
 
-void sp_unit_save(sp_UnitHooks *h);
+void sp_unit_save(sp_unit_hooks *h);
 /* u joins: its hooks are the ones set since sp_unit_save(h). Stops the
    process when its class ids meet another unit's. */
-void sp_unit_join(sp_Unit *u, const sp_UnitHooks *h);
+void sp_unit_join(sp_unit_rec *u, const sp_unit_hooks *h);
 /* The unit whose class ids hold cls_id, or NULL (the root's). */
-sp_Unit *sp_unit_of(sp_int cls_id);
+sp_unit_rec *sp_unit_of(sp_int cls_id);
 /* A class name for a unit's sp_class_to_s: the one of the process. */
 const char *sp_unit_class_name(sp_Class c);
 
@@ -56,6 +56,31 @@ sp_RbVal sp_unit_send(const char *name, sp_RbVal recv, int argc, const sp_RbVal 
    the unit has no exception text of its own: the unit that owns e's class
    answers (the exception text hooks), else the stored message. */
 sp_RbVal sp_unit_exc_text(void *e, int message);
+
+/* What a unit and the process that loads it must agree on beyond the
+   manifest's abi: the macros the C was compiled with. */
+#if defined(SP_THREADS)
+#define SP_UNIT_CABI_MT "threads"
+#else
+#define SP_UNIT_CABI_MT "no threads"
+#endif
+#if defined(SP_GC_NONE)
+#define SP_UNIT_CABI_GC "no gc"
+#else
+#define SP_UNIT_CABI_GC "gc"
+#endif
+#define SP_UNIT_CABI SP_UNIT_CABI_MT "; " SP_UNIT_CABI_GC
+
+/* ARGV of a program of units (spinel link's main): argv less argv[0] */
+void sp_unit_args(int argc, char **argv);
+
+/* Spinel::Unit.load(path): open the unit at path (NAME.so, libNAME.so),
+   check its manifest against self (the loading unit's: the abi) and the
+   contract (`UNIT FINGERPRINT` then `_X#name sig` lines), join it, run its
+   top level and answer its first class. Raises LoadError when the unit
+   cannot be opened or does not match; loading a unit again answers the
+   same class. */
+sp_Class sp_unit_load(const char *path, const char *self, const char *contract);
 
 /* The rows of a unit's method table (--ext-class), as its header has them. */
 #ifndef SP_EXT_METHOD_T

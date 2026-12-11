@@ -69,6 +69,26 @@ and exports its symbols (`-rdynamic`, `-Wl,-export_dynamic` on macOS).
 `lib/libspinel_rt_mt_unithost.a` the same way, and its units are compiled
 with `-DSP_THREADS` (`test/units/threads_so`).
 
+Each unit holds its manifest (`NAME_unit_manifest`, the JSON of
+NAME.unit.json, which `spinel --unit` appends to its C) and the macros
+its C was compiled with (`NAME_unit_cabi`, `SP_UNIT_CABI`: threads and
+GC). `Spinel::Unit.load` is `sp_unit_load` (lib/sp_unit.c). It opens the
+file with `dlopen`, finds the three symbols by the file's name, compares
+the abi of the manifest with the loading unit's, `SP_UNIT_CABI` with its
+own, the contract's fingerprint with the one the plugin imported, and
+each method of the contract with the plugin's `sigs` (its interface's
+`Class#name type` lines). Then it calls `NAME_init`, which joins the unit
+and runs its top level, and answers the first class of its interface.
+
+A contract (`interface _X` in RBS, `# contract` in the .iface) has no
+class. Its stub is a class `SpinelContract_X` with the contract's methods,
+which nothing makes, and `Spinel::Unit.load`, typed as answering it or
+Object. A value made from the loaded class is then of unknown class: each
+call on it takes the default arm, which is a call by name to the unit
+that owns its class (`sp_unit_send`), and `k.new` goes through
+`sp_class_value_new_fallback` to `sp_unit_new_hook`. codegen replaces the
+stub's body with the call to `sp_unit_load` (`unit_load_body`).
+
 ## The other hooks
 
 Every other hook a unit's `sp_tu_init` sets is passed on by class id too
@@ -118,9 +138,10 @@ variable, and an owner whose methods do not match its interface.
 - A call on a value of unknown class goes to the owner of another unit's
   object (`sp_unit_send`): a call to a name no class of the unit defines,
   and the default arm of a switch over the unit's own classes (a reader,
-  a method, a writer). The arms of a multiple assignment (`a.x, b.y =`)
-  and of `k.new` on a class value of unknown class still raise
-  NoMethodError for another unit's class.
+  a method, a writer), and `k.new` on a class value (through
+  `sp_class_value_new_fallback`). The arms of a multiple assignment
+  (`a.x, b.y =`), and `k.new` where the unit types `k` as its own classes
+  only, still raise NoMethodError for another unit's class.
 - A Range of another unit's objects is walked by the unit's own walker.
 - A unit with no interface infers its methods from its own calls only: a
   method nothing in the unit calls takes its parameters as any value.

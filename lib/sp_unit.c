@@ -16,51 +16,54 @@
 #define sp_sym_intern_n sp_unit_rt_sym_intern_n
 #include "spinel_rt.h"
 #include "sp_unit.h"
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
-static sp_Unit *sp_units;
-static sp_UnitHooks sp_unit_root;   /* the root's hooks, before the first unit */
+static sp_unit_rec *sp_units;
+static sp_unit_hooks sp_unit_root;   /* the root's hooks, before the first unit */
 static int sp_unit_rooted;
 
-sp_Unit *sp_unit_of(sp_int cls_id) {
-  for (sp_Unit *u = sp_units; u; u = u->next)
+sp_unit_rec *sp_unit_of(sp_int cls_id) {
+  for (sp_unit_rec *u = sp_units; u; u = u->next)
     if (cls_id >= u->base && cls_id < u->ncls) return u;
   return NULL;
 }
 
 static const char *sp_unit_d_class_name(sp_Class c) {
   if (c.name) return c.name;
-  sp_Unit *u = sp_unit_of(c.cls_id);
+  sp_unit_rec *u = sp_unit_of(c.cls_id);
   const char *(*f)(sp_Class) = u && u->class_name ? u->class_name : sp_unit_root.class_name;
   return f ? f(c) : sp_str_empty;
 }
 static sp_RbVal sp_unit_d_obj_inspect(int id, void *p, int *found) {
-  sp_Unit *u = sp_unit_of(id);
+  sp_unit_rec *u = sp_unit_of(id);
   sp_RbVal (*f)(int, void *, int *) = u && u->obj_inspect ? u->obj_inspect : sp_unit_root.obj_inspect;
   if (f) return f(id, p, found);
   *found = 0;
   return sp_box_nil();
 }
 static sp_RbVal sp_unit_d_obj_to_s(int id, void *p, int *found) {
-  sp_Unit *u = sp_unit_of(id);
+  sp_unit_rec *u = sp_unit_of(id);
   sp_RbVal (*f)(int, void *, int *) = u && u->obj_to_s ? u->obj_to_s : sp_unit_root.obj_to_s;
   if (f) return f(id, p, found);
   *found = 0;
   return sp_box_nil();
 }
 static const char *sp_unit_d_obj_cls_name(int id) {
-  sp_Unit *u = sp_unit_of(id);
+  sp_unit_rec *u = sp_unit_of(id);
   const char *(*f)(int) = u && u->obj_cls_name ? u->obj_cls_name : sp_unit_root.obj_cls_name;
   return f ? f(id) : NULL;
 }
 static void sp_unit_d_mark_globals(void) {
   if (sp_unit_root.mark_globals) sp_unit_root.mark_globals();
-  for (sp_Unit *u = sp_units; u; u = u->next)
+  for (sp_unit_rec *u = sp_units; u; u = u->next)
     if (u->mark_globals) u->mark_globals();
 }
 /* An exception class is known by its name: the first unit that knows it
    answers its parent, else the root. */
 static const char *sp_unit_d_exc_parent(const char *name) {
-  for (sp_Unit *u = sp_units; u; u = u->next)
+  for (sp_unit_rec *u = sp_units; u; u = u->next)
     if (u->exc_parent) {
       const char *p = u->exc_parent(name);
       if (p) return p;
@@ -146,15 +149,15 @@ enum {
   SP_UH_N
 };
 
-static void *sp_unit_pick(int i, sp_Unit *u) {
+static void *sp_unit_pick(int i, sp_unit_rec *u) {
   if (u && u->h[i]) return u->h[i];
   if (sp_unit_root.h[i]) return sp_unit_root.h[i];
   for (u = sp_units; u; u = u->next) if (u->h[i]) return u->h[i];
   return NULL;
 }
 /* the unit that has an exception class of that name, or NULL */
-static sp_Unit *sp_unit_of_exc(const char *name) {
-  for (sp_Unit *u = sp_units; u && name; u = u->next)
+static sp_unit_rec *sp_unit_of_exc(const char *name) {
+  for (sp_unit_rec *u = sp_units; u && name; u = u->next)
     if (u->exc_parent && u->exc_parent(name)) return u;
   return NULL;
 }
@@ -174,7 +177,7 @@ SP_UNIT_HOOKS(SP_UNIT_D)
 SP_UNIT_VHOOKS(SP_UNIT_DV)
 _Static_assert(SP_UH_N <= SP_UNIT_NHOOKS, "SP_UNIT_NHOOKS");
 
-void sp_unit_save(sp_UnitHooks *h) {
+void sp_unit_save(sp_unit_hooks *h) {
   h->class_name = sp_class_name_fn;
   h->obj_inspect = sp_obj_inspect_fn;
   h->obj_to_s = sp_obj_to_s_fn;
@@ -190,9 +193,15 @@ void sp_unit_save(sp_UnitHooks *h) {
 #define SP_UNIT_TAKE(field, hook, disp) \
   do { if (hook != h->field) { u->field = hook; hook = disp; } else u->field = NULL; } while (0)
 
-void sp_unit_join(sp_Unit *u, const sp_UnitHooks *h) {
+/* `k.new` on another unit's class: its owner makes the object */
+static int sp_unit_new(sp_RbVal cls, sp_int argc, const sp_RbVal *av, sp_RbVal *out) {
+  sp_unit_rec *u = sp_unit_of(cls.cls_id);
+  return u && u->send && u->send(cls, "new", (int)argc, av, out);
+}
+
+void sp_unit_join(sp_unit_rec *u, const sp_unit_hooks *h) {
   if (!sp_unit_rooted) { sp_unit_root = *h; sp_unit_rooted = 1; }
-  for (sp_Unit *o = sp_units; o; o = o->next)
+  for (sp_unit_rec *o = sp_units; o; o = o->next)
     if (u->base < o->ncls && o->base < u->ncls) {
       fprintf(stderr, "spinel: unit %s: its class ids %d..%d meet those of unit %s (%d..%d); "
                       "compile one with another --unit-base\n",
@@ -212,6 +221,7 @@ void sp_unit_join(sp_Unit *u, const sp_UnitHooks *h) {
 #undef SP_UNIT_TAKE1
   u->next = sp_units;
   sp_units = u;
+  sp_unit_new_hook = sp_unit_new;
 }
 
 /* A unit's sp_class_to_s names its own classes, and asks here for any
@@ -226,11 +236,119 @@ const char *sp_unit_class_name(sp_Class c) {
 }
 
 sp_RbVal sp_unit_send(const char *name, sp_RbVal recv, int argc, const sp_RbVal *argv) {
-  sp_Unit *u = recv.tag == SP_TAG_OBJ || recv.tag == SP_TAG_CLASS ? sp_unit_of(recv.cls_id) : NULL;
+  sp_unit_rec *u = recv.tag == SP_TAG_OBJ || recv.tag == SP_TAG_CLASS ? sp_unit_of(recv.cls_id) : NULL;
   sp_RbVal out = sp_box_nil();
   if (u && u->send && u->send(recv, name, argc, argv, &out)) return out;
   sp_raise_nomethod(sp_nomethod_msg_args(name, recv, argc, argv));
   return out;
+}
+
+/* The string value of "key" in a manifest, in buf; "" when none. */
+static const char *sp_unit_jstr(const char *j, const char *key, char *buf, size_t cap) {
+  char k[64];
+  snprintf(k, sizeof k, "\"%s\": \"", key);
+  const char *p = strstr(j, k);
+  size_t n = 0;
+  if (p)
+    for (p += strlen(k); *p && *p != '"' && n + 1 < cap; p++) {
+      if (*p == '\\' && p[1]) p++;
+      buf[n++] = *p;
+    }
+  buf[n] = 0;
+  return buf;
+}
+static int sp_unit_jint(const char *j, const char *key) {
+  char k[64];
+  snprintf(k, sizeof k, "\"%s\": ", key);
+  const char *p = strstr(j, k);
+  return p ? atoi(p + strlen(k)) : -1;
+}
+
+static void sp_unit_refuse(const char *path, const char *why) {
+  sp_raise_cls("LoadError", sp_sprintf("%s: %s", path, why));
+}
+
+sp_Class sp_unit_load(const char *path, const char *self, const char *contract) {
+#ifdef _WIN32
+  sp_unit_refuse(path, "loading a unit is not supported on this platform");
+  return (sp_Class){0, NULL};
+#else
+  /* the unit's name: the file's, less a `lib` and the extensions */
+  const char *bn = strrchr(path, '/');
+  bn = bn ? bn + 1 : path;
+  if (!strncmp(bn, "lib", 3)) bn += 3;
+  char name[256];
+  size_t nn = strcspn(bn, ".");
+  if (nn == 0 || nn >= sizeof name) sp_unit_refuse(path, "no unit name in the file name");
+  memcpy(name, bn, nn);
+  name[nn] = 0;
+  FILE *f = fopen(path, "rb");
+  if (!f) sp_unit_refuse(path, "no such file");
+  fclose(f);
+  void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  if (!h) sp_unit_refuse(path, dlerror());
+  char sym[300];
+  snprintf(sym, sizeof sym, "%s_unit_manifest", name);
+  const char *m = (const char *)dlsym(h, sym);
+  snprintf(sym, sizeof sym, "%s_unit_cabi", name);
+  const char *cabi = (const char *)dlsym(h, sym);
+  snprintf(sym, sizeof sym, "%s_init", name);
+  void (*init)(void) = (void (*)(void))dlsym(h, sym);
+  if (!m || !cabi || !init) sp_unit_refuse(path, sp_sprintf("not a unit named %s (spinel --unit %s)", name, name));
+  char a[512], b[512];
+  if (strcmp(sp_unit_jstr(m, "abi", a, sizeof a), sp_unit_jstr(self, "abi", b, sizeof b)))
+    sp_unit_refuse(path, sp_sprintf("the unit was built for another program: %s, not %s", a, b));
+  if (strcmp(cabi, SP_UNIT_CABI))
+    sp_unit_refuse(path, sp_sprintf("the unit was compiled with %s, the program with %s", cabi, SP_UNIT_CABI));
+  if (!sp_unit_jstr(m, "fingerprint", a, sizeof a)[0])
+    sp_unit_refuse(path, "the unit has no interface (spinel --iface)");
+  int base = sp_unit_jint(m, "base"), ncls = sp_unit_jint(m, "ncls");
+  for (sp_unit_rec *o = sp_units; o; o = o->next) {
+    if (!strcmp(o->name, name) && o->base == base) return (sp_Class){base, NULL};
+    if (base < o->ncls && o->base < ncls)
+      sp_unit_refuse(path, sp_sprintf("its class ids %d..%d meet those of unit %s (%d..%d)",
+                                      base, ncls - 1, o->name, o->base, o->ncls - 1));
+  }
+  /* the contract: the interface the unit was built against, and the
+     methods its first class must have */
+  const char *nl = strchr(contract, '\n');
+  char kname[256], kfp[128];
+  if (!nl || sscanf(contract, "%255s %127s", kname, kfp) != 2) sp_unit_refuse(path, "a contract without its fingerprint");
+  const char *imp = sp_sprintf("{\"unit\": \"%s\", \"fingerprint\": \"", kname);
+  const char *ip = strstr(m, imp);
+  if (ip && strncmp(ip + strlen(imp), kfp, strlen(kfp)))
+    sp_unit_refuse(path, sp_sprintf("inconsistent assumptions over the interface of %s: the unit was "
+                                    "built against another version of it", kname));
+  char first[256];
+  { const char *c0 = strstr(m, "\"classes\": [\"");
+    size_t fn = 0;
+    if (c0) {
+      c0 += strlen("\"classes\": [\"");
+      if (!strncmp(c0, "class ", 6)) c0 += 6; else if (!strncmp(c0, "module ", 7)) c0 += 7;
+      while (c0[fn] && c0[fn] != '"' && c0[fn] != ' ' && fn + 1 < sizeof first) { first[fn] = c0[fn]; fn++; }
+    }
+    first[fn] = 0;
+    if (!fn) sp_unit_refuse(path, "the unit's interface has no class"); }
+  for (const char *l = nl + 1; *l;) {
+    const char *e = strchr(l, '\n');
+    size_t n = e ? (size_t)(e - l) : strlen(l);
+    const char *hs = strpbrk(l, "#.");
+    if (hs && hs < l + n) {
+      const char *want = sp_sprintf("\"%s%.*s\"", first, (int)(l + n - hs), hs);
+      if (!strstr(m, want))
+        sp_unit_refuse(path, sp_sprintf("%s does not implement %.*s", first, (int)n, l));
+    }
+    l = e ? e + 1 : l + n;
+  }
+  init();
+  return (sp_Class){base, NULL};
+#endif
+}
+
+void sp_unit_args(int argc, char **argv) {
+  sp_argv.len = argc > 1 ? argc - 1 : 0;
+  sp_argv.data = (const char **)malloc(sizeof(const char *) * (size_t)(argc > 1 ? argc - 1 : 1));
+  for (int i = 0; i < argc - 1; i++) sp_argv.data[i] = sp_str_retained(sp_str_dup_external(argv[i + 1]));
 }
 
 sp_RbVal sp_unit_exc_text(void *e, int message) {

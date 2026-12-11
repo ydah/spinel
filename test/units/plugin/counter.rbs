@@ -1,0 +1,5 @@
+class Counter
+  def initialize: () -> void
+  def title: () -> String
+  def run: (Integer) -> Integer
+end

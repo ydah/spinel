@@ -8,6 +8,7 @@
  *   # inline-fingerprint HEX     the transparent items' sources
  *   # class Item < Base          a class or module, in the order of its id
  *   # module Geo
+ *   # contract                   only `interface _X`: no class (Spinel::Unit.load)
  *   # def Item#price () -> Integer     a public method and its type
  *   # def Item.make (Integer) -> Item  (a singleton method)
  *   # inline Item#cheap?          a transparent method: the stub has its source
@@ -38,6 +39,7 @@ typedef struct {
   char *rbs;      /* the #rbs lines */
   char *stub;     /* the Ruby after `# stub` */
   char *stub_path;   /* --use: where the stub was written */
+  int contract;   /* `# contract`: an RBS interface that Spinel::Unit.load checks */
 } UnitIface;
 
 /* Read an interface file; exits with a message when it is not one. */

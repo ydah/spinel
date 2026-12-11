@@ -22569,8 +22569,9 @@ static int program_needs_class_machinery(Compiler *c) {
   /* ...and a class that mixes a module in: module-aware dispatch and
      Module#include? / < walk the chain with the module (sp_class_le_mod) */
   if (c->ntoplevel_includes > 0) return 1;
-  /* ...and the forwarders of another unit's methods unbox their answers */
-  if (g_unit_nuses > 0) return 1;
+  /* ...and a unit: the forwarders of another unit's methods unbox their
+     answers, and its method table's thunks their arguments */
+  if (g_unit_name) return 1;
   /* a method_defined? only the run time answers reads the table the bank
      writes (emit_refl_method_defined) */
   if (refl_md_dynamic_used(c)) return 1;
@@ -26514,6 +26515,31 @@ static void unit_dyn_sends(Buf *b) {
   *b = o;
 }
 
+/* Spinel::Unit.load (the stub of a contract, tools/iface.rb): its body is
+   the runtime's loader, which checks the unit at path against this unit's
+   manifest and the contract (lib/sp_unit.c). */
+static void unit_load_body(Buf *b) {
+  static const char head[] = "sp_Unit_s_load(sp_String * lv_spinel_unit_path) {";
+  UnitIface *k = NULL;
+  for (int i = 0; i < g_unit_nuses; i++) if (g_unit_uses[i]->contract) k = g_unit_uses[i];
+  char *q = k && b->p ? strstr(b->p, head) : NULL;
+  if (!q) return;
+  Buf t; memset(&t, 0, sizeof t);
+  buf_printf(&t, "%s %s\n", k->unit, k->fingerprint);
+  for (int i = 0; i < k->nm; i++)
+    buf_printf(&t, "%s%s%s %s\n", k->m[i].cls, k->m[i].single ? "." : "#", k->m[i].name, k->m[i].sig);
+  Buf o; memset(&o, 0, sizeof o);
+  size_t at = (size_t)(q - b->p) + sizeof head - 1;
+  buf_putn(&o, b->p, at);
+  buf_printf(&o, " extern const char %s_unit_manifest[]; return sp_unit_load(SP_STR_B(lv_spinel_unit_path), %s_unit_manifest, ",
+             g_unit_name, g_unit_name);
+  buf_printf(&o, "\"%s\");", c_lit_text(t.p));
+  buf_puts(&o, b->p + at);
+  free(t.p);
+  free(b->p);
+  *b = o;
+}
+
 static void unit_sym_literals(Buf *b) {
   if (!b->p) return;
   Buf o = {0};
@@ -28612,10 +28638,10 @@ char *codegen_program(const NodeTable *nt) {
     if (g_unit_name)
       if (g_ext_classes && *g_ext_classes)
         buf_printf(body, "int sp_ext_send(sp_RbVal, const char *, int, const sp_RbVal *, sp_RbVal *);\n"
-                         "static sp_Unit %s_unit = { \"%s\", %d, %d, .send = sp_ext_send };\n",
+                         "static sp_unit_rec %s_unit = { \"%s\", %d, %d, .send = sp_ext_send };\n",
                    g_unit_name, g_unit_name, g_unit_base, c->nclasses);
       else
-        buf_printf(body, "static sp_Unit %s_unit = { \"%s\", %d, %d };\n",
+        buf_printf(body, "static sp_unit_rec %s_unit = { \"%s\", %d, %d };\n",
                    g_unit_name, g_unit_name, g_unit_base, c->nclasses);
     buf_printf(body, "void %s(void){\n", g_ext_init_name);
     buf_puts(body, "    SP_GC_SAVE();\n");
@@ -28623,7 +28649,7 @@ char *codegen_program(const NodeTable *nt) {
     if (g_unit_name) {
       /* the unit's Symbols, then its hooks, which sp_unit_join takes off the
          runtime's (lib/sp_unit.h) */
-      buf_puts(body, "    { sp_UnitHooks _uh;\n");
+      buf_puts(body, "    { sp_unit_hooks _uh;\n");
       if (g_emit_sym_rt) buf_printf(body, "    %s_bind_syms(); %s_fix_syms();\n", g_unit_name, g_unit_name);
       buf_puts(body, "    sp_unit_save(&_uh);\n#ifndef SP_GC_NONE\n    sp_gc_install_tu_hooks();\n#endif\n"
                      "#if !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES)\n    sp_json_install_hooks();\n#endif\n");
@@ -28870,7 +28896,7 @@ char *codegen_program(const NodeTable *nt) {
   }
   if (g_emit_sym_rt && !g_tu_poly_values)
     buf_insert_at(&b, no_poly_at, "#define SP_TU_NO_POLY_VALUES 1\n");
-  if (g_unit_name) { unit_sym_literals(&b); emit_unit_symfix(&b); unit_dyn_sends(&b); }
+  if (g_unit_name) { unit_sym_literals(&b); emit_unit_symfix(&b); unit_dyn_sends(&b); unit_load_body(&b); }
   if (g_debug) bt_block_table(&b);
   if (g_line_map) line_map_reanchor(&b);
   free(g_procs.p); free(g_proc_protos.p);

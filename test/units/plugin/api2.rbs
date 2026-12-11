@@ -1,0 +1,5 @@
+# The contract of a plugin: the class a plugin's interface names first.
+interface _Plugin
+  def title: () -> String
+  def run: (String) -> Integer
+end

@@ -10815,8 +10815,10 @@ static void sp_enum_proc_gen(sp_Fiber *f) {
   sp_proc_call(blk, 1, &slot);
   f->yielded_value = _sp_proc_poly_ret;
 }
+int (*sp_unit_new_hook)(sp_RbVal cls, sp_int argc, const sp_RbVal *av, sp_RbVal *out);
 sp_RbVal sp_class_value_new_fallback_blk(sp_RbVal cls, const char *cn, sp_int argc, const sp_RbVal *av, sp_Proc *blk) {
   SP_GC_ROOT(blk);
+  { sp_RbVal made; if (!blk && cls.tag == SP_TAG_CLASS && sp_unit_new_hook && sp_unit_new_hook(cls, argc, av, &made)) return made; }
   if (cls.tag == SP_TAG_CLASS && sp_sclass_id_p(cls.v.i))
     sp_raise_cls("TypeError", "can't create instance of singleton class");
   if (cn && sp_syserr_kind(cn, NULL) != SP_SYSERR_NONE) {

@@ -15,6 +15,7 @@ require "digest"
 $decls = []        # [kind, path, super, inline] in the order of the file
 $methods = []      # [path, single, name, sig, inline]
 $rbs = []
+$in_iface = false   # (inside `interface _X`)
 $srcs = []
 
 def usage
@@ -65,7 +66,14 @@ def read_rbs(path)
       next if line.empty?
     end
     where = path + ":" + lineno.to_s
-    if (m = line.match(/\A(class|module)\s+([A-Z][\w:]*)(\s*<\s*([A-Z][\w:]*))?/))
+    if (m = line.match(/\Ainterface\s+(_[A-Z]\w*)\s*\z/))
+      # a contract (Spinel::Unit.load checks a loaded unit against it): no class, no stub
+      refuse(where + ": an interface inside a class") unless stack.empty?
+      $decls << ["interface", m[1], "", false]
+      stack << m[1]
+      $in_iface = true
+      next
+    elsif (m = line.match(/\A(class|module)\s+([A-Z][\w:]*)(\s*<\s*([A-Z][\w:]*))?/))
       name = m[2]
       full = stack.empty? || name.start_with?("::") ? name.sub(/\A::/, "") : stack.last + "::" + name
       sup = m[4] ? m[4].sub(/\A::/, "") : ""
@@ -76,6 +84,10 @@ def read_rbs(path)
     elsif line == "end"
       refuse(where + ": `end` with no class") if stack.empty?
       stack.pop
+      if $in_iface
+        $in_iface = false
+        next
+      end
     elsif (m = line.match(/\Adef\s+(self\.)?([^:\s]+)\s*:\s*(.*)\z/))
       refuse(where + ": a method outside a class") if stack.empty?
       refuse(where + ": `def self?.` is not supported at a unit boundary") if m[2].start_with?("self?.")
@@ -94,7 +106,7 @@ def read_rbs(path)
     else
       refuse(where + ": not understood: " + line)
     end
-    $rbs << raw.chomp
+    $rbs << raw.chomp unless $in_iface
   end
   refuse(path + ": a class is not closed") unless stack.empty?
 end
@@ -218,6 +230,17 @@ def build_stub
   out = ""
   $decls.each do |d|
     kind, path, sup, inline = d
+    if kind == "interface"
+      # a class with the contract's methods, never made: a value of a loaded
+      # unit's class is typed as this or Object, and a call the stub's arm
+      # does not take goes to the unit (sp_unit_send)
+      out += "class SpinelContract" + path + "\n"
+      $methods.each { |m| out += stub_method(m) if m[0] == path }
+      out += "end\nmodule Spinel\n  module Unit\n"
+      out += "    def self.load(spinel_unit_path) = spinel_unit_path.empty? ? SpinelContract" + path + " : Object\n"
+      out += "  end\nend\n"
+      next
+    end
     if inline
       out += cut_source(path, false, nil).join
       next
@@ -288,11 +311,13 @@ fp = Digest::SHA256.hexdigest(lines.join("\n"))
 stub = build_stub
 inl = ""
 $decls.each { |d| inl += cut_source(d[1], false, nil).join if d[3] }
+contract = $decls.all? { |d| d[0] == "interface" }
 $methods.each { |m| inl += cut_source(m[0], m[1], m[2]).join if m[4] }
 ifp = Digest::SHA256.hexdigest(inl)
 
 out = "# spinel-iface 1\n# unit " + unit + "\n# base " + base.to_s + "\n"
 out += "# fingerprint " + fp + "\n# inline-fingerprint " + ifp + "\n"
+out += "# contract\n" if contract
 $decls.each { |d| out += "# " + d[0] + " " + d[1] + (d[2].empty? ? "" : " < " + d[2]) + "\n" }
 $methods.each { |m| out += "# " + (m[4] ? "inline" : "def") + " " + m[0] + (m[1] ? "." : "#") + m[2] + " " + m[3] + "\n" }
 $rbs.each { |l| out += "#rbs " + l + "\n" }

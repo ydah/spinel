@@ -124,6 +124,55 @@ A host with threads builds every unit and itself with `-DSP_THREADS`
 with `-lpthread`. `test/units/threads_so` loads a unit while a thread of
 another unit runs.
 
+### Spinel::Unit.load
+
+A program loads a plugin with `Spinel::Unit.load(path)`. The program
+declares what a plugin is with an RBS interface, a contract:
+
+```rbs
+# api.rbs
+interface _Plugin
+  def title: () -> String
+  def run: (Integer) -> Integer
+end
+```
+
+```ruby
+# host.rb
+k = Spinel::Unit.load("./hello.so")   # the plugin's first class
+o = k.new
+puts o.title
+p o.run(3)
+```
+
+```sh
+spinel iface api.rbs --unit api --base 0 -o api.iface
+spinel host.rb -c --unit host --unit-base 100 --ext-class all --use api.iface -o host.c
+spinel link host.unit.json --dynamic -o host
+# a plugin: an interface of its own, built against the contract
+spinel iface hello.rbs --unit hello --base 200 -o hello.iface
+spinel hello.rb -c --unit hello --unit-base 200 --ext-class all \
+  --iface hello.iface --use api.iface -o hello.c
+cc -fPIC -Ilib -c hello.c && cc -shared -undefined dynamic_lookup hello.o -o hello.so
+```
+
+`spinel link --dynamic` links the whole runtime and exports it. The
+plugin's file is named after its unit (`hello.so` or `libhello.so`).
+`load` raises LoadError, and runs nothing of the plugin, when
+
+- the file is missing, or is not a unit of that name;
+- the plugin was built by another compiler, with another
+  `--int-overflow` or Integer, with or without threads or the GC, unlike
+  the program;
+- the plugin was built against another version of the contract
+  (`inconsistent assumptions over the interface of api`);
+- its first class lacks a method of the contract with the same type
+  (`Bad does not implement _Plugin#run (Integer) -> Integer`);
+- its class ids meet those of a unit already loaded.
+
+Loading the same plugin again answers the same class. A program checks
+its plugins against one contract. `test/units/plugin` is the example.
+
 ## Limits
 
 - A unit compiled without an interface infers its methods from its own
@@ -133,5 +182,5 @@ another unit runs.
 - A call to another unit's method boxes its arguments and its answer.
 - A hook that no class id selects (a conversion, an exception's text)
   answers with the last unit's version.
-- A unit loaded with `dlopen` is not checked against its manifest
-  (`Spinel::Unit.load` is not written yet).
+- A plugin's objects are typed as the contract's class or Object in the
+  program; each call on them is a call by name (`sp_unit_send`).

@@ -1495,9 +1495,30 @@ static int write_ext_artifacts(const char *c_path) {
              SPINEL_BUILD_REV, g_unit_int_overflow ? g_unit_int_overflow : "raise", (int)(sizeof(long long) * 8));
     char *json = unit_manifest_json(abi);
     int ok = write_text_file(m_path, json);
+    /* the manifest in the unit too, for Spinel::Unit.load (lib/sp_unit.c) */
+    FILE *cf = ok ? fopen(c_path, "ab") : NULL;
+    if (cf) {
+      fprintf(cf, "const char %s_unit_manifest[] = \"", g_unit_name);
+      for (const char *q = json; *q; q++) {
+        if (*q == '"' || *q == '\\') fprintf(cf, "\\%c", *q);
+        else if (*q == '\n') fputs("\\n", cf);
+        else fputc(*q, cf);
+      }
+      fprintf(cf, "\";\nconst char %s_unit_cabi[] = SP_UNIT_CABI;\n", g_unit_name);
+      ok = fclose(cf) == 0;
+    }
     free(json);
     if (!ok) return 1;
     fprintf(stderr, "Wrote %s\n", m_path);
+    if (g_unit_iface)
+      fprintf(stderr, "To load it (Spinel::Unit.load), build it without the runtime: "
+                      "cc -fPIC -I<spinel>/lib -c %s && cc -shared%s -o %s.so\n", c_path,
+#ifdef __APPLE__
+              " -undefined dynamic_lookup",
+#else
+              "",
+#endif
+              g_unit_name);
   }
   return 0;
 }

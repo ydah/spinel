@@ -98,6 +98,7 @@ UnitIface *unit_iface_read(const char *path) {
     if (!strncmp(line, "#rbs", 4)) { u->rbs = cat(u->rbs, line + (line[4] == ' ' ? 5 : 4), strlen(line + (line[4] == ' ' ? 5 : 4))); continue; }
     if (!strncmp(line, "# unit ", 7)) u->unit = sp_xstrdup(line + 7);
     else if (!strncmp(line, "# base ", 7)) u->base = atoi(line + 7);
+    else if (!strcmp(line, "# contract")) u->contract = 1;
     else if (!strncmp(line, "# fingerprint ", 14)) u->fingerprint = sp_xstrdup(line + 14);
     else if (!strncmp(line, "# inline-fingerprint ", 21)) u->inline_fingerprint = sp_xstrdup(line + 21);
     else if (!strncmp(line, "# class ", 8) || !strncmp(line, "# module ", 9)) {
@@ -172,8 +173,17 @@ int unit_prelude_build(const char *tmpdir) {
   const char *sh = getenv("SPINEL_UNIT_SHIFT");
   int cur = sh ? atoi(sh) : 0, k = 0;
   qsort(g_unit_uses, (size_t)g_unit_nuses, sizeof *g_unit_uses, by_base);
+  UnitIface *contract = NULL;
   for (int i = 0; i < g_unit_nuses; i++) {
     UnitIface *u = g_unit_uses[i];
+    if (u->contract) {
+      if (contract) {
+        fprintf(stderr, "spinel: --use %s: a unit checks the units it loads against one contract (%s)\n", u->path, contract->path);
+        return 1;
+      }
+      contract = u;
+      continue;
+    }
     if (u->base < cur) {
       fprintf(stderr, "spinel: --use %s: the class ids of unit %s (from %d) meet those of the unit before it\n",
               u->path, u->unit, u->base);
@@ -200,6 +210,19 @@ int unit_prelude_build(const char *tmpdir) {
   for (int i = 0; g_unit_iface && i < g_unit_iface->ncls; i++) {
     out = cat(out, g_unit_iface->cls[i], strlen(g_unit_iface->cls[i]));
     out = cat(out, ";end;", 5);
+  }
+  /* a contract: its class (never made) and Spinel::Unit.load, after the
+     unit's own ids */
+  if (contract) {
+    char path[4096], req[4200];
+    snprintf(path, sizeof path, "%s/spinel-unit-%s-%d.rb", tmpdir, contract->unit, (int)getpid());
+    FILE *f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "spinel: cannot write %s\n", path); return 1; }
+    fputs(contract->stub, f);
+    fclose(f);
+    contract->stub_path = sp_xstrdup(path);
+    snprintf(req, sizeof req, "require_relative \"%s\";", path);
+    out = cat(out, req, strlen(req));
   }
   /* one line: the entry's line numbers stay */
   for (char *q = out; q && *q; q++) if (*q == '\n') *q = ' ';
@@ -245,9 +268,23 @@ char *unit_manifest_json(const char *abi) {
     o = json_str(o, u->fingerprint);
     o = raw(o, ", \"inline_fingerprint\": ");
     o = json_str(o, u->inline_fingerprint ? u->inline_fingerprint : "");
-    o = raw(o, "}");
+    o = raw(o, u->contract ? ", \"contract\": true}" : "}");   /* (no unit to link) */
   }
-  o = raw(o, g_unit_nuses ? "\n  ],\n  \"ctypes\": [" : "],\n  \"ctypes\": [");
+  o = raw(o, g_unit_nuses ? "\n  ],\n  \"classes\": [" : "],\n  \"classes\": [");
+  for (int i = 0; g_unit_iface && i < g_unit_iface->ncls; i++) {
+    o = raw(o, i ? ", " : "");
+    o = json_str(o, g_unit_iface->cls[i]);
+  }
+  o = raw(o, "],\n  \"sigs\": [");
+  for (int i = 0; g_unit_iface && i < g_unit_iface->nm; i++) {
+    UnitIfaceMethod *m = &g_unit_iface->m[i];
+    char *l = NULL;
+    l = raw(l, m->cls); l = raw(l, m->single ? "." : "#"); l = raw(l, m->name); l = raw(l, " "); l = raw(l, m->sig);
+    o = raw(o, i ? ",\n    " : "\n    ");
+    o = json_str(o, l);
+    free(l);
+  }
+  o = raw(o, g_unit_iface && g_unit_iface->nm ? "\n  ],\n  \"ctypes\": [" : "],\n  \"ctypes\": [");
   int first = 1;
   for (char *p = g_unit_ctypes; p && *p;) {
     char *e = strchr(p, '\n');

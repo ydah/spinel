@@ -1,0 +1,11 @@
+LoadError: hello.so: the unit was compiled with no threads; no gc, the program with no threads; gc
+hello
+6
+true
+counter 0
+6
+true
+LoadError: old.so: inconsistent assumptions over the interface of api: the unit was built against another version of it
+LoadError: bad.so: Bad does not implement _Plugin#run (Integer) -> Integer
+LoadError: none.so: not a unit named none (spinel --unit none)
+LoadError: missing.so: no such file

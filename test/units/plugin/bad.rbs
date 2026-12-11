@@ -1,0 +1,5 @@
+class Bad
+  def initialize: () -> void
+  def title: () -> String
+  def run: (String) -> Integer
+end

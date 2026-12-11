@@ -15980,6 +15980,9 @@ sp_Class sp_exc_class(sp_Class k);
 sp_RbVal sp_class_value_new_fallback(sp_RbVal cls, const char *cn, sp_int argc, const sp_RbVal *av);
 /* ...and with the call's block, which Proc.new and Enumerator.new take */
 sp_RbVal sp_class_value_new_fallback_blk(sp_RbVal cls, const char *cn, sp_int argc, const sp_RbVal *av, sp_Proc *blk);
+/* `k.new` on a class of a unit the caller does not know (lib/sp_unit.c):
+   1 and the object in *out when a unit owns k */
+extern int (*sp_unit_new_hook)(sp_RbVal cls, sp_int argc, const sp_RbVal *av, sp_RbVal *out);
 /* A boxed yielder's yield (the step of argc values) and its to_proc, for a
    generator built from a Class value's `new` */
 sp_RbVal sp_yielder_yield_v(sp_int argc, const sp_RbVal *av);
