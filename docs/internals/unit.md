@@ -127,7 +127,19 @@ example value of the declared type (`[Item.new("", 0)]`), which the seed
 of a container of objects cannot pin; a seeded return of an imported
 method holds as declared (`Scope.unit_import`).
 
-`unit_check` (codegen) refuses a subclass of another unit's class, a
+A frozen class (`# frozen Item`, `# ivar Item @name String`) has a stub
+whose `initialize` assigns each instance variable a value of its type, so
+the importer lays the class out as the owner does; the body runs as a
+call to the owner's `initialize` (a row of its method table). The stub
+has no `new`, so a subclass allocates its own objects. A method of the
+owner called on a subclass's object finds its thunk in the table of the
+frozen class (`NAME_ext_methods` answers no table for the subclass's id),
+and the owner's `sp_class_superclass` asks the unit that owns an id it
+does not know (`sp_unit_rec.superclass`), so the thunk's class check
+passes. `unit_layout_line` writes the struct of each frozen class into
+the manifest (`Item@layout`), and `spinel link` refuses two layouts.
+
+`unit_check` (codegen) refuses a subclass of another unit's class that is not frozen, a
 method added to one, a transparent method that reads an instance
 variable, and an owner whose methods do not match its interface.
 `unit_ctypes` lists the C types at the boundary for the manifest, which

@@ -1,0 +1,10 @@
+# The interface of unit geo: Item is frozen, its fields in the interface.
+%a{spinel:frozen}
+class Item
+  @name: String
+  @price: Integer
+  def initialize: (String, Integer) -> void
+  def name: () -> String
+  def price: () -> Integer
+  def label: () -> String
+end

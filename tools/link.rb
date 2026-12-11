@@ -126,6 +126,11 @@ def check(units)
       next if owner.nil? || owner[0] == u[0]
       ov = owner[7][k]
       next if ov.nil?   # a transparent method: compiled on this side
+      if k.end_with?("@layout")
+        next if v == ov
+        refuse("units " + u[0] + " and " + owner[0] + " lay out the fields of the frozen class " + k.split(":", 2)[1].sub("@layout", "") +
+               " differently (" + v + " / " + ov + "); give its instance variables the types the owner infers")
+      end
       refuse("units " + u[0] + " and " + owner[0] + " lay out " + k.split(":", 2)[1] + " differently (" + v + " / " + ov + "); write its types so that both sides agree") unless same_layout(v, ov)
     end
     units.each do |o|

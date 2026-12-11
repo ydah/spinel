@@ -9,6 +9,8 @@
  *   # class Item < Base          a class or module, in the order of its id
  *   # module Geo
  *   # contract                   only `interface _X`: no class (Spinel::Unit.load)
+ *   # frozen Item                %a{spinel:frozen}: other units may subclass it
+ *   # ivar Item @name String     its instance variables, in order
  *   # def Item#price () -> Integer     a public method and its type
  *   # def Item.make (Integer) -> Item  (a singleton method)
  *   # inline Item#cheap?          a transparent method: the stub has its source
@@ -40,6 +42,8 @@ typedef struct {
   char *stub;     /* the Ruby after `# stub` */
   char *stub_path;   /* --use: where the stub was written */
   int contract;   /* `# contract`: an RBS interface that Spinel::Unit.load checks */
+  char **frozen;  /* `# frozen Item`: a class whose layout the interface gives */
+  int nfrozen;
 } UnitIface;
 
 /* Read an interface file; exits with a message when it is not one. */
@@ -61,6 +65,8 @@ int unit_prelude_build(const char *tmpdir);
 const char *unit_iface_cls_name(const char *decl, char *buf, int cap);
 /* The import that declares class path `name`, or NULL. */
 UnitIface *unit_use_of_class(const char *name);
+/* Is class path `name` of iface u frozen (its layout in the interface)? */
+int unit_iface_frozen(const UnitIface *u, const char *name);
 /* The method of iface u: class path, singleton, name; NULL if none. */
 UnitIfaceMethod *unit_iface_method(UnitIface *u, const char *cls, int single, const char *name);
 

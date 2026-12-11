@@ -99,6 +99,10 @@ UnitIface *unit_iface_read(const char *path) {
     if (!strncmp(line, "# unit ", 7)) u->unit = sp_xstrdup(line + 7);
     else if (!strncmp(line, "# base ", 7)) u->base = atoi(line + 7);
     else if (!strcmp(line, "# contract")) u->contract = 1;
+    else if (!strncmp(line, "# frozen ", 9)) {
+      u->frozen = sp_xrealloc(u->frozen, sizeof *u->frozen * (size_t)(u->nfrozen + 1));
+      u->frozen[u->nfrozen++] = sp_xstrdup(line + 9);
+    }
     else if (!strncmp(line, "# fingerprint ", 14)) u->fingerprint = sp_xstrdup(line + 14);
     else if (!strncmp(line, "# inline-fingerprint ", 21)) u->inline_fingerprint = sp_xstrdup(line + 21);
     else if (!strncmp(line, "# class ", 8) || !strncmp(line, "# module ", 9)) {
@@ -141,6 +145,11 @@ UnitIface *unit_use_of_class(const char *name) {
     for (int k = 0; k < g_unit_uses[i]->ncls; k++)
       if (!strcmp(unit_iface_cls_name(g_unit_uses[i]->cls[k], b, sizeof b), name)) return g_unit_uses[i];
   return NULL;
+}
+
+int unit_iface_frozen(const UnitIface *u, const char *name) {
+  for (int i = 0; u && i < u->nfrozen; i++) if (!strcmp(u->frozen[i], name)) return 1;
+  return 0;
 }
 
 UnitIfaceMethod *unit_iface_method(UnitIface *u, const char *cls, int single, const char *name) {

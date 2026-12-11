@@ -26,6 +26,9 @@ typedef struct sp_unit_rec {
   void *h[SP_UNIT_NHOOKS];   /* the other hooks (lib/sp_unit.c, SP_UNIT_HOOKS) */
   /* NAME_ext_send (--ext-class), or NULL */
   int (*send)(sp_RbVal recv, const char *name, int argc, const sp_RbVal *argv, sp_RbVal *out);
+  /* the superclass of a class of the unit (a subclass of another unit's
+     frozen class asks here), or NULL */
+  sp_Class (*superclass)(sp_Class);
 } sp_unit_rec;
 
 /* The hooks before a unit's sp_tu_init runs. */

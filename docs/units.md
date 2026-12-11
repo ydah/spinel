@@ -99,7 +99,30 @@ What an interface does not take:
 
 - an overload, a union return, an optional, rest or keyword parameter;
 - a block, except in a transparent method;
-- a subclass of another unit's class, or a method added to it.
+- a subclass of another unit's class, unless the class is frozen (below);
+- a method added to another unit's class.
+
+A class marked `%a{spinel:frozen}` puts its layout in the interface: its
+instance variables, with their types, in the order its `initialize`
+assigns them. Another unit may subclass it and read and write those
+instance variables; its `initialize` is in the interface, and a subclass
+calls it with `super`.
+
+```rbs
+%a{spinel:frozen}
+class Item
+  @name: String
+  @price: Integer
+  def initialize: (String, Integer) -> void
+  def label: () -> String
+end
+```
+
+The layout is part of the fingerprint: adding an instance variable stops
+the link of a unit built against the old interface until it is built
+again. `spinel link` also compares the C layout both sides give the class.
+An instance variable that may be nil cannot be frozen.
+`test/units/frozen` is the example.
 
 `Hash[Symbol, String]` crosses as the Symbol-keyed Hash both units use.
 

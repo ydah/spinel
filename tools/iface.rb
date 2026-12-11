@@ -16,6 +16,9 @@ $decls = []        # [kind, path, super, inline] in the order of the file
 $methods = []      # [path, single, name, sig, inline]
 $rbs = []
 $in_iface = false   # (inside `interface _X`)
+$frozen = []       # the classes of %a{spinel:frozen}
+$pending_frozen = false
+$ivars = []        # [class, @name, type] of a frozen class, in order
 $srcs = []
 
 def usage
@@ -57,6 +60,11 @@ def read_rbs(path)
     lineno += 1
     line = raw.chomp.sub(/\A\s*#.*\z/, "").sub(/\s+#.*\z/, "").strip
     next if line.empty?
+    if line.start_with?("%a{spinel:frozen}")
+      $pending_frozen = true
+      line = line.sub("%a{spinel:frozen}", "").strip
+      next if line.empty?
+    end
     if line.start_with?("%a{spinel:inline}")
       pending = true
       line = line.sub("%a{spinel:inline}", "").strip
@@ -78,6 +86,9 @@ def read_rbs(path)
       full = stack.empty? || name.start_with?("::") ? name.sub(/\A::/, "") : stack.last + "::" + name
       sup = m[4] ? m[4].sub(/\A::/, "") : ""
       refuse(where + ": a transparent class: only a module can be %a{spinel:inline}") if pending && m[1] == "class"
+      refuse(where + ": only a class can be %a{spinel:frozen}") if $pending_frozen && m[1] != "class"
+      $frozen << full if $pending_frozen
+      $pending_frozen = false
       $decls << [m[1], full, sup, pending]
       stack << full
       pending = false
@@ -101,6 +112,10 @@ def read_rbs(path)
       $methods << [stack.last, false, m[2], "() -> " + t, pending] if m[1] != "writer"
       $methods << [stack.last, false, m[2] + "=", "(" + t + ") -> " + t, pending] if m[1] != "reader"
       pending = false
+    elsif (m = line.match(/\A(@\w+)\s*:\s*(.*)\z/)) && !stack.empty? && $frozen.include?(stack.last)
+      # the layout of a frozen class: its instance variables in order
+      refuse(where + ": an instance variable of a frozen class that may be nil is not supported") if m[2].strip.end_with?("?")
+      $ivars << [stack.last, m[1], norm_sig(m[2])]
     elsif line.start_with?("include ") || line.start_with?("extend ") || line.start_with?("@") || line.start_with?("type ")
       # the unit's own detail: not part of the boundary
     else
@@ -246,8 +261,20 @@ def build_stub
       next
     end
     out += kind + " " + path + (sup.empty? ? "" : " < " + sup) + "\n"
+    if $frozen.include?(path)
+      # the instance variables, typed and in their order: the importer lays
+      # the class out as its owner does (new is the owner's: nothing calls this)
+      init = method_of(path, false, "initialize")
+      params = init ? split_sig(init[3])[0] : []
+      names = []
+      params.each_with_index { |_, k| names << "a" + k.to_s }
+      out += "  #: " + (init ? init[3] : "() -> void") + "\n  def initialize" + (names.empty? ? "" : "(" + names.join(", ") + ")") + "\n"
+      $ivars.each { |v| out += "    " + v[1] + " = " + value(v[2], 0) + "\n" if v[0] == path }
+      out += "  end\n"
+    end
     $methods.each do |m|
       next unless m[0] == path
+      next if m[2] == "initialize" && !m[1]   # (a frozen class's, above)
       if m[4]
         out += "  #: " + m[3] + "\n" + cut_source(path, m[1], m[2]).join
       else
@@ -294,7 +321,8 @@ read_rbs(sig_path)
 
 # `initialize` is called through `new`, a singleton method of the class
 $methods.each_with_index do |m, k|
-  next unless m[2] == "initialize" && !m[1]
+  # (a frozen class keeps it: an importer's subclass calls it with super)
+  next unless m[2] == "initialize" && !m[1] && !$frozen.include?(m[0])
   params = split_sig(m[3])[0]
   $methods[k] = [m[0], true, "new", "(" + params.join(", ") + ") -> " + m[0], m[4]]
 end
@@ -303,7 +331,8 @@ end
 # their ids) and every method type, sorted. The inline fingerprint: the
 # sources of the transparent items.
 lines = []
-$decls.each { |d| lines << d[0] + " " + d[1] + (d[2].empty? ? "" : " < " + d[2]) + (d[3] ? " inline" : "") }
+$decls.each { |d| lines << d[0] + " " + d[1] + (d[2].empty? ? "" : " < " + d[2]) + (d[3] ? " inline" : "") + ($frozen.include?(d[1]) ? " frozen" : "") }
+$ivars.each { |v| lines << "ivar " + v[0] + " " + v[1] + " " + v[2] }
 ms = []
 $methods.each { |m| ms << m[0] + (m[1] ? "." : "#") + m[2] + " " + m[3] + (m[4] ? " inline" : "") }
 ms.sort.each { |l| lines << l }
@@ -318,6 +347,8 @@ ifp = Digest::SHA256.hexdigest(inl)
 out = "# spinel-iface 1\n# unit " + unit + "\n# base " + base.to_s + "\n"
 out += "# fingerprint " + fp + "\n# inline-fingerprint " + ifp + "\n"
 out += "# contract\n" if contract
+$frozen.each { |f| out += "# frozen " + f + "\n" }
+$ivars.each { |v| out += "# ivar " + v[0] + " " + v[1] + " " + v[2] + "\n" }
 $decls.each { |d| out += "# " + d[0] + " " + d[1] + (d[2].empty? ? "" : " < " + d[2]) + "\n" }
 $methods.each { |m| out += "# " + (m[4] ? "inline" : "def") + " " + m[0] + (m[1] ? "." : "#") + m[2] + " " + m[3] + "\n" }
 $rbs.each { |l| out += "#rbs " + l + "\n" }

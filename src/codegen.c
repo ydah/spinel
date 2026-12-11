@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include "codegen_internal.h"
 #include "unit_iface.h"
+static int g_unit_has_superclass;   /* (a unit's sp_class_superclass is written) */
 #include "order_plan.h"
 #include "call_plan.h"
 #include "method_table_check.h"
@@ -8248,8 +8249,9 @@ static void unit_check(Compiler *c) {
     int par = c->classes[ci].parent;
     if (!u && par >= 0 && c->classes[par].name) {
       UnitIface *pu = unit_use_of_class(class_ruby_name(c, par));
-      if (pu) unit_refuse("class %s: its superclass %s belongs to unit %s, and a class of another unit cannot be subclassed",
-                          cn, class_ruby_name(c, par), pu->unit);
+      if (pu && !unit_iface_frozen(pu, class_ruby_name(c, par)))
+        unit_refuse("class %s: its superclass %s belongs to unit %s, and a class of another unit cannot be subclassed "
+                    "unless its interface gives its layout (%%a{spinel:frozen})", cn, class_ruby_name(c, par), pu->unit);
     }
   }
   for (int si = 1; si < c->nscopes; si++) {
@@ -8259,6 +8261,8 @@ static void unit_check(Compiler *c) {
     UnitIface *u = unit_use_of_class(cn);
     if (!u) continue;
     UnitIfaceMethod *m = unit_iface_method(u, cn, s->is_cmethod ? 1 : 0, s->name);
+    /* (the --ext-class forwarders of a frozen class, which has no stub new) */
+    if (!m && !strncmp(s->name, "spinel_ext_fwd", 14) && unit_iface_frozen(u, cn)) continue;
     if (!m) unit_refuse("class %s belongs to unit %s: it cannot be reopened to define `%s`; add the method to that unit's interface",
                         cn, u->unit, s->name);
     if (m->inline_ && scope_uses_ivars(c, si))
@@ -8357,6 +8361,26 @@ static void unit_ctype_of(Compiler *c, Scope *s, int is_new, Buf *b) {
    unit's interface (--iface) and each method it imports (--use), which
    `spinel link` compares: a Hash or an Array of one layout on one side and
    another on the other would read garbage. */
+/* `UNIT:Item@layout<TAB>sp_int cls_id; sp_String * iv_name; ...`: the
+   fields of class path cls as this unit lays them out */
+static void unit_layout_line(Compiler *c, const char *unit, const char *cls, Buf *b) {
+  int ci = unit_class_index(c, cls);
+  if (ci < 0) return;
+  Buf t; memset(&t, 0, sizeof t);
+  emit_class_struct(c, &c->classes[ci], &t);
+  const char *p = t.p ? strchr(t.p, '{') : NULL, *e = p ? strstr(p, "} SP_MAY_ALIAS;") : NULL;
+  if (p && e) {
+    buf_printf(b, "%s:%s@layout\t", unit, cls);
+    for (const char *q = p + 1; q < e; q++) {
+      if (*q == '\n' || *q == '\t') continue;
+      if (*q == ' ' && (q == p + 1 || q[-1] == ' ' || q[-1] == '\n' || q[-1] == ';')) continue;
+      buf_putn(b, q, 1);
+    }
+    buf_puts(b, "\n");
+  }
+  free(t.p);
+}
+
 static void unit_ctypes(Compiler *c) {
   Buf b; memset(&b, 0, sizeof b);
   UnitIface *own = g_unit_iface;
@@ -8383,6 +8407,11 @@ static void unit_ctypes(Compiler *c) {
     unit_ctype_of(c, s, is_new, &b);
     buf_puts(&b, "\n");
   }
+  /* a frozen class's struct, on the side that owns it and on each side that
+     imports it: one layout, or the link stops */
+  for (int i = 0; own && i < own->nfrozen; i++) unit_layout_line(c, own->unit, own->frozen[i], &b);
+  for (int u = 0; u < g_unit_nuses; u++)
+    for (int i = 0; i < g_unit_uses[u]->nfrozen; i++) unit_layout_line(c, g_unit_uses[u]->unit, g_unit_uses[u]->frozen[i], &b);
   free(g_unit_ctypes);
   g_unit_ctypes = b.p;
   g_unit_ncls = c->nclasses;
@@ -8428,8 +8457,10 @@ static void emit_unit_import_method(Compiler *c, Scope *s, UnitIface *u, Buf *b)
   /* ponytail: one cached class per method; a call site cache if a method
      meets many classes */
   buf_printf(b, "  static sp_ext_thunk _f;\n  static sp_int _fc = -1;\n"
-                "  if (_fc != _self.cls_id) { _f = sp_unit_import(%s_ext_methods((int)_self.cls_id), _self, ",
-             u->unit);
+                "  if (_fc != _self.cls_id) { const sp_ext_method *_rows = %s_ext_methods((int)_self.cls_id);\n"
+                "    if (!_rows) _rows = %s_ext_methods(%d);   /* (a subclass this unit made of a frozen class) */\n"
+                "    _f = sp_unit_import(_rows, _self, ",
+             u->unit, u->unit, s->class_id);
   emit_str_literal(b, s->name);
   buf_printf(b, ", %d, %d); _fc = _self.cls_id; }\n", n, s->is_cmethod ? 1 : 0);
   buf_printf(b, "  sp_RbVal _r = _f(_self, %d, _a);\n", n);
@@ -24403,6 +24434,15 @@ static void ext_emit_method_tables(Compiler *c, Buf *b) {
       SP_VEC_ENSURE(names, cap, nn + 1, 16);
       names[nn++] = sp_xstrdup(rname);
     }
+    /* a frozen class of the unit's interface: its initialize, which a
+       subclass another unit makes calls (super) */
+    if (g_unit_iface && unit_iface_frozen(g_unit_iface, class_ruby_name(c, ci))) {
+      int def = -1, si = comp_method_in_chain(c, ci, "initialize", &def);
+      if (si > 0 && def == ci && !ext_row_seen(&keys, "initialize", c->scopes[si].nparams, 0, 0, 0)) {
+        ext_emit_method_thunk(c, ci, si, b);
+        buf_printf(&rows, "  { \"initialize\", %d, %d, 0, sp_extm_%d_%d, 0, 0 },\n", c->scopes[si].nparams, ci, ci, si);
+      }
+    }
     if (!comp_class_is_module(c, &c->classes[ci])) ext_emit_attr_rows(c, ci, &names, &nn, &cap, b, &rows);
     buf_printf(b, "static const sp_ext_method sp_extm_tab_%d[] = {\n%s  { 0, 0, 0, 0, 0, 0, 0 }\n};\n", ci, rows.p ? rows.p : "");
     for (int i = 0; i < nn; i++) free((char *)names[i]);
@@ -25264,7 +25304,15 @@ static void emit_class_machinery(const NodeTable *nt, Compiler *c, Buf *b, char 
         buf_printf(b, "  case %d: return ((sp_Class){%d});\n", i, class_builtin_superclass(c, i));
       }
     }
-    buf_puts(b, "  default: return ((sp_Class){-116});\n  }\n}\n");
+    /* a unit: the class of another unit is that unit's to answer (a subclass
+       it made of this unit's frozen class) */
+    if (g_unit_name) {
+      buf_printf(b, "  default: { sp_unit_rec *_u = c.cls_id >= 0 ? sp_unit_of(c.cls_id) : NULL;\n"
+                    "    if (_u && _u->base != %d && _u->superclass) return _u->superclass(c);\n"
+                    "    return ((sp_Class){-116}); }\n  }\n}\n", g_unit_base);
+      g_unit_has_superclass = 1;
+    }
+    else buf_puts(b, "  default: return ((sp_Class){-116});\n  }\n}\n");
   }
   /* sp_class_is_ancestor(anc, desc): 1 if anc is an ancestor of desc (or same). */
   {
@@ -28638,11 +28686,13 @@ char *codegen_program(const NodeTable *nt) {
     if (g_unit_name)
       if (g_ext_classes && *g_ext_classes)
         buf_printf(body, "int sp_ext_send(sp_RbVal, const char *, int, const sp_RbVal *, sp_RbVal *);\n"
-                         "static sp_unit_rec %s_unit = { \"%s\", %d, %d, .send = sp_ext_send };\n",
-                   g_unit_name, g_unit_name, g_unit_base, c->nclasses);
+                         "static sp_unit_rec %s_unit = { \"%s\", %d, %d, .send = sp_ext_send%s };\n",
+                   g_unit_name, g_unit_name, g_unit_base, c->nclasses,
+                   g_unit_has_superclass ? ", .superclass = sp_class_superclass" : "");
       else
-        buf_printf(body, "static sp_unit_rec %s_unit = { \"%s\", %d, %d };\n",
-                   g_unit_name, g_unit_name, g_unit_base, c->nclasses);
+        buf_printf(body, "static sp_unit_rec %s_unit = { \"%s\", %d, %d%s };\n",
+                   g_unit_name, g_unit_name, g_unit_base, c->nclasses,
+                   g_unit_has_superclass ? ", .superclass = sp_class_superclass" : "");
     buf_printf(body, "void %s(void){\n", g_ext_init_name);
     buf_puts(body, "    SP_GC_SAVE();\n");
     main_frame_ins = body->len;
