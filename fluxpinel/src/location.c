@@ -66,7 +66,7 @@ static sp_RbVal fx_locations_build(const FxFrameStack *s, int top, int skip, sp_
     const FxTrace *t = &s->tr[d];
     if (fx_bt_unstarted(t)) continue;
     SP_GC_SAVE();
-    const pm_node_t *n = t->at ? t->at : t->body;
+    const pm_node_t *n = fx_trace_node(t);
     const char *label = fx_bt_label(t);
     SP_GC_ROOT_STR(label);
     const char *base = fx_bt_base_label(t);
