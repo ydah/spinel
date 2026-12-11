@@ -6,7 +6,8 @@
 # translation unit").
 #
 # Usage: tools/units_corpus.sh [-j N] [FILE.rb...]   (default: test/*.rb)
-# A program with a .stdin or .args file, or with no .expected, is skipped.
+# A program with a .stdin or .args file, with no .expected, that spinel
+# refuses, or that needs a package's native objects is skipped.
 # Prints each failure and the counts; exits 1 when one fails.
 # Environment: SPINEL, CC, UNITS_CORPUS_TIMEOUT (seconds, default 10).
 set -u
@@ -24,6 +25,10 @@ one() {   # FILE: prints PASS, SKIP, or FAIL and why
   if ! "$SPINEL" "$f" -c --no-line-map --unit u --unit-base 100 -o "$d/u.c" >"$d/log" 2>&1; then echo "SKIP $n"; return; fi
   if ! $CC -O0 -w -I"$top/lib" -c "$d/u.c" -o "$d/u.o" 2>"$d/log" ||
      ! $CC "$tmp/root.o" "$tmp/main.o" "$d/u.o" "$top/lib/libspinel_rt.a" -lm -lpthread -o "$d/a" 2>>"$d/log"; then
+    # (a package's native objects, which only the driver links)
+    if grep -q "Undefined symbols\|undefined reference" "$d/log" && grep -q "extern [^(]*sp_[A-Z][A-Za-z]*_[a-z]" "$d/u.c"; then
+      echo "SKIP $n"; rm -rf "$d"; return
+    fi
     echo "FAIL $n (cc: $(head -1 "$d/log"))"; rm -rf "$d"; return
   fi
   if command -v timeout >/dev/null 2>&1; then timeout "$to" "$d/a" > "$d/out" 2>/dev/null </dev/null

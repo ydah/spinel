@@ -28789,7 +28789,9 @@ char *codegen_program(const NodeTable *nt) {
         buf_printf(body, "static sp_unit_rec %s_unit = { \"%s\", %d, %d%s };\n",
                    g_unit_name, g_unit_name, g_unit_base, c->nclasses,
                    g_unit_has_superclass ? ", .superclass = sp_class_superclass" : "");
-    buf_printf(body, "void %s(void){\n", g_ext_init_name);
+    buf_printf(body, "static SP_UNUSED int _sp_main_rc;\nvoid %s(void){\n", g_ext_init_name);
+    /* (a top-level `return` leaves the void init, as it leaves main's body) */
+    g_c_ret_void = 1;
     buf_puts(body, "    SP_GC_SAVE();\n");
     main_frame_ins = body->len;
     if (g_unit_name) {
@@ -28952,7 +28954,7 @@ char *codegen_program(const NodeTable *nt) {
      that raises, decides what the program exits with (sp_at_exit_run); an
      ext-init arms them to run when the host exits (emit_ext_at_exit_arming) */
   if (g_needs_at_exit && g_ext_init_name) emit_ext_at_exit_arming(body);
-  if (g_ext_init_name) buf_puts(body, "}\n");
+  if (g_ext_init_name) { buf_puts(body, "}\n"); g_c_ret_void = sv_main_cv; }
   else {
     if (g_needs_at_exit) {
       buf_puts(body, "  _sp_main_rc = sp_at_exit_run(0);\n");
