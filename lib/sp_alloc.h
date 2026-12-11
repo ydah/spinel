@@ -884,7 +884,7 @@ static inline sp_PolyArray *sp_PolyArray_new(void) {
   if (ph) {
     /* back into the live heap (the sweep parked it); size still counts
        header + retained data buffer, so the byte accounting stays exact */
-    ph->marked = 0; ph->old = 0; ph->dirty = 0;
+    ph->marked = 0; ph->old = 0; ph->dirty = 0; ph->shared = 0;
     ph->recycle = sp_PolyArray_pool_recycle;
     if (sp_slab_owns(ph)) sp_slab_relive(ph);
     else SP_GC_HEAP_PUSH(ph);

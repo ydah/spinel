@@ -1,0 +1,9 @@
+shared 3 at share.rb:19
+shared 2 at Queue#push
+share.rb:6 reads 2 writes 1
+share.rb:7 reads 3 writes 0
+share.rb:20 reads 0 writes 1
+share.rb:28 reads 1 writes 0
+4
+2
+3

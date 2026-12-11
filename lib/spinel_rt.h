@@ -767,7 +767,7 @@ static void sp_gc_pool_relink(sp_gc_hdr *h) {
      `aged`) carried over made the next object of the class frozen, which is
      what the malloc fallback (the slab off: SPINEL_GC_SLAB=0, MCU targets)
      reuses pooled headers for */
-  h->marked = 0; h->old = 0; h->dirty = 0; h->frozen = 0; h->aged = 0;
+  h->marked = 0; h->old = 0; h->dirty = 0; h->frozen = 0; h->aged = 0; h->shared = 0;
   if (sp_slab_owns(h)) sp_slab_relive(h);
   else SP_GC_HEAP_PUSH(h);
   sp_gc_bytes_add(h->size);

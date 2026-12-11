@@ -55,6 +55,10 @@ size_t sp_gc_old_bytes = 0;
 int sp_gc_cycle = 0;
 void (*sp_gc_mark_suspended_fibers_hook)(void) = NULL;
 void (*sp_gc_mark_globals_hook)(void) = NULL;
+/* --instrument=access (sp_share): the program shares what threads pass;
+   SPINEL_ACC_ALL=1 records the accesses of every object */
+int sp_acc_sharing = 0, sp_acc_all = 0;
+__attribute__((weak)) void sp_acc_share_hook(const char *where, long n) { (void)where; (void)n; }
 void (*sp_gc_mark_static_streams_hook)(void) = NULL;
 #ifdef SP_CEXT
 void (*sp_gc_mark_cext_hook)(void) = NULL;
@@ -535,8 +539,77 @@ static SP_COLD SP_NOINLINE int sp_gc_mark_string_view(void *obj, unsigned char m
   }
 }
 
+/* ---- sharing (--instrument=access, lib/sp_access.h) ----
+   sp_share sets the `shared` bit of an object and of every object it
+   reaches, through the scan functions the mark uses: sp_gc_mark is
+   pointed at sp_share_visit while it runs. It stops at an object already
+   shared, so a cycle ends and a second share of a graph costs its new
+   part only. One share runs at a time, and no collection runs inside one:
+   it reaches no safe point. */
+static int sp_share_on = 0;
+static void **sp_share_stack = NULL;
+static size_t sp_share_top = 0, sp_share_cap = 0;
+static long sp_share_n = 0;   /* objects this share made shared */
+#ifdef SP_THREADS
+static pthread_mutex_t sp_share_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+static void sp_share_visit(void *obj) {
+  /* (a String view: its owner is a handle that is shared itself, or the
+     bytes of a literal) */
+  if (((const unsigned char *)obj)[-1] >= 0xf1) return;
+  sp_gc_hdr *h = (sp_gc_hdr *)obj - 1;
+  if (h->shared) return;
+  h->shared = 1; sp_share_n++;
+  if (!h->scan) return;
+  if (sp_share_top == sp_share_cap) {
+    size_t nc = sp_share_cap ? sp_share_cap * 2 : 256;
+    void **ns = (void **)realloc(sp_share_stack, nc * sizeof *ns);
+    if (!ns) sp_oom_die();
+    sp_share_stack = ns; sp_share_cap = nc;
+  }
+  sp_share_stack[sp_share_top++] = obj;
+}
+static void sp_share_begin(void) {
+#ifdef SP_THREADS
+  pthread_mutex_lock(&sp_share_lock);
+#endif
+  sp_share_on = 1; sp_gc_mark_special = 1; sp_share_n = 0;
+}
+static long sp_share_end(void) {
+  while (sp_share_top) {
+    void *o = sp_share_stack[--sp_share_top];
+    ((sp_gc_hdr *)o - 1)->scan(o);
+  }
+  long n = sp_share_n;
+  sp_share_on = 0; sp_gc_mark_special_sync();
+#ifdef SP_THREADS
+  pthread_mutex_unlock(&sp_share_lock);
+#endif
+  return n;
+}
+long sp_share(void *obj) {
+  if (!obj) return 0;
+  sp_share_begin(); sp_gc_mark(obj); return sp_share_end();
+}
+long sp_share_rbval(sp_RbVal v) {
+  sp_share_begin(); sp_mark_rbval(v); return sp_share_end();
+}
+/* What the program's globals, class variables and constants reach. */
+long sp_share_globals(void) {
+  if (!sp_gc_mark_globals_hook) return 0;
+  sp_share_begin(); sp_gc_mark_globals_hook(); return sp_share_end();
+}
+/* What a shared object holds now: after a store into it. */
+long sp_share_children(void *obj) {
+  if (!obj) return 0;
+  sp_gc_hdr *h = (sp_gc_hdr *)obj - 1;
+  if (!h->shared || !h->scan) return 0;
+  sp_share_begin(); h->scan(obj); return sp_share_end();
+}
+
 void sp_gc_mark(void *obj) {
   if (!obj) return;
+  if (SP_UNLIKELY(sp_gc_mark_special) && sp_share_on) { sp_share_visit(obj); return; }
   unsigned char marker = ((const unsigned char *)obj)[-1];
   if (SP_UNLIKELY(marker >= 0xf1) && sp_gc_mark_string_view(obj, marker)) return;
   sp_gc_hdr *h = (sp_gc_hdr *)obj - 1;

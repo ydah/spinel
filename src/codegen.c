@@ -28382,6 +28382,10 @@ char *codegen_program(const NodeTable *nt) {
     buf_puts(body, "int main(int argc,char**argv){\n"
                    "  _sp_main_argc = argc; _sp_main_argv = argv;\n"
                    "  sp_proctitle_init(argc, argv);\n");
+    /* --instrument=access: threads share what they are handed (sp_share) */
+    if (g_opt_instrument_access)
+      buf_puts(body, "  sp_acc_sharing = 1;\n"
+                     "  { const char *e = getenv(\"SPINEL_ACC_ALL\"); sp_acc_all = e && *e && *e != '0'; }\n");
     /* an unoptimised build's frames are several times an -O2 one's, so the
        same Ruby depth costs several times the bytes; SPINEL_MAIN_STACK in the
        environment still wins over this */

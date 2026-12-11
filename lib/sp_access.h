@@ -16,8 +16,62 @@ long sp_acc_enter(int site);
 void sp_acc_leave(long *depth);
 extern const char *const sp_acc_sites[];
 extern const int sp_acc_nsites;
+/* N objects became shared at WHERE ("file:line", or "Queue#push"): a
+   Thread.new, a push, or a store into a shared object or a global. Weak:
+   the runtime's does nothing. */
+void sp_acc_share_hook(const char *where, long n);
 
 #ifdef SP_RUNTIME_H   /* (the program, which has the Array types) */
+/* An access to a slot of object o (an instance variable's object, a
+   captured local's cell, a container) is recorded only when o is shared
+   (sp_share, lib/sp_gc.c), or when SPINEL_ACC_ALL=1. */
+static inline int sp_acc_shared(const void *o) {
+#ifdef SP_GC_NONE
+  (void)o; return 1;
+#else
+  return sp_acc_all || (o && ((const sp_gc_hdr *)o - 1)->shared);
+#endif
+}
+static inline void sp_acc_read_if(const void *o, const void *addr, int site) {
+  if (sp_acc_shared(o)) sp_acc_read(addr, site);
+}
+static inline void sp_acc_write_if(const void *o, const void *addr, int site) {
+  if (sp_acc_shared(o)) sp_acc_write(addr, site);
+}
+/* A boxed receiver's Array or Hash, NULL for any other value. */
+static inline void *sp_acc_poly_obj(sp_RbVal v) {
+  return v.tag == SP_TAG_OBJ && (sp_poly_is_array_kind(v.cls_id) || sp_poly_is_hash_kind(v.cls_id)) ? v.v.p : NULL;
+}
+static inline void sp_acc_poly(sp_RbVal v, int write, int site) {
+  void *o = sp_acc_poly_obj(v);
+  if (o && sp_acc_shared(o)) { if (write) sp_acc_write(o, site); else sp_acc_read(o, site); }
+}
+/* Before a store of v into o: v, and what it reaches, is shared when o is. */
+static inline void sp_acc_store_obj(const void *o, const void *v, int site) {
+#ifndef SP_GC_NONE
+  if (o && v && ((const sp_gc_hdr *)o - 1)->shared) {
+    long n = sp_share((void *)v);
+    if (n) sp_acc_share_hook(sp_acc_sites[site], n);
+  }
+#endif
+}
+static inline void sp_acc_store_val(const void *o, sp_RbVal v, int site) {
+#ifndef SP_GC_NONE
+  if (o && ((const sp_gc_hdr *)o - 1)->shared) {
+    long n = sp_share_rbval(v);
+    if (n) sp_acc_share_hook(sp_acc_sites[site], n);
+  }
+#endif
+}
+/* After a store into o, or into a global: what it holds is shared too. */
+static inline void sp_acc_reshare(const void *o, int site) {
+  long n = sp_share_children((void *)o);
+  if (n) sp_acc_share_hook(sp_acc_sites[site], n);
+}
+static inline void sp_acc_reshare_globals(int site) {
+  long n = sp_share_globals();
+  if (n) sp_acc_share_hook(sp_acc_sites[site], n);
+}
 /* The address of element i of an Array, as `[]` and `[]=` find it, or the
    Array itself for an index outside it (an `[]=` there grows the Array)
    and for a kind with no element slots of its own. */

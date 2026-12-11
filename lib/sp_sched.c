@@ -3800,6 +3800,14 @@ static void sp_sig_run_if_pending_fn(void) { sp_sig_run_if_pending(); }
    front of the literal for a String header that is not there */
 static sp_thread *thread_spawn(sp_Fiber *f, sp_RbVal arg, int internal, const char *file, sp_int line);
 sp_thread *sp_Thread_spawn_fiber_at(sp_Fiber *f, sp_RbVal arg, const char *file, sp_int line) {SP_GC_ROOT_RBVAL(arg);SP_GC_ROOT(f);
+  /* --instrument=access: what the new thread is handed, and what the
+     program's globals reach, is shared from now on (sp_share) */
+  if (sp_acc_sharing) {
+    long n = sp_share(f->user_data) + sp_share_rbval(arg) + sp_share_globals();
+    char where[256];
+    snprintf(where, sizeof where, "%s:%lld", file ? file : "?", (long long)line);
+    if (n) sp_acc_share_hook(where, n);
+  }
   sp_thread *t = thread_spawn(f, arg, 0, file, line);
   SP_GC_ROOT(t);
   sp_sched_point();
@@ -6001,14 +6009,17 @@ static int sp_queue_push_impl(sp_queue *q, sp_RbVal v, int non_block,
 }
 
 void sp_Queue_push(sp_queue *q, sp_RbVal v) {
+  if (sp_acc_sharing) { long n = sp_share_rbval(v); if (n) sp_acc_share_hook("Queue#push", n); }
   (void)sp_queue_push_impl(q, v, 0, 0, 0.0);
 }
 
 void sp_Queue_push_nb(sp_queue *q, sp_RbVal v) {
+  if (sp_acc_sharing) { long n = sp_share_rbval(v); if (n) sp_acc_share_hook("Queue#push", n); }
   (void)sp_queue_push_impl(q, v, 1, 0, 0.0);
 }
 
 sp_bool sp_Queue_push_timeout(sp_queue *q, sp_RbVal v, double seconds) {
+  if (sp_acc_sharing) { long n = sp_share_rbval(v); if (n) sp_acc_share_hook("Queue#push", n); }
   return sp_queue_push_impl(q, v, 0, 1, seconds);
 }
 

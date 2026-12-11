@@ -1,12 +1,8 @@
-shared.rb:8 reads 0 writes 1
+shared 8 at shared.rb:16
 shared.rb:9 reads 1 writes 1
 shared.rb:10 reads 1 writes 0
 shared.rb:4 reads 0 writes 1
 shared.rb:6 reads 0 writes 1
-shared.rb:12 reads 0 writes 1
-shared.rb:13 reads 0 writes 1
-shared.rb:14 reads 0 writes 1
-shared.rb:15 reads 0 writes 1
 shared.rb:17 reads 1 writes 1
 shared.rb:18 reads 1 writes 1
 shared.rb:20 reads 2 writes 1

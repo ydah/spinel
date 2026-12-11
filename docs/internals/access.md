@@ -47,5 +47,28 @@ accesses is a race. Calls whose receiver is not a variable or a constant,
 Struct members, and the elements of a Hash (one address per Hash) are not
 instrumented one by one.
 
+## Sharing (the `shared` bit)
+
+An object no other thread can reach cannot race, so its accesses are not
+recorded. `sp_gc_hdr` has a `shared` bit (in the padding before `recycle`;
+the header keeps its size). `sp_share` (`lib/sp_gc.c`) sets it on an object
+and on all it reaches, through the scan functions the collector marks with,
+and stops at an object already shared. An object becomes shared:
+
+- at `Thread.new`: its argument, the values its block captures, and what
+  the globals, class variables and constants reach;
+- at `Queue#push`: the value;
+- after a store into a shared object (`@x = v`, `a << v`, `a[i] = v`, a
+  captured local's cell) or into a global or a class variable: what the
+  slot holds. A store in a statement only: one inside an expression is
+  shared at the next `Thread.new` or push.
+
+The generated code checks the bit of the object that holds the slot
+(`sp_acc_shared`): an instance variable's object, a cell, or a call's
+receiver. Globals and class variables are always recorded.
+`SPINEL_ACC_ALL=1` records every access, to measure what sharing saves.
+`sp_acc_share_hook(where, n)` (weak) tells a tool how many objects became
+shared and where.
+
 `tools/access_count.c` is a demo tool: it counts the accesses of each site
-(`make instrument-access-test`).
+and the objects shared at each place (`make instrument-access-test`).

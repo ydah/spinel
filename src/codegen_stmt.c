@@ -14942,6 +14942,29 @@ static int acc_str_handle(Compiler *c, int r, Buf *out) {
   return out->p != NULL;
 }
 
+/* --instrument=access: a store of argument v into owner, appended to *out:
+   v is shared before it, when owner is (sp_acc_store_obj). Only for an
+   argument emitted twice without harm, and a value that may hold objects. */
+static void acc_store_arg(Compiler *c, Buf *out, const char *owner, int v, int site, int poly_owner) {
+  if (v < 0 || !subtree_is_pure_read(c, v)) return;
+  TyKind vt = repr_of(c, v).as_ty;
+  const char *fn = vt == TY_POLY ? "sp_acc_store_val" :
+                   ty_is_array(vt) || ty_is_hash(vt) || (ty_is_object(vt) && !comp_ty_value_obj(c, vt)) ? "sp_acc_store_obj" : NULL;
+  if (!fn) return;
+  Buf vb; memset(&vb, 0, sizeof vb);
+  g_opt_instrument_access = 0; emit_expr(c, v, &vb); g_opt_instrument_access = 1;
+  if (poly_owner) buf_printf(out, ", %s(sp_acc_poly_obj(%s), (%s)%s, %d)", fn, owner, vb.p, vt == TY_POLY ? "" : "", site);
+  else buf_printf(out, ", %s((%s), (%s), %d)", fn, owner, vb.p, site);
+  free(vb.p);
+}
+/* The calls that answer their receiver, so a statement of one can end
+   with the receiver again after the store (acc_call_text's *store). */
+static int acc_returns_recv(const char *name) {
+  static const char *const names[] = { "<<", "push", "append", "unshift", "prepend", "insert", "concat", NULL };
+  for (int i = 0; names[i]; i++) if (sp_streq(name, names[i])) return 1;
+  return 0;
+}
+
 /* A call's accesses, as one comma expression in *out (no semicolon):
    - a builtin on an Array or a Hash a variable names: the container, written
      when the call may change it (BOPF_WRITES_RECV). An Array's `[]`, `at`
@@ -14951,8 +14974,13 @@ static int acc_str_handle(Compiler *c, int r, Buf *out) {
    - the same on a String held in a handle;
    - an attr_reader's or attr_writer's field, or both for `obj.x += v`.
    0 for any other call, and for one whose receiver has a side effect (it
-   is emitted twice). With out NULL, only whether it has any. */
-int acc_call_text(Compiler *c, int id, Buf *out) {
+   is emitted twice). With out NULL, only whether it has any. The accesses
+   are recorded only when the receiver is shared (sp_acc_shared). A store
+   into a shared receiver shares the value first (acc_store_arg); a
+   statement of a call that answers its receiver, or of `obj.x op= v`, also
+   gets in *store, if given, an expression for after it that shares what
+   the receiver holds and has the statement's value (sp_acc_reshare). */
+int acc_call_text(Compiler *c, int id, Buf *out, Buf *store) {
   const NodeTable *nt = c->nt;
   if (!g_opt_instrument_access || id == g_acc_done) return 0;
   NodeKind k = nt_kind(nt, id);
@@ -14988,8 +15016,15 @@ int acc_call_text(Compiler *c, int id, Buf *out) {
     emit_expr(c, r, &rb);
     g_opt_instrument_access = 1;
     const char *f = iv_c(ivn + 1);
+    buf_printf(out, "(sp_acc_shared(%s) ? (", rb.p);
     if (write == 2) buf_printf(out, "sp_acc_read((const void *)&((%s)->iv_%s), %d), ", rb.p, f, site);
-    buf_printf(out, "%s((const void *)&((%s)->iv_%s), %d)", write ? "sp_acc_write" : "sp_acc_read", rb.p, f, site);
+    buf_printf(out, "%s((const void *)&((%s)->iv_%s), %d)) : (void)0)", write ? "sp_acc_write" : "sp_acc_read", rb.p, f, site);
+    if (write == 2 && store) buf_printf(store, "(sp_acc_reshare((%s), %d), ((%s)->iv_%s))", rb.p, site, rb.p, f);
+    if (write == 1) {
+      int wn = nt_ref(nt, id, "arguments"), wc = 0;
+      const int *wv = wn >= 0 ? nt_arr(nt, wn, "arguments", &wc) : NULL;
+      if (wv && wc == 1) acc_store_arg(c, out, rb.p, wv[0], site, 0);
+    }
     free(rb.p);
     return 1;
   }
@@ -15000,6 +15035,21 @@ int acc_call_text(Compiler *c, int id, Buf *out) {
   const BuiltinOp *op = ty_is_array(t) ? bop_find(BOP_ANY_ARRAY, name, argc, blk) :
                         ty_is_hash(t) ? bop_find(BOP_ANY_HASH, name, argc, blk) :
                         t == TY_STRING ? bop_find(TY_STRING, name, argc, blk) : NULL;
+  /* a boxed receiver: the Array or Hash it holds, by the name's row in
+     either (sp_acc_poly) */
+  if (!op && t == TY_POLY) {
+    const BuiltinOp *ao = bop_find(BOP_ANY_ARRAY, name, argc, blk), *ho = bop_find(BOP_ANY_HASH, name, argc, blk);
+    if (!ao && !ho) return 0;
+    if (!out) return 1;
+    int pw = ((ao ? ao->flags : 0) | (ho ? ho->flags : 0)) & BOPF_WRITES_RECV ? 1 : 0;
+    Buf rb; memset(&rb, 0, sizeof rb);
+    g_opt_instrument_access = 0; emit_expr(c, r, &rb); g_opt_instrument_access = 1;
+    buf_printf(out, "sp_acc_poly((%s), %d, %d)", rb.p, pw, acc_site(c, id));
+    if (pw && av) for (int k = 0; k < argc; k++) acc_store_arg(c, out, rb.p, av[k], acc_site(c, id), 1);
+    if (pw && store && acc_returns_recv(name)) buf_printf(store, "(sp_acc_reshare(sp_acc_poly_obj(%s), %d), (%s))", rb.p, acc_site(c, id), rb.p);
+    free(rb.p);
+    return 1;
+  }
   if (!op) return 0;
   int write = (op->flags & BOPF_WRITES_RECV) != 0;
   if (t == TY_STRING) { Buf hb; memset(&hb, 0, sizeof hb); int ok = acc_str_handle(c, r, &hb); free(hb.p); if (!ok) return 0; }
@@ -15012,6 +15062,7 @@ int acc_call_text(Compiler *c, int id, Buf *out) {
              ((argc == 1 && (sp_streq(name, "[]") || sp_streq(name, "at"))) ||
               (argc == 2 && sp_streq(name, "[]="))) &&
              repr_of(c, av[0]).as_ty == TY_INT && subtree_is_pure_read(c, av[0]);
+  buf_printf(out, "(sp_acc_shared(%s) ? (", rb.p);
   if (elem) {
     Buf ib; memset(&ib, 0, sizeof ib);
     g_opt_instrument_access = 0;
@@ -15025,6 +15076,11 @@ int acc_call_text(Compiler *c, int id, Buf *out) {
   else if (!write && ty_is_hash(t) && sp_streq(name, "[]"))
     buf_printf(out, "(sp_acc_hash_dproc(%s) ? sp_acc_write : sp_acc_read)((const void *)(%s), %d)", rb.p, rb.p, site);
   else buf_printf(out, "%s((const void *)(%s), %d)", write ? "sp_acc_write" : "sp_acc_read", rb.p, site);
+  buf_puts(out, ") : (void)0)");
+  if (write && t != TY_STRING && av) {
+    for (int k = 0; k < argc; k++) acc_store_arg(c, out, rb.p, av[k], site, 0);
+    if (store && acc_returns_recv(name)) buf_printf(store, "(sp_acc_reshare((%s), %d), (%s))", rb.p, site, rb.p);
+  }
   free(rb.p);
   return 1;
 }
@@ -21605,6 +21661,44 @@ int acc_static_ref(Compiler *c, int id, Buf *ref) {
    slot), 1 for a plain write, 2 for `||=` or `&&=` (a read, and a write
    only if the slot changed), 3 for an operator write (a read, then a
    write). */
+/* The object a slot (acc_var_ref's text) lies in, for its shared bit
+   (sp_acc_shared): an instance variable's object, or a captured local's
+   cell. 0 for a global, a class variable or a class-level slot, which are
+   always recorded. */
+int acc_owner(const char *ref, Buf *out) {
+  const char *iv = NULL;
+  for (const char *p = strstr(ref, "->iv_"); p; p = strstr(p + 1, "->iv_")) iv = p;
+  if (iv) { buf_printf(out, "%.*s", (int)(iv - ref), ref); return 1; }
+  size_t n = strlen(ref);
+  if (n > 3 && !strncmp(ref, "(*", 2) && ref[n - 1] == ')') { buf_printf(out, "%.*s", (int)n - 3, ref + 2); return 1; }
+  return 0;
+}
+/* A read or a write of slot ref, recorded when its object is shared. */
+void acc_slot_call(Buf *b, int write, const char *ref, int site) {
+  Buf o; memset(&o, 0, sizeof o);
+  if (acc_owner(ref, &o)) buf_printf(b, "sp_acc_%s_if((%s), (const void *)&(%s), %d)", write ? "write" : "read", o.p, ref, site);
+  else buf_printf(b, "sp_acc_%s((const void *)&(%s), %d)", write ? "write" : "read", ref, site);
+  free(o.p);
+}
+/* After a store of a pointer or a boxed value into slot ref: what it holds
+   is shared too, when its object is (or always, for a global). An
+   expression whose value is the slot's, so a statement's value stays. */
+void acc_slot_reshare(Buf *b, const char *ref, int site) {
+  Buf o; memset(&o, 0, sizeof o);
+  buf_printf(b, "((__builtin_classify_type(%s) == 5 || __builtin_classify_type(%s) == 12) ? ", ref, ref);
+  if (acc_owner(ref, &o)) buf_printf(b, "sp_acc_reshare((%s), %d)", o.p, site);
+  else buf_printf(b, "sp_acc_reshare_globals(%d)", site);
+  buf_printf(b, " : (void)0, (%s))", ref);
+  free(o.p);
+}
+/* Is instance variable node id a field of a value-type class? Such an
+   object is immutable and passed by value: none of its accesses can race,
+   and it has no GC header for a shared bit. */
+int acc_value_ivar(Compiler *c, int id) {
+  HolderRef h;
+  return holder_of_node_slot(c, id, &h) && !h.cls_slot && h.cid >= 0 && h.cid < c->nclasses &&
+         c->classes[h.cid].is_value_type;
+}
 int acc_var_ref(Compiler *c, int id, Buf *ref) {
   NodeKind k = nt_kind(c->nt, id);
   int kind;
@@ -21630,6 +21724,7 @@ int acc_var_ref(Compiler *c, int id, Buf *ref) {
   if (k != NK_InstanceVariableWriteNode && k != NK_InstanceVariableOrWriteNode &&
       k != NK_InstanceVariableAndWriteNode && k != NK_InstanceVariableOperatorWriteNode)
     return acc_static_ref(c, id, ref) ? kind : 0;
+  if (acc_value_ivar(c, id)) return 0;
   HolderRef h;
   if (!holder_of_node_slot(c, id, &h)) {
     if (g_self) buf_printf(ref, "%s%siv_%s", g_self, g_self_deref, iv_c(nm + 1));
@@ -21657,18 +21752,19 @@ void emit_stmt_inner(Compiler *c, int id, Buf *b, int indent) {
   int aseq = ak == 2 ? ++acc_seq : 0;
   if (ak == 2) {
     emit_indent(b, indent);
-    buf_printf(b, "char _acc_o%d[sizeof(%s)]; sp_acc_read((const void *)&(%s), %d); "
-                  "memcpy(_acc_o%d, &(%s), sizeof _acc_o%d);\n",
-               aseq, aref.p, aref.p, acc_site(c, id), aseq, aref.p, aseq);
+    buf_printf(b, "char _acc_o%d[sizeof(%s)]; ", aseq, aref.p);
+    acc_slot_call(b, 0, aref.p, acc_site(c, id));
+    buf_printf(b, "; memcpy(_acc_o%d, &(%s), sizeof _acc_o%d);\n", aseq, aref.p, aseq);
   }
   else if (ak) {
     int asite = acc_site(c, id);
     emit_indent(b, indent);
-    if (ak == 3) buf_printf(b, "sp_acc_read((const void *)&(%s), %d); ", aref.p, asite);
-    buf_printf(b, "sp_acc_write((const void *)&(%s), %d);\n", aref.p, asite);
+    if (ak == 3) { acc_slot_call(b, 0, aref.p, asite); buf_puts(b, "; "); }
+    acc_slot_call(b, 1, aref.p, asite);
+    buf_puts(b, ";\n");
   }
-  Buf acall; memset(&acall, 0, sizeof acall);
-  int acc_c = acc_call_text(c, id, &acall);
+  Buf acall, astore; memset(&acall, 0, sizeof acall); memset(&astore, 0, sizeof astore);
+  int acc_c = acc_call_text(c, id, &acall, &astore);
   int acc_sv = g_acc_done;
   if (ak) g_acc_done = id;
   if (acc_c) {
@@ -21682,9 +21778,14 @@ void emit_stmt_inner(Compiler *c, int id, Buf *b, int indent) {
   emit_ivar_write_marks(c, id, b, indent);
   if (ak == 2) {
     emit_indent(b, indent);
-    buf_printf(b, "if (memcmp(_acc_o%d, &(%s), sizeof _acc_o%d)) sp_acc_write((const void *)&(%s), %d);\n",
-               aseq, aref.p, aseq, aref.p, acc_site(c, id));
+    buf_printf(b, "if (memcmp(_acc_o%d, &(%s), sizeof _acc_o%d)) ", aseq, aref.p, aseq);
+    acc_slot_call(b, 1, aref.p, acc_site(c, id));
+    buf_puts(b, ";\n");
   }
+  /* (last: a statement whose value is taken keeps it) */
+  if (ak && acc_sv != id) { emit_indent(b, indent); acc_slot_reshare(b, aref.p, acc_site(c, id)); buf_puts(b, ";\n"); }
+  if (astore.p) { emit_indent(b, indent); buf_printf(b, "%s;\n", astore.p); }
+  free(astore.p);
   free(aref.p);
 }
 static void emit_stmt_node(Compiler *c, int id, Buf *b, int indent) {

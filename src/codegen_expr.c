@@ -2102,10 +2102,14 @@ void emit_expr(Compiler *c, int id, Buf *b) {
       emit_expr(c, id, &eb);
       g_acc_done = sv;
       int site = acc_site(c, id);
-      buf_printf(b, "({ char _acc_o[sizeof(%s)]; sp_acc_read((const void *)&(%s), %d); "
-                    "memcpy(_acc_o, &(%s), sizeof _acc_o); __auto_type _acc_v = (%s); "
-                    "if (memcmp(_acc_o, &(%s), sizeof _acc_o)) sp_acc_write((const void *)&(%s), %d); _acc_v; })",
-                 aref.p, aref.p, site, aref.p, eb.p ? eb.p : "", aref.p, aref.p, site);
+      buf_printf(b, "({ char _acc_o[sizeof(%s)]; ", aref.p);
+      acc_slot_call(b, 0, aref.p, site);
+      buf_printf(b, "; memcpy(_acc_o, &(%s), sizeof _acc_o); __auto_type _acc_v = (%s); "
+                    "if (memcmp(_acc_o, &(%s), sizeof _acc_o)) { ", aref.p, eb.p ? eb.p : "", aref.p);
+      acc_slot_call(b, 1, aref.p, site);
+      buf_puts(b, "; ");
+      acc_slot_reshare(b, aref.p, site);
+      buf_puts(b, "; } _acc_v; })");
       free(eb.p); free(aref.p);
       return;
     }
@@ -2113,13 +2117,13 @@ void emit_expr(Compiler *c, int id, Buf *b) {
   }
   /* --instrument=access: the call's access to its receiver, then the call */
   { Buf ab; memset(&ab, 0, sizeof ab);
-    if (acc_call_text(c, id, NULL)) {
+    if (acc_call_text(c, id, NULL, NULL)) {
       /* the call first: it takes the emission state its caller set */
       Buf cb; memset(&cb, 0, sizeof cb);
       int sv = g_acc_done; g_acc_done = id;
       emit_expr(c, id, &cb);
       g_acc_done = sv;
-      acc_call_text(c, id, &ab);
+      acc_call_text(c, id, &ab, NULL);
       /* a call that only raises (an error arm) keeps its shape: its
          readers know it by its first characters, and it touches nothing */
       if (cb.p && !strncmp(cb.p, "({ sp_raise", 11)) buf_puts(b, cb.p);
@@ -2534,7 +2538,7 @@ static int emit_local_ivar_write_expr(Compiler *c, int id, Buf *b, const NodeTab
     if (slv && repr_of_slot(c, slv).handle) {
       /* Borrow the current contents for a byte consumer. The handle
          remains in the local slot, and a nullable slot reads as NULL. */
-      if (acc) buf_printf(b, "(sp_acc_read((const void *)&(%s), %d), ", acr.p, acc_site(c, id));
+      if (acc) { buf_puts(b, "("); acc_slot_call(b, 0, acr.p, acc_site(c, id)); buf_puts(b, ", "); }
       buf_puts(b, "sp_strbuf_read(");
       emit_local_ref(c, id, lrn, b);
       buf_puts(b, ")");
@@ -2547,8 +2551,10 @@ static int emit_local_ivar_write_expr(Compiler *c, int id, Buf *b, const NodeTab
       emit_local_read_face(c, id, lrn, slv, &fb);
       int site = acc_site(c, id);
       /* the slot itself stays an lvalue */
-      if (fb.p && !strcmp(fb.p, acr.p)) buf_printf(b, "(*(sp_acc_read((const void *)&(%s), %d), &(%s)))", acr.p, site, acr.p);
-      else buf_printf(b, "(sp_acc_read((const void *)&(%s), %d), %s)", acr.p, site, fb.p ? fb.p : "");
+      buf_puts(b, fb.p && !strcmp(fb.p, acr.p) ? "(*(" : "(");
+      acc_slot_call(b, 0, acr.p, site);
+      if (fb.p && !strcmp(fb.p, acr.p)) buf_printf(b, ", &(%s)))", acr.p);
+      else buf_printf(b, ", %s)", fb.p ? fb.p : "");
       free(fb.p); free(acr.p);
       return 1;
     }
@@ -3161,9 +3167,11 @@ static int emit_ivar_cvar_gvar_expr(Compiler *c, int id, Buf *b, const NodeTable
     else {
       /* --instrument=access: the read of the slot, then the slot, still an
          lvalue */
-      if (g_opt_instrument_access && ref.p) {
+      if (g_opt_instrument_access && ref.p && !acc_value_ivar(c, id)) {
         Buf w; memset(&w, 0, sizeof w);
-        buf_printf(&w, "(*(sp_acc_read((const void *)&(%s), %d), &(%s)))", ref.p, acc_site(c, id), ref.p);
+        buf_puts(&w, "(*(");
+        acc_slot_call(&w, 0, ref.p, acc_site(c, id));
+        buf_printf(&w, ", &(%s)))", ref.p);
         free(ref.p);
         ref = w;
       }

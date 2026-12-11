@@ -1,4 +1,5 @@
-# Instance variable reads and writes, plain, operator, ||= and in value position.
+# Instance variable reads and writes, plain, operator, ||= and in value
+# position, of an object a thread has seen (sp_share).
 class Point
   def initialize(x)
     @x = x
@@ -19,6 +20,7 @@ class Point
 end
 
 pt = Point.new(1)
+Thread.new { pt }.join   # shared from here on: only these accesses count
 3.times { pt.move(2) }
 puts pt.label
 puts pt.label

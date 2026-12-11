@@ -1,5 +1,4 @@
-containers.rb:4 reads 0 writes 1
-containers.rb:5 reads 0 writes 1
+shared 5 at containers.rb:6
 containers.rb:7 reads 3 writes 3
 containers.rb:8 reads 4 writes 1
 containers.rb:11 reads 2 writes 0

@@ -559,6 +559,21 @@ void sp_gc_mark(void *obj);
 /* an element of a String container (sp_strelem): nil marks nothing */
 static inline void sp_strelem_mark(sp_strelem e) { if (e) sp_gc_mark((void *)e); }
 void sp_gc_mark_all(void);
+/* --instrument=access: mark obj, or v, and all they reach shared; answer
+   how many objects became shared (sp_gc.c) */
+extern int sp_acc_sharing, sp_acc_all;
+void sp_acc_share_hook(const char *where, long n);
+#ifdef SP_GC_NONE
+static inline long sp_share(void *obj) { (void)obj; return 0; }
+static inline long sp_share_rbval(sp_RbVal v) { (void)v; return 0; }
+static inline long sp_share_globals(void) { return 0; }
+static inline long sp_share_children(void *obj) { (void)obj; return 0; }
+#else
+long sp_share(void *obj);
+long sp_share_rbval(sp_RbVal v);
+long sp_share_globals(void);
+long sp_share_children(void *obj);
+#endif
 void sp_gc_mark_drain(void);
 extern int sp_gc_minor;
 extern int sp_gc_young_probe_on, sp_gc_young_probe_hit;

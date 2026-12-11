@@ -262,7 +262,12 @@ typedef struct sp_gc_hdr { struct sp_gc_hdr *next; void (*finalize)(void *); voi
       next minor frees it, instead of being promoted to sit in the old
       generation until a full cycle -- promoted garbage was a third of an
       interpreter's heap and a third of its wall. */
-   unsigned old : 1; unsigned dirty : 1; unsigned aged : 1; void (*recycle)(struct sp_gc_hdr *); } sp_gc_hdr;
+   unsigned old : 1; unsigned dirty : 1; unsigned aged : 1;
+   /* `shared` says another thread may reach the object (sp_share, lib/sp_gc.c):
+      --instrument=access records only its accesses. A word of its own, in
+      the padding before `recycle`: the flags word above is the collector's. */
+   unsigned shared : 1;
+   void (*recycle)(struct sp_gc_hdr *); } sp_gc_hdr;
 /* Byte length and the encoding and ASCII hints fit in two 32-bit words.
    The last word caches the FNV hash or carries a retired payload's GC
    stamp. Mutation clears the cached hash. */
