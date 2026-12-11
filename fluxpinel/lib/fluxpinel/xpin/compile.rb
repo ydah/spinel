@@ -1,6 +1,6 @@
 # compile.rb -- xpin compile: one binary from a Ruby file.
 #
-#   xpin compile FILE [-o OUT]
+#   xpin compile [--with-irb] FILE [-o OUT]
 #
 # spinel compiles FILE first. A program that spinel compiles is a binary
 # of spinel alone, and the command adds nothing to it. When spinel refuses
@@ -8,13 +8,21 @@
 # interpreter with the files of the program inside, and the interpreter
 # runs all of the program. The command needs no spin.toml.
 #
+# --with-irb puts IRB in the binary with the interpreter (irb_libs.rb).
+# The binary runs the program as it does with no IRB. With --irb as its
+# first argument, it loads the program and opens IRB, as `irb -r
+# ./FILE.rb` does. The option takes a program that spinel refuses: a
+# program that spinel compiles has no interpreter for IRB, and the command
+# fails for it.
+#
 # The steps of the binary with the interpreter:
 #
 #   1. spinel names each file that the program requires
 #      (--dump-load-graph).
 #   2. tools/embed_gen.rb of the kit writes the table of the files in the
 #      binary: the Ruby files of the libraries, and the files of the
-#      program under /@fluxpinel/app.
+#      program under /@fluxpinel/app. With --with-irb, the libraries of
+#      IRB are in the table too.
 #   3. the C compiler makes the binary from the source of Fluxpinel, with
 #      the table (FX_EMBED) and the main file of the program (FX_PROGRAM).
 #
@@ -30,10 +38,8 @@ require "tmpdir"
 module Fluxpinel
   module Xpin
     class Compile
-      USAGE = "compile FILE [-o OUT]"
-      # the name of the program in the binary: /@fluxpinel/app/...
-      APP = "app"
-      EMBED_ROOT = "/@fluxpinel"
+      USAGE = "compile [--with-irb] FILE [-o OUT]"
+      WITH_IRB = "--with-irb"
       # A line of spinel about a place of the program: `spinel: FILE:LINE:
       # TEXT` on its stderr (docs/limitations.md of spinel). FILE can have
       # a colon. Such a line is a place that spinel refuses, with two
@@ -52,20 +58,32 @@ module Fluxpinel
       end
 
       def run(args)
-        file, out = arguments(args)
+        file, out, irb = arguments(args)
         raise Failure, "#{file} is not a file" unless File.file?(at(file))
         out ||= File.basename(file, ".rb")
         # spinel and the link write the binary over a file of that name
         if File.identical?(at(out), at(file))
           raise Failure, "#{out} is the Ruby file itself: give the binary another name with -o"
         end
+        # the libraries of IRB, before the work of spinel: a kit with no
+        # library fails at once
+        libs = irb ? IrbLibs.new(@kit) : nil
         Dir.mktmpdir("xpin-compile") do |work|
           @work = work
           @log = File.join(work, "build.log")
-          return 0 if native(file, out)
+          if libs
+            # the binary of spinel alone is not the result: it stays in
+            # the directory of the work
+            if native(file, File.join(work, "native"), show: false)
+              raise Failure, "spinel compiles #{file} with no interpreter, and IRB needs the interpreter: " \
+                             "#{WITH_IRB} takes a program that spinel refuses"
+            end
+          elsif native(file, out)
+            return 0
+          end
           start = now
-          with_interpreter(file, out)
-          say "built #{out} with the interpreter in #{format('%.1f s', now - start)}"
+          with_interpreter(file, out, libs)
+          say "built #{out} with the interpreter#{' and IRB' if libs} in #{format('%.1f s', now - start)}"
         end
         0
       end
@@ -89,10 +107,11 @@ module Fluxpinel
           raise Failure, "-o needs the name of the binary (#{@prog} #{USAGE})" if out.nil?
           rest.slice!(i, 2)
         end
+        irb = !rest.delete(WITH_IRB).nil?
         option = rest.find { |a| a.start_with?("-") }
         raise Failure, "compile has no option #{option} (#{@prog} #{USAGE})" if option
         raise Failure, "compile takes one file (#{@prog} #{USAGE})" unless rest.size == 1
-        [rest.first, out]
+        [rest.first, out, irb]
       end
 
       # spinel alone. true when it made the binary. When it refuses a
@@ -100,13 +119,15 @@ module Fluxpinel
       # the interpreter. Any other failure (a syntax error, a failure of
       # the C compiler) is the failure of the command, with the output of
       # spinel. A syntax error is a failure with the interpreter too, so
-      # one such place is enough for the failure.
-      def native(file, out)
+      # one such place is enough for the failure. With show false, the
+      # lines of a compile that works stay out: they name a binary that
+      # is not the result.
+      def native(file, out, show: true)
         text = File.join(@work, "spinel.out")
         ok = system("cd #{@root.shellescape} && #{[@kit.spinel, file, '-o', out].shelljoin} > #{text.shellescape} 2>&1")
         lines = File.readlines(text, chomp: true)
         if ok
-          lines.each { |l| $stderr.puts l }
+          lines.each { |l| $stderr.puts l } if show
           return true
         end
         places = lines.filter_map { |l| l.match(PLACE)&.captures }.reject { |_, why| why.start_with?(WARNING) }
@@ -121,15 +142,15 @@ module Fluxpinel
         false
       end
 
-      def with_interpreter(file, out)
+      # libs: the libraries of IRB for the binary (IrbLibs), or nil. Their
+      # files follow the files of the program, after --file of the tool.
+      def with_interpreter(file, out, libs)
         File.write(@log, "")
-        main = File.realpath(at(file))
-        files = sources(file, main)
-        base = base_of(files)
-        pairs = files.flat_map { |f| ["#{APP}/#{f.delete_prefix(base)}", f] }
-        tool("embed_gen.rb", "packages=#{@kit.packages}", "builtins=#{@kit.builtins}", "lib=#{@kit.lib}",
-             "--file", *pairs, to: "embed.inc")
-        fresh(out) { |path| link("#{EMBED_ROOT}/#{APP}/#{main.delete_prefix(base)}", file, path) }
+        graph = File.join(@work, "load.graph")
+        sh([@kit.spinel, file, "--dump-load-graph"].shelljoin + " > #{graph.shellescape}")
+        program = Program.new(@kit, File.realpath(at(file)), File.read(graph))
+        tool("embed_gen.rb", *program.table, *libs&.pairs, to: "embed.inc")
+        fresh(out) { |path| link(program, file, path, libs) }
       end
 
       # Gives a path for the link, and then gives the binary its name in
@@ -148,49 +169,18 @@ module Fluxpinel
         raise Failure, "cannot write the binary #{out}: #{e.message.sub(/ @ .*\z/m, '')}"
       end
 
-      # The files of the program, as real paths: the main file and each
-      # file that it requires, as spinel resolves the requires
-      # (--dump-load-graph: a line `file N PATH` for each one). The list is
-      # from the requires alone, so a file that only an `eval` uses is in
-      # it. A library of spinel is not a file of the program: the binary
-      # has the Ruby files of the libraries on its own.
-      def sources(file, main)
-        graph = File.join(@work, "load.graph")
-        sh([@kit.spinel, file, "--dump-load-graph"].shelljoin + " > #{graph.shellescape}")
-        libraries = [@kit.packages, @kit.builtins, @kit.lib, @kit.kernel]
-                    .select { |d| File.directory?(d) }.map { |d| File.realpath(d) + "/" }
-        found = File.readlines(graph, chomp: true).filter_map { |l| l[/\Afile \d+ (.+)\z/, 1] }
-                    .select { |f| File.file?(f) }.map { |f| File.realpath(f) }
-        ([main] + found.reject { |f| libraries.any? { |d| f.start_with?(d) } }).uniq.sort
-      end
-
-      # the directory that holds each file, with its last /
-      def base_of(files)
-        dir = File.dirname(files.first)
-        dir = File.dirname(dir) until dir == "/" || files.all? { |f| f.start_with?(dir + "/") }
-        dir == "/" ? dir : dir + "/"
-      end
-
-      # The binary: Fluxpinel with the table of the files. The paths of the
-      # libraries are those of the table, so the binary reads no file of
-      # the kit, and it has no build kit of its own.
-      def link(program, name, binary)
+      # The binary: Fluxpinel with the table of the files of the program
+      # (program.rb). name is the path of the main file as the user gave
+      # it. libs: the libraries of IRB in the table, or nil.
+      def link(program, name, binary, libs)
         env = { "CPATH" => @kit.cpath, "LIBRARY_PATH" => @kit.library_path }.reject { |_, v| v.empty? }
-        dirs = { "FX_PACKAGES_DIR" => "packages", "FX_BUILTINS_DIR" => "builtins", "FX_LIB_DIR" => "lib" }
         line = [
           *env.map { |key, value| "#{key}=#{value.shellescape}" },
-          @kit.cc, "-I#{@work.shellescape}", @kit.cflags,
-          *dirs.flat_map { |macro, dir| ["-U#{macro}", define(macro, "#{EMBED_ROOT}/#{dir}")] },
-          "-UFX_KIT_CONF", "-DFX_EMBED", define("FX_PROGRAM", program), define("FX_PROGRAM_NAME", name),
+          @kit.cc, "-I#{@work.shellescape}", @kit.cflags, *program.defines(name), *libs&.define,
           @kit.flags_of(@kit.off_flags), "-o #{binary.shellescape}", "#{@kit.src.shellescape}/main.c",
           @kit.flags_of(@kit.native_flags), @kit.libs
         ]
         sh(line.reject(&:empty?).join(" "))
-      end
-
-      # -DNAME="text", for the shell
-      def define(name, text)
-        "-D#{name}=#{text.inspect}".shellescape
       end
 
       def now
