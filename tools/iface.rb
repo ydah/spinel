@@ -185,7 +185,7 @@ def split_sig(sig)
   end
   params << cur.strip unless cur.strip.empty?
   params.each do |p|
-    refuse("only required positional parameters cross a unit boundary: " + sig) if p.start_with?("?") || p.start_with?("*") || p.include?(":")
+    refuse("only required positional parameters cross a unit boundary: " + sig) if p.start_with?("?") || p.start_with?("*") || p.match?(/\A\w+\??:\s/)
   end
   [params, m[2].strip]
 end
