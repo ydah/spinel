@@ -3,7 +3,7 @@ name = "kobj"
 version = "0.1.0"
 
 [fluxpinel]
-aot = "lib/aot.rb"
+native_root = "lib/aot.rb"
 jit = "offline"
 on_stale = "interpret"
 notice = "off"

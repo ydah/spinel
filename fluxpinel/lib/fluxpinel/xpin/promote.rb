@@ -7,11 +7,11 @@
 # that the program called N times or more (1000 by default).
 #
 # 1. The files of those methods, the hottest first, are the candidates
-#    for `aot`. A file that spinel refuses (`xpin check FILE`) is left
+#    for `native_root`. A file that spinel refuses (`xpin check FILE`) is left
 #    out, with the places that spinel refuses.
 # 2. An RBS file for each candidate goes to sig/: a parameter or a return
 #    whose kind was always one gets that type, any other gets untyped.
-# 3. The lines `require_relative` that the file of `aot` lacks are shown
+# 3. The lines `require_relative` that the file of `native_root` lacks are shown
 #    as a diff.
 #
 # It writes nothing with no --write: spinel trusts an RBS type and does
@@ -43,8 +43,8 @@ module Fluxpinel
         file = File.join(@root, Profile::FILE)
         raise Failure, "no #{Profile::FILE}: #{@prog} profile makes it" unless File.file?(file)
         settings = Settings.read(File.join(@root, "spin.toml"))
-        aot = settings.aot && File.expand_path(settings.aot, @root)
-        hot = Profile.read(file)["methods"].select { |m| m["calls"] >= min && mine?(m["file"]) && m["file"] != aot }
+        native = settings.native_root && File.expand_path(settings.native_root, @root)
+        hot = Profile.read(file)["methods"].select { |m| m["calls"] >= min && mine?(m["file"]) && m["file"] != native }
         if hot.empty?
           puts "no method of the project has #{min} calls or more in #{Profile::FILE}"
           return 0
@@ -63,7 +63,7 @@ module Fluxpinel
             puts "skip #{rel} (#{calls} calls): spinel cannot compile #{report.refusals.size} place(s)"
             report.refusals.each { |line| puts "  #{line}" }
           else
-            puts "aot: #{rel} (#{calls} calls in #{ms.size} method(s))"
+            puts "native: #{rel} (#{calls} calls in #{ms.size} method(s))"
             chosen << [rel, ms]
           end
         end
@@ -78,7 +78,7 @@ module Fluxpinel
             File.write(File.join(@root, sig), text)
           end
         end
-        requires(settings, aot, chosen.map(&:first), write)
+        requires(settings, native, chosen.map(&:first), write)
         puts "[fluxpinel] of spin.toml needs rbs = \"#{SIG}\" for #{@prog} build to read #{SIG}/" unless settings.rbs
         0
       end
@@ -117,24 +117,24 @@ module Fluxpinel
         file.start_with?(@root + "/") && !file.start_with?(File.join(@root, "build") + "/")
       end
 
-      # the lines of the file of aot for the files, as a diff
-      def requires(settings, aot, files, write)
-        if aot.nil?
-          puts "the project has no aot: aot = \"lib/aot.rb\" in [fluxpinel] of spin.toml, with this file:"
+      # the lines of the file of native_root for the files, as a diff
+      def requires(settings, native, files, write)
+        if native.nil?
+          puts "the project has no native_root: native_root = \"lib/native.rb\" in [fluxpinel] of spin.toml, with this file:"
           files.each { |f| puts "  require_relative #{('../' + f).sub(%r{\A\.\./lib/}, '').sub(/\.rb\z/, '').inspect}" }
           return
         end
-        text = File.read(aot)
-        dir = File.dirname(aot)
+        text = File.read(native)
+        dir = File.dirname(native)
         lines = files.map do |f|
           rel = relative(File.join(@root, f), dir).sub(/\.rb\z/, "")
           "require_relative #{rel.inspect}"
         end.reject { |line| text.include?(line) }
         return if lines.empty?
-        puts "--- #{settings.aot}"
-        puts "+++ #{settings.aot}"
+        puts "--- #{settings.native_root}"
+        puts "+++ #{settings.native_root}"
         lines.each { |line| puts "+#{line}" }
-        File.write(aot, text.end_with?("\n") || text.empty? ? text + lines.join("\n") + "\n" : "#{text}\n#{lines.join("\n")}\n") if write
+        File.write(native, text.end_with?("\n") || text.empty? ? text + lines.join("\n") + "\n" : "#{text}\n#{lines.join("\n")}\n") if write
       end
 
       def relative(path, dir)

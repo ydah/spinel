@@ -215,7 +215,7 @@ module Fluxpinel
         say "built #{["#{OUT}/fluxpinel", *made.map { |name| "#{OUT}/#{BIN}/#{name}" }].join(', ')} in #{seconds(took)}"
         if settings.shared_jit?
           cache = JitCache.new(@prog, @kit, @root)
-          cache.kernel_iface(source, File.join(@work, "kernel.c")) if @kit.iface? && aot
+          cache.kernel_iface(source, File.join(@work, "kernel.c")) if @kit.iface? && native
           cache.compile(JitCache.min) if JitCache.profile?(@root)
         end
       end
@@ -302,7 +302,7 @@ module Fluxpinel
       end
 
       # The kernel with the native variants of the methods of the profile
-      # (jit.rb): a file that requires the file of aot and the unit, or
+      # (jit.rb): a file that requires the file of native_root and the unit, or
       # nil when the unit has no variant. FLUXPINEL_JIT=force takes each
       # method that ran once, for the tests; else a method needs JIT_MIN
       # calls.

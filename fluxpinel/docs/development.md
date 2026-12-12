@@ -6,26 +6,23 @@ of Fluxpinel alone, see the README. For the design, see
 
 ## The spinel checkout
 
-This repository builds against a pinned spinel. `SPINEL_COMMIT` names
-the commit; `make` stops when the checkout of `SPINEL` is at another
-commit (`SPINEL_PIN=0` turns the check off).
+Fluxpinel is the directory `fluxpinel` of the repository of spinel. It
+builds against the spinel of that checkout. Run the commands of this
+document in the directory `fluxpinel`.
 
-- The pin is a commit of the fork ydah/spinel (`SPINEL_URL`): the branch
-  `jit-kernel-iface`, with the units of spinel that layers 2 and 3 of the
-  JIT need. A spinel with no units (the master of matz/spinel,
-  `SPINEL_UPSTREAM_URL`) builds too, with layer 2 static only: the
-  Makefile reads the archive of the unit host and `bin/spinel-iface` off
-  the checkout.
-- `make deps` fetches the pinned commit into `spinel/` and builds it.
-  Git does not track `spinel/`. A git worktree of a spinel clone at that
-  commit works too.
+- `make deps` builds the spinel of the checkout in place.
 - `make` stops when the spinel of the checkout is not built.
+- A change of a file of spinel makes the build of Fluxpinel read spinel
+  again. The change does not need a commit.
 - To build on another spinel checkout, set `SPINEL` in `config.mk`. Git
   does not track `config.mk`.
 
 ```make
 SPINEL = $(HOME)/work/spinel
 ```
+
+The build of spinel and `make gate` of spinel do not read the directory
+`fluxpinel`.
 
 `--irb-port` needs a Reline that runs on a socket. Set `GEM_DIRS_FIRST` in
 `config.mk` to the lib directory of that Reline. Without it, `make test`
@@ -38,27 +35,11 @@ GEM_DIRS_FIRST = $(HOME)/work/ruby/reline/lib
 The runtime API of spinel is internal and changes often. See "When a
 change of spinel breaks a check" below.
 
-## Follow the master of spinel
-
-`make upgrade_spinel` moves the pin to the master of spinel. It stops
-when the spinel checkout has changes. It fetches master, builds spinel,
-writes the new commit to `SPINEL_COMMIT`, and runs `make`, `make test`,
-`make test-host` and `make regress`. It does not commit: run
-`make agree`, then commit `SPINEL_COMMIT` and `tools/oracle_agree.txt`
-in a commit of their own.
-
-`make check-spinel-master` builds the master of spinel in
-`deps/spinel-master` and checks Fluxpinel on it with the pin unmoved
-(`tools/spinel_master.rb`). It appends one line to
-`build/master/report.md`, and bisects a failure to the first bad commit
-of spinel. Run it each night. CI runs the same checks each week (the job
-`spinel-master`, which does not make the run red).
-
-### When a change of spinel breaks the JIT
+## When a change of spinel breaks the JIT
 
 [spinel-workarounds.md](spinel-workarounds.md) lists the problems of
-spinel that the JIT goes around, with a reproducer of each. When the pin
-moves, run the reproducers: a fixed one lets its workaround go.
+spinel that the JIT goes around, with a reproducer of each. When spinel
+changes, run the reproducers: a fixed one lets its workaround go.
 
 | Symptom | Cause | What to do |
 |---|---|---|
@@ -66,7 +47,6 @@ moves, run the reproducers: a fixed one lets its workaround go.
 | `jit_gen` leaves out more methods than before (`build/jit/jit.txt`) | spinel or the C compiler refuses the C of a method. | Read the reason in `jit.txt`. A C error is an issue of spinel: the method and its RBS type are the reproducer. |
 | The JIT-forced run of `make test-jit` fails a test that `make test` passes | A variant does not give the answer of the def: a builtin method of Fluxpinel and the runtime of spinel differ, or a kind is wrong. | Run the test with `FLUXPINEL_JIT=off` on `build/jit/host/fluxpinel`, then compile the variant alone with spinel. Compare with `make oracle`. |
 | The forced run fails with `undefined method 'jit_table'` or no variant runs | spinel changed the table of `--ext-class` (`sp_ext_methods`). | Read `docs/spin.md` of spinel, and change `fx_jit_init` (`src/jit.c`). |
-| `xpin build` with `jit = "static"` fails at the C compiler | The unit passed the check of `-fsyntax-only` and failed in the TU of the host build. | Read `build/xpin/work/jit.rb`; take the method out with a smaller `--min`, and report the program to spinel. |
 
 ## The libraries of IRB
 
@@ -249,16 +229,32 @@ the branch that spinel tests. `tools/optcarrot.rb` then runs
 
 ## The CI job
 
-The workflow `.github/workflows/ci.yml` runs the checks on a push to
-master, on a pull request, each week, and by hand.
+The workflow `.github/workflows/fluxpinel.yml` of spinel runs the checks
+of Fluxpinel. It runs at these times:
 
-- The job `pinned` builds the pinned spinel (cached by `SPINEL_COMMIT`)
-  and Fluxpinel on `ubuntu-latest` and `macos-latest`, and runs
-  `make test`, `make test-jit`, `make test-host` and `make regress`.
-- The job `spinel-master` runs each week and by hand. It builds the
-  master of spinel and runs the same checks with `SPINEL_PIN=0`. Its
-  failure does not make the run red: it tells what the next move of the
-  pin meets.
+- On a push to the master of spinel. A run in progress goes to its end.
+  When more than one push arrives in that time, only the newest of them
+  gets a run.
+- On a pull request to master that changes a file of the directory
+  `fluxpinel` or the workflow file.
+- When a person starts it by hand.
+
+The job does these steps:
+
+- It builds spinel and then Fluxpinel on `ubuntu-latest`.
+- It runs `make test`, `make regress` and `make test-host`. Each check
+  runs when the build passes, so one run shows every check that a change
+  breaks.
+
+A failure on master does not stop a push or a merge. The maintainer of
+Fluxpinel corrects it. The job does not run on a pull request that
+changes none of these files.
+
+A push or a pull request that changes the directory `fluxpinel` alone
+does not start the workflow `ci.yml` of spinel.
+
+When the job fails on master, find the cause in the section "When a
+change of spinel breaks a check".
 
 ## When a change of spinel breaks a check
 
