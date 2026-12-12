@@ -1,5 +1,5 @@
 # The spinel tests that Fluxpinel answers right, for make regress.
-# make agree writes this file. spinel: a6767fcca6f8
+# make agree writes this file. spinel: e26fc20a158b
 absolute_class_reopen_inside_module
 abstract_raise_by_value
 abstract_raise_override_return
@@ -1240,7 +1240,6 @@ boxed_string_block_split_chars
 boxed_string_casecmp_to_str_mutates
 boxed_string_conditional_prepend_load_history
 boxed_string_conditional_reopen
-boxed_string_dead_prepend_load_history
 boxed_string_dump
 boxed_string_index_op_assign
 boxed_string_index_symbol
@@ -1382,7 +1381,6 @@ builtin_numeric_operator_reaches_coerce
 builtin_override_before_object_def
 builtin_path_beside_nested_namesake_write
 builtin_prepended_forward_defaults
-builtin_prepended_forward_drops_keywords
 builtin_prepended_forward_initialize
 builtin_prepended_forward_keywords
 builtin_recv_call_reaches_no_program_method
@@ -3367,6 +3365,7 @@ enumerator_produce_pair
 enumerator_range
 enumerator_result_source
 enumerator_reyield_packed_item
+enumerator_size
 enumerator_symbol_proc_step_arity
 enumerator_to_a
 enumerator_with_index_gc
@@ -5182,8 +5181,10 @@ io_poly_print_puts
 io_poly_read_nonblock
 io_poly_sync_assign
 io_poly_write
+io_popen_block
 io_popen_comment_beside_eval
 io_popen_text_not_a_call
+io_popen_write_block
 io_pread_negative_length
 io_puts_compound_arg
 io_puts_nul_boxed

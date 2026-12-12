@@ -1,5 +1,5 @@
 # The programs of test/reject of spinel that Fluxpinel answers as CRuby does, for
-# make regress. make agree writes this file. spinel: a6767fcca6f8
+# make regress. make agree writes this file. spinel: e26fc20a158b
 alias_rebinds_after_class_body_call
 alias_runtime_name_hook
 alias_runtime_name_hook_folded
