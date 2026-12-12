@@ -2045,6 +2045,20 @@ static int stmt_expr_diverges(const char *p) {
 void emit_member_boxed_text(Compiler *c, ClassInfo *ci, int i, const char *objprefix, const char *expr, Buf *b);
 int text_diverges(const char *txt) {
   const char *p = past_open_parens(txt);
+  /* --instrument=access puts its calls ahead of the expression, as the
+     first operands of a comma: `(sp_acc_..., <expr>)` */
+  while (strncmp(p, "sp_acc_", 7) == 0) {
+    int d = 0;
+    const char *q = p;
+    for (; *q && !(d == 0 && *q == ','); q++) {
+      if (*q == '(') d++;
+      else if (*q == ')' && --d < 0) break;
+    }
+    if (*q != ',') break;
+    p = q + 1;
+    while (*p == ' ') p++;
+    p = past_open_parens(p);
+  }
   /* a statement expression whose first or last statement raises: `({ sp_raise_..` */
   for (int k = 0; k < 8; k++) {
     if (strncmp(p, "void)", 5) == 0) { p = past_open_parens(p + 5); continue; }
