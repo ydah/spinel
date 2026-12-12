@@ -31,8 +31,8 @@ SPINEL_EVENT_TRACE=/dev/stderr ./app   # app built as tools/event_trace_test.sh 
 | `sp_hook_thread_begin(t)` | `run_thread_once` | Before the first instruction of `t` |
 | `sp_hook_thread_end(t)` | `run_thread_once` | After the last instruction of `t`, before the worker switches away |
 | `sp_hook_thread_join(t)` | `sp_Thread_join`, `sp_Thread_join_timeout`, `sp_Thread_value`; `run_thread_once` | The wait returned and `t` is dead; or `t` is dying with an exception it raises in main (`exit`, `abort_on_exception`) |
-| `sp_hook_mutex_lock(m)` | `sp_Mutex_lock` (and so `sp_mutex_relock`), `sp_Mutex_try_lock` | After the Mutex is taken |
-| `sp_hook_mutex_unlock(m)` | `sp_Mutex_unlock`, `sp_sched_block_wl`, `sp_sched_block_timeout`, the two ConditionVariable timeout paths, `sp_mutex_release_held` | Before the Mutex is released |
+| `sp_hook_mutex_lock(m)` | `sp_Mutex_lock` (and so `sp_mutex_relock`), `sp_Mutex_try_lock`; `sp_fin_run_pending` with the finalizer lock | After the Mutex is taken; after the thread becomes the one running finalizers |
+| `sp_hook_mutex_unlock(m)` | `sp_Mutex_unlock`, `sp_sched_block_wl`, `sp_sched_block_timeout`, the two ConditionVariable timeout paths, `sp_mutex_release_held`; `sp_fin_register`, `sp_fin_run_pending` with the finalizer lock | Before the Mutex is released; after a finalizer is registered, before the finalizer runner is given up |
 | `sp_hook_queue_push(q)` | `sp_queue_push_impl` | After the value is in the buffer, under the queue's lock |
 | `sp_hook_queue_pop(q)` | `sp_queue_take` | Before the value is taken, under the queue's lock |
 | `sp_hook_cond_signal(cv)` | `sp_CondVar_signal`, `sp_CondVar_broadcast` | Before the waiters are woken |

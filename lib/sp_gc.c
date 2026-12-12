@@ -18,6 +18,7 @@
 #include "sp_gc.h"
 #include <signal.h>
 #include <unistd.h>
+#include "sp_event.h"
 #include "sp_marshal.h"   /* sp_marshal_vt -- the instance lives here (always linked) */
 void sp_str_lcache_clear(void);   /* lib/sp_alloc.c: this thread's string-length cache */
 /* ---- Globals shared with the generated TU (declared extern in sp_gc.h) ---- */
@@ -1303,6 +1304,7 @@ void sp_fin_run_pending(void) {
   SP_FIN_LOCK();
   if (sp_fin_running || !sp_fin_runner || sp_fin_pn == 0) { SP_FIN_UNLOCK(); return; }
   sp_fin_running = 1;
+  SP_HOOK(sp_hook_mutex_lock(&sp_fin_lock));
   /* in the order the objects were registered, as CRuby runs them; a
      finalizer that frees more (or registers more) lands in the next batch */
   while (sp_fin_pn > 0) {
@@ -1317,6 +1319,7 @@ void sp_fin_run_pending(void) {
     free(batch);
     SP_FIN_LOCK();
   }
+  SP_HOOK(sp_hook_mutex_unlock(&sp_fin_lock));
   sp_fin_running = 0;
   SP_FIN_UNLOCK();
 }
@@ -1367,6 +1370,7 @@ void sp_fin_register(sp_RbVal obj, sp_int idx) {
   sp_fin_tab[sp_fin_n].bits = bits;
   sp_fin_tab[sp_fin_n].idx = idx;
   sp_fin_n++;
+  SP_HOOK(sp_hook_mutex_unlock(&sp_fin_lock));
   SP_FIN_UNLOCK();
 }
 
