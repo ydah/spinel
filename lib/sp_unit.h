@@ -26,6 +26,11 @@ typedef struct sp_unit_rec {
   void *h[SP_UNIT_NHOOKS];   /* the other hooks (lib/sp_unit.c, SP_UNIT_HOOKS) */
   /* NAME_ext_send (--ext-class), or NULL */
   int (*send)(sp_RbVal recv, const char *name, int argc, const sp_RbVal *argv, sp_RbVal *out);
+  /* the superclass of a class of the unit (a subclass of another unit's
+     frozen class asks here), or NULL */
+  sp_Class (*superclass)(sp_Class);
+  /* the unit's exception classes (sp_exc_subclass_ids) */
+  const sp_int *exc_ids, *exc_n;
 } sp_unit_rec;
 
 /* The hooks before a unit's sp_tu_init runs. */
@@ -73,6 +78,9 @@ sp_RbVal sp_unit_exc_text(void *e, int message);
 
 /* ARGV of a program of units (spinel link's main): argv less argv[0] */
 void sp_unit_args(int argc, char **argv);
+
+/* the end of spinel link's main, after the units' top levels */
+void sp_unit_main_end(void);
 
 /* Spinel::Unit.load(path): open the unit at path (NAME.so, libNAME.so),
    check its manifest against self (the loading unit's: the abi) and the

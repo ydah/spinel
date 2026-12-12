@@ -127,11 +127,87 @@ example value of the declared type (`[Item.new("", 0)]`), which the seed
 of a container of objects cannot pin; a seeded return of an imported
 method holds as declared (`Scope.unit_import`).
 
-`unit_check` (codegen) refuses a subclass of another unit's class, a
+A frozen class (`# frozen Item`, `# ivar Item @name String`) has a stub
+whose `initialize` assigns each instance variable a value of its type, so
+the importer lays the class out as the owner does; the body runs as a
+call to the owner's `initialize` (a row of its method table). The stub
+has no `new`, so a subclass allocates its own objects. A method of the
+owner called on a subclass's object finds its thunk in the table of the
+frozen class (`NAME_ext_methods` answers no table for the subclass's id),
+and the owner's `sp_class_superclass` asks the unit that owns an id it
+does not know (`sp_unit_rec.superclass`), so the thunk's class check
+passes. `unit_layout_line` writes the struct of each frozen class into
+the manifest (`Item@layout`), and `spinel link` refuses two layouts.
+
+`unit_check` (codegen) refuses a subclass of another unit's class that is not frozen, a
 method added to one, a transparent method that reads an instance
 variable, and an owner whose methods do not match its interface.
 `unit_ctypes` lists the C types at the boundary for the manifest, which
 `spinel link` (`tools/link.rb`) compares.
+
+## Typed calls and the call plan
+
+An opaque method whose interface slots are all scalars (Integer, Float,
+String, Symbol, bool) or classes of its owner has a typed entry in the
+owner, `OWNER_t_K` (K: the method's index in the interface), with the C
+types of its slots (`emit_unit_typed_entries`). The importer's forwarder
+calls it for an object of the class itself and takes the boxed thunk for
+any other (a subclass). The importer writes `Class#name@typed` with its C
+types in the manifest; `spinel link` refuses a typed call whose C types
+differ from the owner's.
+
+The call plan names an imported method (`CallPlan.imp_use`, the unit's
+index in `g_unit_uses`, and `imp_index`, the method's in its interface).
+`--plan-check` compares each call's plan with the stub it reaches
+(`cplan_check_imports`): a disagreement is a `cplan-conflict`, the rest
+are counted as `cplan-served: import N`.
+
+## Fingerprints
+
+`spinel iface` (`tools/iface.rb`) reads the RBS by its syntax only. Each
+type is normalized: runs of white space become one space and a leading
+`::` is dropped (`norm_sig`). `initialize` becomes the singleton `new`
+answering the class, except in a frozen class. The interface fingerprint
+is the SHA-256 of these lines joined by newlines:
+
+- each class or module, in the order of the file (the order of its ids):
+  `class Item < Base`, with ` inline` for a transparent module and
+  ` frozen` for a frozen class;
+- each instance variable of a frozen class, in order: `ivar Item @name String`;
+- each method, sorted: `Item#price () -> Integer`, `Item.make (Integer) -> Item`,
+  with ` inline` for a transparent one.
+
+Comments, blank lines, `include`, `extend`, `type` and the instance
+variables of a class that is not frozen do not count. The inline
+fingerprint is the SHA-256 of the sources of the transparent items
+(`--src`), in the order of the interface.
+
+## The link
+
+`spinel link` (`tools/link.rb`) writes `APP.units/link-root.rb`, an empty
+root kernel compiled with `--ext-init root_init --unit-root`, and
+`link-main.c`:
+
+```c
+void root_init(void); void sp_unit_args(int argc, char **argv); void sp_unit_main_end(void);
+void geo_init(void); void shop_init(void); void app_init(void);
+int main(int argc, char **argv) {
+  root_init(); sp_unit_args(argc, argv);
+  geo_init(); shop_init(); app_init();   /* the order of the imports */
+  sp_unit_main_end();   /* threads not run yet run here */
+  return 0;
+}
+```
+
+Each `NAME_init` binds the unit's Symbols to the root's, saves the
+runtime's hooks, runs the unit's `sp_tu_init`, joins (`sp_unit_join`)
+and runs the unit's top level. The objects are the root, the driver and
+the units; `libspinel_rt.a` (or the whole unithost runtime with
+`--dynamic`). When a unit uses threads, every object is compiled with
+`-DSP_THREADS` and the `_mt` runtime is linked. Before linking it compares, from the manifests, the
+fingerprints each unit imported with its owner's, the abi strings, the
+class id ranges, the import order (no cycle), and the C types of each
+imported method (`ctypes`, and `@typed` and `@layout` lines exactly).
 
 ## Limits
 

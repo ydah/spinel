@@ -116,12 +116,13 @@ The name is the best one available, in this order:
 2. **The C function** (`sp_Tree_walk.constprop.0.isra.0`, `_sp_main_body`,
    `sp_str_repeat`) from the executable's own symbol table. Methods compile to
    `static` functions, which only that table lists; on Linux the report reads
-   it from `/proc/self/exe`. `--profile` and `-g` builds keep it, and so does
-   the default build -- only an explicitly stripped binary loses it.
+   it from `/proc/self/exe`. Build with `--profile` or `-g` to keep it --
+   default release builds strip local/debug symbols.
 3. **What the dynamic symbol table knows**, else the raw address
-   (`./app(+0x2bc5) [0x5a0a1e7acbc5]`) -- a stripped binary, or a platform
-   other than Linux/ELF. `addr2line -f -e ./app 0x2bc5` on an unstripped copy
-   of the same build still turns that into a name.
+   (`./app(+0x2bc5) [0x5a0a1e7acbc5]`) -- a stripped release binary, or a
+   platform other than Linux/ELF. `addr2line -f -e ./app 0x2bc5` on an
+   unstripped (`--profile` / `-g`) copy of the same build still turns that
+   into a name.
 
 A site names the function the allocation's caller ended up in after C
 inlining, which is not always a method: a method the compiler inlined into
@@ -463,8 +464,13 @@ The cost of a call, 10^8 calls of a method that answers its argument:
 | call | ns per call |
 |---|---|
 | a method of the same unit | 0.23 |
-| a method of another unit (opaque) | 2.3 |
+| a method of another unit (opaque, boxed) | 2.3 |
+| a method of another unit (opaque, typed: `OWNER_t_K`) | 1.3 |
+| the same, linked with `spinel link --lto` | 0.6 |
 | a transparent method of another unit | 0.24 |
 
-An opaque call boxes its argument and answer and calls the owner's
-thunk through a pointer, which the C compiler cannot inline.
+A boxed call boxes its argument and answer and calls the owner's thunk
+through a pointer. A typed call (a method whose slots are scalars or the
+owner's classes, on an object of the class itself) calls the owner's
+`OWNER_t_K` with the C types; without LTO the C compiler cannot inline it.
+(The typed rows were measured on a loaded machine: user time.)
