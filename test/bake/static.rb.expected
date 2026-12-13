@@ -24,3 +24,6 @@ false
 [1, 4, 9, 16, 25]
 ["bb", "aa", "cc"]
 3
+["x", "x"]
+false
+true
