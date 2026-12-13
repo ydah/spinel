@@ -14,5 +14,7 @@ module St
   # spinel: bake
   TWINS = %w[x x].map { |s| s.dup.freeze }.freeze
   # spinel: bake
+  TWIN = %w[x].map { |s| s.dup.freeze }.freeze
+  # spinel: bake
   SAME = ["y".dup.freeze].then { |a| (a + a).freeze }
 end

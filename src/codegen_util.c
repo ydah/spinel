@@ -5457,6 +5457,23 @@ static void fzl_raw_hash_step(uint64_t *h, int *ascii7, const char *raw, size_t 
   *h = hv;
   *ascii7 = a7;
 }
+/* A static frozen String of bytes s, n long, of its own: not the literal of
+   its text (emit_frozen_literal), for a baked String that is another object
+   than the literal. One definition, `name`, laid out as the literal is (the
+   String, then header, marker and bytes); its handle is `(&name.o.s)` */
+void emit_static_string(Buf *b, const char *name, const char *s, size_t n) {
+  Buf e = {0};
+  if (n) emit_c_escaped_n(&e, s, n);
+  uint64_t sh = 14695981039346656037ULL;
+  int ascii7 = 1;
+  fzl_raw_hash_step(&sh, &ascii7, s, n);
+  buf_printf(b, "static struct { sp_StringLiteral o; struct { sp_str_hdr h; unsigned char m; char d[%zu]; } t; } %s = "
+                "{ SP_STRING_LITERAL_INIT(%s.o, %s.t.d, %zu), "
+                "{ { (sp_str_hdr *)((char *)&%s.o.s + 1), %zu%s, %zu, 0x%llxULL }, 0xf1, \"%s\" } };\n",
+             n + 1, name, name, name, n, name, n + 1, ascii7 ? " | SP_STR_SIZE_ASCII7" : "", n,
+             (unsigned long long)(sh ? sh : 1), e.p ? e.p : "");
+  free(e.p);
+}
 void emit_frozen_literal(Buf *b, const char *esc, size_t esc_len, size_t raw_len, uint64_t str_hash, int ascii7) {
   if (!esc) esc = "";
   unsigned h = fzl_hash(esc, esc_len);

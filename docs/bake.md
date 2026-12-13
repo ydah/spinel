@@ -66,9 +66,9 @@ allow = ["ENV:LANG"]
    ways, which the build prints for each constant:
    - `static`: a frozen Array of Integers, of Floats, or of frozen Strings
      in UTF-8 is a static object in the binary. Nothing runs at startup, and
-     its elements lie in read-only memory (docs/internals/bake.md). A
-     static String is the literal of its text, so two equal Strings that
-     are two objects keep the value on the `marshal` way.
+     its elements lie in read-only memory (docs/internals/bake.md). Each
+     String is an object of its own, as in CRuby: not the literal of its
+     text, nor an equal String of another constant.
    - `Hash of Strings to Integers`: such a Hash is built at startup straight
      from its keys and values.
    - `marshal`: any other value. The C holds the Marshal bytes, loads them
