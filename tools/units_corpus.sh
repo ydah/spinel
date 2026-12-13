@@ -27,8 +27,10 @@ one() {   # FILE: prints PASS, SKIP, or FAIL and why
   if ! "$SPINEL" "$f" -c --no-line-map --unit u --unit-base 100 -o "$d/u.c" >"$d/log" 2>&1; then echo "SKIP $n"; return; fi
   # (a program that uses threads is a threaded one: its unit, the root and the runtime)
   mt=; grep -q "/\* SPINEL_USES_THREADS \*/" "$d/u.c" && mt=_mt
+  # (String#crypt is libcrypt's crypt(3) off Darwin and OpenBSD, as the driver links it)
+  crypt=; case $(uname -s) in Darwin|OpenBSD) ;; *) grep -q "sp_str_crypt(" "$d/u.c" && crypt=-lcrypt ;; esac
   if ! $CC -O0 -w ${mt:+-DSP_THREADS} -I"$top/lib" -c "$d/u.c" -o "$d/u.o" 2>"$d/log" ||
-     ! $CC "$tmp/root$mt.o" "$tmp/main.o" "$d/u.o" "$top/lib/libspinel_rt$mt.a" -lm -lpthread -o "$d/a" 2>>"$d/log"; then
+     ! $CC "$tmp/root$mt.o" "$tmp/main.o" "$d/u.o" "$top/lib/libspinel_rt$mt.a" $crypt -lm -lpthread -o "$d/a" 2>>"$d/log"; then
     # (a package's native objects, which only the driver links: the first
     # missing symbol is one the program declares extern, or a package's C defines)
     u=$(sed -n 's/.*"_\{0,1\}\(sp_[A-Za-z0-9_]*\)".*/\1/p; s/.*undefined reference to .\(sp_[A-Za-z0-9_]*\).*/\1/p' "$d/log" | head -1)
