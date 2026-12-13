@@ -1,0 +1,8 @@
+[2]
+1
+var_recv.rb:6 reads 2 writes 1
+var_recv.rb:7 reads 2 writes 0
+var_recv.rb:3 reads 0 writes 1
+var_recv.rb:5 reads 0 writes 1
+var_recv.rb:10 reads 10 writes 2
+var_recv.rb:14 reads 1 writes 0

@@ -14992,11 +14992,12 @@ int acc_site(Compiler *c, int id) {
   return g_acc_n++;
 }
 
-/* A receiver a call can name twice: a local, an instance variable or a
-   constant. */
+/* A receiver a call can name twice: a local, an instance, global or class
+   variable, or a constant. */
 static int acc_plain_recv(const NodeTable *nt, int r) {
   NodeKind rk = r >= 0 ? nt_kind(nt, r) : NK_NONE;
-  return rk == NK_LocalVariableReadNode || rk == NK_InstanceVariableReadNode || rk == NK_ConstantReadNode;
+  return rk == NK_LocalVariableReadNode || rk == NK_InstanceVariableReadNode || rk == NK_ConstantReadNode ||
+         rk == NK_GlobalVariableReadNode || rk == NK_ClassVariableReadNode;
 }
 
 /* A String receiver's handle, the object a mutation writes: the local's or
