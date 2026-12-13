@@ -716,12 +716,20 @@ static void fx_jit_attach(const FxClass *c, FxMethod *m, int singleton) {
   }
 }
 
+/* A def in c, or a module that c includes or prepends: a variant calls the
+   methods of a builtin class, and of the classes of the kernel, in C, so
+   no variant runs after a change of one. A def in the singleton class of
+   an object changes the class of the object for it. */
+static void fx_jit_reopened(const FxClass *c, int singleton) {
+  if (c->singleton && !c->attached && c->super) c = c->super;
+  if (!singleton && c->cls_id < 0 && c != L.object) fx_jit_off = 1;
+  if (fx_kernel_cls(c->cls_id)) fx_jit_off = 1;
+}
+
 /* A def of name in c, of any kind: the rows of another def of the name
    die, and the rows whose bodies call a dead row. */
 static void fx_jit_redefined(const FxClass *c, const FxMethod *m, int singleton) {
-  if (!singleton && c->cls_id < 0 && c != L.object) fx_jit_off = 1;
-  /* a variant calls the methods of the classes of the kernel in C */
-  if (fx_kernel_cls(c->cls_id)) fx_jit_off = 1;
+  fx_jit_reopened(c, singleton);
   int changed = 0;
   for (int i = 0; i < fx_jit_nrows; i++) {
     FxJitRow *r = &fx_jit_rows[i];
