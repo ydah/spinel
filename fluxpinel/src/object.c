@@ -2832,6 +2832,7 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
       /* a module in a builtin class reopens it, as a def does */
       if (name[0] != 'e' && k->cls_id < 0 && k != L.object) fx_reopened_builtins++;
       if (name[0] != 'e') fx_fast_dirty = 1;
+      if (name[0] != 'e') fx_jit_reopened(k, 0);
       /* the hook of the module: included(base), prepended(base) or
          extended(base) */
       const char *hk = name[0] == 'i' ? "included" : name[0] == 'p' ? "prepended" : "extended";
