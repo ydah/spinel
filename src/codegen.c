@@ -30286,11 +30286,14 @@ char *codegen_program(const NodeTable *nt) {
   if (g_needs_at_exit && g_ext_init_name) emit_ext_at_exit_arming(body);
   if (g_ext_init_name) {
     buf_puts(body, "}\n"); g_c_ret_void = sv_main_cv;
-    /* The end of a program of units, as main's end above: the root holds the
-       at_exit hooks, so the threads not run yet run, the hooks run while the
-       other threads live, and those are ended; the hooks' status is main's. */
+    /* The start and the end of a program of units, as main's: SIGINT and
+       SIGTERM raise in the main thread unless the program has Threads; at
+       the end the root, which holds the at_exit hooks, runs the threads not
+       run yet, the hooks while the other threads live, and ends those; the
+       hooks' status is main's. */
     if (g_unit_root)
-      buf_puts(body, "int sp_unit_main_end(void) {\n  sp_sched_drain_runnable();\n"
+      buf_puts(body, "void sp_unit_main_begin(void) {\n#ifndef SP_THREADS\n  sp_sig_install_defaults();\n#endif\n}\n"
+                     "int sp_unit_main_end(void) {\n  sp_sched_drain_runnable();\n"
                      "  int rc = sp_at_exit_run(0);\n  sp_sched_drain();\n  return rc;\n}\n");
   }
   else {
