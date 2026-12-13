@@ -18,9 +18,10 @@ reaches the object (lib/sp_gc.c). A minor mark does not write it (`old`).
 | Kind | Elements | Header and struct | Why |
 |---|---|---|---|
 | String (a frozen literal) | `.rodata` | `.data` | The bytes and their `sp_str_hdr` are const (`fzl_emit_defs`): the hash and the 7-bit flag are written at build time, and nothing writes a frozen String's bytes. The handle holds the GC header. |
+| String (a baked one, B4) | `.data` | `.data` | An object of its own (`emit_static_string`), as a baked String is another object than the literal of its text. One definition holds the handle and the bytes, which point at each other, so it is not const. Nothing writes a frozen String's bytes. |
 | `sp_IntArray` | `.rodata` | `.data` | Each writer of the elements checks `frozen` first (`sp_IntArray_push`, `_set`, `sort!`, `map!`, `fill`, `reverse!`, `concat`, `delete`, ...). The struct holds `nil_lo` and `nilbits`, which no reader writes, but it lies beside the header. |
 | `sp_FloatArray` | `.rodata` | `.data` | As `sp_IntArray`. |
-| `sp_StrArray` | `.rodata` after relocation (`__DATA,__const` on macOS) | `.data` | The elements are the handles of static literals, addresses the loader fixes up; the C compiler puts them in a section that becomes read-only after that. A frozen element String refuses its writers (`<<`). |
+| `sp_StrArray` | `.rodata` after relocation (`__DATA,__const` on macOS) | `.data` | The elements are the handles of static Strings, addresses the loader fixes up; the C compiler puts them in a section that becomes read-only after that. A frozen element String refuses its writers (`<<`). |
 | `sp_PolyArray`, Hashes, objects | - | - | Not a target: a boxed element can be any object, a Hash builds an index, and an object has its own writers (attr writers, instance variables). |
 
 ## The evidence

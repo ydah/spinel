@@ -20862,16 +20862,41 @@ static void emit_float_c(double f, Buf *b) {
     if (!strpbrk(t, ".en")) buf_puts(b, ".0");
   }
 }
+/* A baked String is a static String of its own (emit_static_string), not
+   the literal of its text: it is another object than the literal and than
+   an equal String of another constant, as in CRuby. One String the value
+   holds twice (one Mv `s`, which a Marshal link shares) is one object.
+   ponytail: the search for the first of each String is quadratic in the
+   length of the Array; a table by `s` if a baked Array grows that long. */
 static void emit_baked_static(Mv v, TyKind t, const char *key, Buf *b, int indent) {
   char **el = sp_xcalloc((size_t)v.n, sizeof *el);
+  int str = t == TY_STR_ARRAY;
+  if (str) {
+    emit_indent(b, indent);
+    buf_puts(b, "{\n");
+  }
   for (int i = 0; i < v.n; i++) {
     Buf e = {0};
     if (t == TY_INT_ARRAY) emit_int_lit(&e, v.a[i].i);
     else if (t == TY_FLOAT_ARRAY) emit_float_c(v.a[i].f, &e);
-    else emit_static_str_handle(v.a[i].s, v.a[i].slen, &e);
+    else {
+      int j = 0;
+      while (v.a[j].s != v.a[i].s) j++;
+      char name[32];
+      snprintf(name, sizeof name, "_bs%d", j);
+      if (j == i) {
+        emit_indent(b, indent + 1);
+        emit_static_string(b, name, v.a[i].s, v.a[i].slen);
+      }
+      buf_printf(&e, "(&%s.o.s)", name);
+    }
     el[i] = e.p;
   }
-  emit_static_array(t, el, v.n, key, b, indent);
+  emit_static_array(t, el, v.n, key, b, indent + str);
+  if (str) {
+    emit_indent(b, indent);
+    buf_puts(b, "}\n");
+  }
   for (int i = 0; i < v.n; i++) free(el[i]);
   free(el);
 }
