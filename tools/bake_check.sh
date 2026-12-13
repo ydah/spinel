@@ -21,8 +21,11 @@ cd test/bake || exit 1
 for t in *.rb; do
   flags=$(sed -n 's/^# bake-flags: //p' "$t")
   # shellcheck disable=SC2086
+  # (and once more under the checks of the GC: the same output)
   if "$SPINEL" "$t" -o "$tmp/bin" $flags >/dev/null 2>"$tmp/err"; then
     "$tmp/bin" >"$tmp/out" 2>&1
+    SPINEL_GC_VERIFY=1 SPINEL_GC_STRESS=2 "$tmp/bin" >"$tmp/out2" 2>&1
+    cmp -s "$tmp/out" "$tmp/out2" || echo "GC: $(head -3 "$tmp/out2")" >>"$tmp/out"
   else
     grep -v '^spinel: bake: ' "$tmp/err" | head -1 >"$tmp/out"
   fi
