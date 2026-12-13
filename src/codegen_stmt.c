@@ -21194,10 +21194,10 @@ static int emit_baked_const(Compiler *c, int id, LocalVar *lv, const char *key, 
     : t == TY_INT_ARRAY       ? "sp_IntArray_from_poly_array((sp_PolyArray *)_bv.v.p)"
     : t == TY_FLOAT_ARRAY     ? "sp_FloatArray_from_poly_array((sp_PolyArray *)_bv.v.p)"
     : t == TY_STR_ARRAY       ? "sp_StrArray_from_poly_array((sp_PolyArray *)_bv.v.p)"
-    : t == TY_STR_INT_HASH    ? "sp_StrIntHash_from_poly_hash(sp_PolyPolyHash_from_poly(_bv))"
-    : t == TY_STR_STR_HASH    ? "sp_StrStrHash_from_poly_hash(sp_PolyPolyHash_from_poly(_bv))"
-    : t == TY_INT_INT_HASH    ? "sp_IntIntHash_from_poly_hash(sp_PolyPolyHash_from_poly(_bv))"
-    : t == TY_INT_STR_HASH    ? "sp_IntStrHash_from_poly_hash(sp_PolyPolyHash_from_poly(_bv))"
+    : t == TY_STR_INT_HASH    ? "sp_StrIntHash_from_poly_hash(_bh)"
+    : t == TY_STR_STR_HASH    ? "sp_StrStrHash_from_poly_hash(_bh)"
+    : t == TY_INT_INT_HASH    ? "sp_IntIntHash_from_poly_hash(_bh)"
+    : t == TY_INT_STR_HASH    ? "sp_IntStrHash_from_poly_hash(_bh)"
     : t == TY_STR_POLY_HASH   ? "sp_StrPolyHash_from_poly(_bv)"
     : t == TY_SYM_POLY_HASH   ? "sp_SymPolyHash_from_poly(_bv)"
     : t == TY_POLY_POLY_HASH  ? "sp_PolyPolyHash_from_poly(_bv)" : NULL;
@@ -21213,11 +21213,25 @@ static int emit_baked_const(Compiler *c, int id, LocalVar *lv, const char *key, 
   buf_printf(b, "sp_RbVal _bv = sp_marshal_load(sp_str_from_bytes((const char *)_bake, %zu), %zu);\n", bc->len, bc->len);
   emit_indent(b, indent + 1);
   buf_printf(b, "sp_marshal_refreeze(_bv, \"%s\");\n", bc->frozen);
+  /* a typed Hash of the general one Marshal.load answers: its default too
+     (Hash.new(0)), which the conversion leaves out */
+  int typed_hash = t == TY_STR_INT_HASH || t == TY_STR_STR_HASH || t == TY_INT_INT_HASH || t == TY_INT_STR_HASH;
+  if (typed_hash) {
+    emit_indent(b, indent + 1);
+    buf_puts(b, "sp_PolyPolyHash *_bh = sp_PolyPolyHash_from_poly(_bv); SP_GC_ROOT(_bh);\n");
+  }
   emit_indent(b, indent + 1);
   buf_printf(b, "cst_%s = ", key);
   if (conv) buf_puts(b, conv);
   else emit_unbox_text_h(c, t, h->r.handle, "_bv", b);
   buf_puts(b, ";\n");
+  if (typed_hash) {
+    emit_indent(b, indent + 1);
+    if (t == TY_STR_INT_HASH || t == TY_INT_INT_HASH)
+      buf_printf(b, "if (_bh->default_v.tag == SP_TAG_INT) { cst_%s->default_v = _bh->default_v.v.i; cst_%s->default_nil = 0; }\n", key, key);
+    else
+      buf_printf(b, "if (sp_rbval_is_string(_bh->default_v)) { sp_gc_wb((void *)cst_%s); cst_%s->default_v = sp_poly_elem_e(_bh->default_v); }\n", key, key);
+  }
   if (bc->frozen[0] == '1' && t != TY_POLY && (ty_is_array(t) || ty_is_hash(t))) {
     Buf ref = {0};
     buf_printf(&ref, "cst_%s", key);

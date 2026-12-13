@@ -139,7 +139,8 @@ not candidates:
 - A constant path write (`Mod::NAME = value`) does not take a mark yet.
 - A value the compiler cannot read back (a Hash with a default value, a
   Struct) takes the kind Spinel infers from the right side, and loads by
-  `Marshal.load`.
+  `Marshal.load`. A Hash keeps its default value, if it is of the kind of
+  the values (an Integer for a Hash of Integers).
 - A value Marshal cannot write does not bake (`docs/limitations.md`).
 - `object_id` of a baked object differs from a run that computes it.
 - The binary holds each value: a large value makes a large binary. The
