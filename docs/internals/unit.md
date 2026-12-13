@@ -189,10 +189,10 @@ root kernel compiled with `--ext-init root_init --unit-root`, and
 `link-main.c`:
 
 ```c
-void root_init(void); void sp_unit_args(int argc, char **argv); int sp_unit_main_end(void);
+void root_init(void); void sp_unit_args(int argc, char **argv); int sp_unit_main_end(void); void sp_unit_main_begin(void);
 void geo_init(void); void shop_init(void); void app_init(void);
 int main(int argc, char **argv) {
-  root_init(); sp_unit_args(argc, argv);
+  root_init(); sp_unit_args(argc, argv); sp_unit_main_begin();   /* signal handlers */
   geo_init(); shop_init(); app_init();   /* the order of the imports */
   return sp_unit_main_end();   /* the exit drain and the at_exit hooks */
 }

@@ -82,6 +82,9 @@ void sp_unit_args(int argc, char **argv);
 /* the end of spinel link's main, after the units' top levels: the exit
    drain and the at_exit hooks (the root kernel's); main returns its status */
 int sp_unit_main_end(void);
+/* the start of that main, after sp_unit_args: the default signal handlers
+   (the root kernel's) */
+void sp_unit_main_begin(void);
 
 /* Spinel::Unit.load(path): open the unit at path (NAME.so, libNAME.so),
    check its manifest against self (the loading unit's: the abi) and the
