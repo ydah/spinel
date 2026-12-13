@@ -19,3 +19,4 @@ FLAG bool
 NEST poly_array
 MAYBE_NIL poly_array
 NIL_VALUE str_poly_hash
+CYCLE poly_array
