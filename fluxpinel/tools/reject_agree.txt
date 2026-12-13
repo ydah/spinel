@@ -155,7 +155,6 @@ class_new_captured_default
 class_new_captured_local
 class_new_captured_method
 class_new_captured_path
-class_new_site_local_methods_order
 class_new_variable_block_argument
 class_new_variable_called_constant
 class_new_variable_constant
