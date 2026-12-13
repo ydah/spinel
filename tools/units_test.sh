@@ -19,7 +19,9 @@ CC=${CC:-cc}
 whole_of() {
   case $(uname -s) in
     Darwin) echo "-Wl,-force_load,$top/lib/$1" ;;
-    *) echo "-Wl,--whole-archive $top/lib/$1 -Wl,--no-whole-archive" ;;
+    # (the whole archive has String#crypt, libcrypt's crypt(3) off Darwin and OpenBSD)
+    OpenBSD) echo "-Wl,--whole-archive $top/lib/$1 -Wl,--no-whole-archive" ;;
+    *) echo "-Wl,--whole-archive $top/lib/$1 -Wl,--no-whole-archive -lcrypt" ;;
   esac
 }
 case $(uname -s) in
