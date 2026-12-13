@@ -918,7 +918,7 @@ static TyKind baked_kind(Compiler *c, Mv v);
 /* the kind of a part of a value, as its container needs it: a scalar's, or
    TY_POLY for any other (not walked: a part can hold its container) */
 static TyKind baked_part(Compiler *c, Mv v) {
-  return v.k == MV_ARR || v.k == MV_HASH || v.k == MV_RANGE || v.k == MV_OBJ ? TY_POLY : baked_kind(c, v);
+  return v.k == MV_ARR || v.k == MV_HASH || v.k == MV_RANGE ? TY_POLY : baked_kind(c, v);
 }
 
 static TyKind baked_kind(Compiler *c, Mv v) {
