@@ -25,3 +25,4 @@ St::OPEN["j"] = 2
 p St::OPEN, St::OPEN.frozen?
 GC.start
 p St::INTS, St::NAMES, St::WORDS.size
+p St::TWINS, St::TWINS[0].equal?(St::TWINS[1]), St::SAME[0].equal?(St::SAME[1])

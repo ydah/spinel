@@ -21022,6 +21022,13 @@ static int emit_static_const_array(Compiler *c, int v, TyKind t, const char *key
   return 1;
 }
 
+/* (qsort) Strings by length and bytes */
+static int mv_str_cmp(const void *a, const void *b) {
+  const Mv *x = a, *y = b;
+  if (x->slen != y->slen) return x->slen < y->slen ? -1 : 1;
+  return memcmp(x->s, y->s, x->slen);
+}
+
 /* B4: can baked value v be a static object (emit_static_array) for a
    constant of kind t? It must be frozen, and so each element: an Array of
    Integers, of Floats, or of Strings in UTF-8. NULL when it can; else why
@@ -21036,6 +21043,21 @@ static const char *bake_static_refusal(Mv v, TyKind t, char *why, size_t n) {
     if (e.k != want) { snprintf(why, n, "element %d is of another class than the others", i); return why; }
     if (want == MV_STR && !e.frozen) { snprintf(why, n, "element %d (a String) is not frozen", i); return why; }
     if (want == MV_STR && e.i != 0) { snprintf(why, n, "element %d (a String) is not in UTF-8", i); return why; }
+  }
+  /* the static Strings are the literals of their text, one object for a
+     text: two Strings of one text must be one object already */
+  if (want == MV_STR) {
+    Mv *by = sp_xcalloc((size_t)v.n, sizeof *by);
+    memcpy(by, v.a, (size_t)v.n * sizeof *by);
+    qsort(by, (size_t)v.n, sizeof *by, mv_str_cmp);
+    const char *no = NULL;
+    for (int i = 1; i < v.n && !no; i++)
+      if (by[i].s != by[i - 1].s && by[i].slen == by[i - 1].slen && memcmp(by[i].s, by[i - 1].s, by[i].slen) == 0) {
+        snprintf(why, n, "two of its Strings are equal but two objects");
+        no = why;
+      }
+    free(by);
+    return no;
   }
   return NULL;
 }

@@ -36,7 +36,8 @@ if "$SPINEL" static.rb -o "$tmp/st" --bake-mode=marshal 2>"$tmp/err" >/dev/null 
    "$tmp/st" | cmp -s - static.rb.expected; then ok; else ng "--bake-mode=marshal"; fi
 "$SPINEL" static.rb -o "$tmp/st" --bake-mode=static 2>"$tmp/err" >/dev/null
 if grep -q '^spinel: bake: St::LOOSE: not static: the Array is not frozen$' "$tmp/err" &&
-   grep -q '^spinel: bake: St::INTS: static, 5 elements$' "$tmp/err"; then ok; else ng "--bake-mode=static"; cat "$tmp/err"; fi
+   grep -q '^spinel: bake: St::INTS: static, 5 elements$' "$tmp/err" &&
+   grep -q '^spinel: bake: St::TWINS: not static: two of its Strings are equal but two objects$' "$tmp/err"; then ok; else ng "--bake-mode=static"; cat "$tmp/err"; fi
 
 # A7: --emit-types shows each baked constant with the kind of its value
 # (types.rb: narrower and wider than inference gives its code).

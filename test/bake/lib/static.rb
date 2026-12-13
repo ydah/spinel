@@ -11,4 +11,8 @@ module St
   WORDS = %w[x y z].each_with_index.to_h.freeze
   # spinel: bake
   OPEN = { "k" => 1 }
+  # spinel: bake
+  TWINS = %w[x x].map { |s| s.dup.freeze }.freeze
+  # spinel: bake
+  SAME = ["y".dup.freeze].then { |a| (a + a).freeze }
 end
