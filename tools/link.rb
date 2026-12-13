@@ -199,12 +199,16 @@ def link(order, app, dir)
   end
   mt = $mt ? "_mt" : ""
   rt = shell_word($lib + "/libspinel_rt" + mt + ".a")
+  darwin = sh("uname -s").strip == "Darwin"
   if $dynamic
     whole = $lib + "/libspinel_rt" + mt + "_unithost.a"
     refuse(whole + " is missing; make runtime-unithost") unless File.exist?(whole)
-    rt = sh("uname -s").strip == "Darwin" ? "-Wl,-export_dynamic -Wl,-force_load," + shell_word(whole) :
+    rt = darwin ? "-Wl,-export_dynamic -Wl,-force_load," + shell_word(whole) :
          "-rdynamic -Wl,--whole-archive " + shell_word(whole) + " -Wl,--no-whole-archive -ldl"
   end
+  # String#crypt is libcrypt's crypt(3) off Darwin, as the driver links it
+  # (add_host_libs); the whole archive always has it
+  rt += " -lcrypt" if !darwin && ($dynamic || order.any? { |u| File.read(u[8]).include?("sp_str_crypt(") })
   run($cc + ($lto ? " -flto -O2" : "") + " " + objs.map { |x| shell_word(x) }.join(" ") + " " + rt + " -lm -lpthread -o " + shell_word(app))
 end
 
