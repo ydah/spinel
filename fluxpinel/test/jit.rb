@@ -197,6 +197,9 @@ Dir.mktmpdir do |tmp|
     out, err, st = Open3.capture3(env.merge("FLUXPINEL_JIT" => "force", "FLUXPINEL_JIT_HOT" => "100"), binary, "bin/main.rb", chdir: on)
     check("a hot def gets a variant while the program runs", st.success? && out == "6765\n" && err =~ /jit: [1-9]\d* calls ran a native variant \(1 units\)/,
           "#{out}#{err}")
+    cache = File.join(tmp, "cache_fork")
+    _, err, st = Open3.capture3(env.merge("FLUXPINEL_JIT_HOT" => "2000", "FLUXPINEL_JIT_CACHE" => cache), binary, "bin/fork.rb", chdir: on)
+    check("the child of fork counts the calls of the parent", st.success? && !Dir.glob(File.join(cache, "*/online.log")).empty?, err)
     out, err, st = Open3.capture3(env.merge("FLUXPINEL_JIT" => "force", "FLUXPINEL_JIT_HOT" => "100",
                                             "FLUXPINEL_JIT_UNITS" => "2"), binary, "bin/redefine.rb", "4", chdir: on)
     check("the units that load stay at the bound", st.success? && out == "11\n22\n33\n" && err =~ /\((1|2) units\)/, "#{out}#{err}")

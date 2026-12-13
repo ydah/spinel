@@ -143,8 +143,12 @@ static FxProfRow *fx_prof_args(FxMethod *m, int argc, const sp_RbVal *argv) {
 
 /* A child of fork starts its profile from nothing: the rows and the counts
    of the parent are the parent's to write, and a reader of two files (one
-   for each process, with %p) would count them twice. */
+   for each process, with %p) would count them twice. Without
+   FLUXPINEL_PROFILE nothing is written, and the online JIT of the child
+   counts on from the calls of the parent. */
 static void fx_prof_forked(void) {
+  const char *p = getenv("FLUXPINEL_PROFILE");
+  if (!p || !*p) return;
   for (int i = 0; i < fx_prof_n; i++) {
     free(fx_prof_methods[i]->prof);
     fx_prof_methods[i]->prof = NULL;
