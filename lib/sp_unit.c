@@ -362,12 +362,6 @@ void sp_unit_args(int argc, char **argv) {
   for (int i = 0; i < argc - 1; i++) sp_argv.data[i] = sp_str_retained(sp_str_dup_external(argv[i + 1]));
 }
 
-/* the end of main: the threads that have not run yet run, as after a
-   program's last statement; a raise one sends main comes here */
-void sp_unit_main_end(void) {
-  sp_sched_drain_runnable();
-}
-
 sp_RbVal sp_unit_exc_text(void *e, int message) {
   const char *(*f)(sp_Exception *) = message ? sp_user_exc_message_fn : sp_user_exc_to_s_fn;
   if (f) return sp_box_str_new(f((sp_Exception *)e));
