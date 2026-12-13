@@ -21208,7 +21208,9 @@ static int emit_baked_const(Compiler *c, int id, LocalVar *lv, const char *key, 
   for (size_t i = 0; i < bc->len; i++) buf_printf(b, "%u,", bc->data[i]);
   buf_puts(b, "};\n");
   emit_indent(b, indent + 1);
-  buf_printf(b, "sp_RbVal _bv = sp_marshal_load((const char *)_bake, %zu);\n", bc->len);
+  /* (the load roots its source as a String: the bytes are copied into one,
+     since the collector cannot mark a plain array) */
+  buf_printf(b, "sp_RbVal _bv = sp_marshal_load(sp_str_from_bytes((const char *)_bake, %zu), %zu);\n", bc->len, bc->len);
   emit_indent(b, indent + 1);
   buf_printf(b, "sp_marshal_refreeze(_bv, \"%s\");\n", bc->frozen);
   emit_indent(b, indent + 1);
