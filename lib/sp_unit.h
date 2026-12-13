@@ -79,8 +79,9 @@ sp_RbVal sp_unit_exc_text(void *e, int message);
 /* ARGV of a program of units (spinel link's main): argv less argv[0] */
 void sp_unit_args(int argc, char **argv);
 
-/* the end of spinel link's main, after the units' top levels */
-void sp_unit_main_end(void);
+/* the end of spinel link's main, after the units' top levels: the exit
+   drain and the at_exit hooks (the root kernel's); main returns its status */
+int sp_unit_main_end(void);
 
 /* Spinel::Unit.load(path): open the unit at path (NAME.so, libNAME.so),
    check its manifest against self (the loading unit's: the abi) and the

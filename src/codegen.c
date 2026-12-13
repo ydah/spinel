@@ -30284,7 +30284,15 @@ char *codegen_program(const NodeTable *nt) {
      that raises, decides what the program exits with (sp_at_exit_run); an
      ext-init arms them to run when the host exits (emit_ext_at_exit_arming) */
   if (g_needs_at_exit && g_ext_init_name) emit_ext_at_exit_arming(body);
-  if (g_ext_init_name) { buf_puts(body, "}\n"); g_c_ret_void = sv_main_cv; }
+  if (g_ext_init_name) {
+  buf_puts(body, "}\n"); g_c_ret_void = sv_main_cv;
+  /* The end of a program of units, as main's end above: the root holds the
+     at_exit hooks, so the threads not run yet run, the hooks run while the
+     other threads live, and those are ended; the hooks' status is main's. */
+  if (g_unit_root)
+    buf_puts(body, "int sp_unit_main_end(void) {\n  sp_sched_drain_runnable();\n"
+                   "  int rc = sp_at_exit_run(0);\n  sp_sched_drain();\n  return rc;\n}\n");
+}
   else {
     if (g_needs_at_exit) {
       buf_puts(body, "  _sp_main_rc = sp_at_exit_run(0);\n");

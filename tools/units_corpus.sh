@@ -54,7 +54,7 @@ trap 'rm -rf "$tmp"' EXIT
 "$SPINEL" "$tmp/root.rb" -c --no-line-map --ext-init root_init --unit-root -o "$tmp/root.c" >/dev/null 2>&1 &&
   $CC -O0 -w -I"$top/lib" -c "$tmp/root.c" -o "$tmp/root.o" &&
   $CC -O0 -w -DSP_THREADS -I"$top/lib" -c "$tmp/root.c" -o "$tmp/root_mt.o" || { echo "units-corpus: the root kernel does not build"; exit 2; }
-printf 'void root_init(void);\nvoid sp_unit_args(int, char **);\nvoid u_init(void);\nvoid sp_unit_main_end(void);\nint main(int argc, char **argv) { root_init(); sp_unit_args(argc, argv); u_init(); sp_unit_main_end(); return 0; }\n' > "$tmp/main.c"
+printf 'void root_init(void);\nvoid sp_unit_args(int, char **);\nvoid u_init(void);\nint sp_unit_main_end(void);\nint main(int argc, char **argv) { root_init(); sp_unit_args(argc, argv); u_init(); return sp_unit_main_end(); }\n' > "$tmp/main.c"
 $CC -O0 -w -c "$tmp/main.c" -o "$tmp/main.o" || exit 2
 for f in "$@"; do printf '%s\n' "$f"; done | xargs -P "$jobs" -I{} sh "$self" --one "$tmp" {} > "$tmp/results"
 grep '^FAIL' "$tmp/results" | sort
