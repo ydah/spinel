@@ -19,8 +19,9 @@ module Fluxpinel
 
       def run(args)
         @file = File.join(@root, FILE)
-        @part = "#{@file}.#{Process.pid}"
-        FileUtils.mkdir_p(File.dirname(@file))
+        # one file for each process of the run: a child of fork writes its own
+        @part = "#{@file}.#{Process.pid}.d"
+        FileUtils.mkdir_p(@part)
         super
       end
 
@@ -72,21 +73,23 @@ module Fluxpinel
 
       def notice(_text); end
 
-      # The program runs as a child, and its profile is added to the file
-      # when it ends. The status is that of the program.
+      # The program runs as a child, and the profiles of its processes are
+      # added to the file when it ends. The status is that of the program.
       def start(cmd)
         $stdout.flush
         $stderr.flush
-        system({ "FLUXPINEL_PROFILE" => @part }, *cmd)
+        system({ "FLUXPINEL_PROFILE" => File.join(@part, "%p.json") }, *cmd)
         status = $?.exitstatus || 1
-        if File.file?(@part)
-          part = Profile.read(@part)
-          File.delete(@part)
-          all = File.file?(@file) ? Profile.merge(Profile.read(@file), part) : Profile.merge({ "methods" => [] }, part)
+        parts = Dir.glob(File.join(@part, "*.json")).sort
+        unless parts.empty?
+          all = File.file?(@file) ? Profile.read(@file) : { "methods" => [] }
+          parts.each { |f| all = Profile.merge(all, Profile.read(f)) }
           File.write(@file, JSON.pretty_generate(all) + "\n")
           $stderr.puts "#{@prog}: #{all['methods'].size} methods in #{FILE}"
         end
         exit status
+      ensure
+        FileUtils.rm_rf(@part)
       end
     end
   end

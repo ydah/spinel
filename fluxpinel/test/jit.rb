@@ -69,6 +69,15 @@ Dir.mktmpdir do |tmp|
   2.times { Open3.capture3(XPIN, "profile", "--", "300", chdir: proj) }
   prof = JSON.parse(File.read(File.join(proj, ".fluxpinel/profile.json")))["methods"].to_h { |m| [m["name"], m] }
   check("xpin profile adds the runs", prof.dig("score", "calls") == 600, prof["score"].inspect)
+  # xpin profile takes the profile of each process of the run
+  forks = File.join(tmp, "forks")
+  FileUtils.mkdir_p(File.join(forks, "bin"))
+  File.write(File.join(forks, "spin.toml"), "[package]\nname = \"forks\"\nversion = \"0.1.0\"\n")
+  FileUtils.cp(File.join(HERE, "fork.rb"), File.join(forks, "bin/main.rb"))
+  _, err, st = Open3.capture3(XPIN, "profile", chdir: forks)
+  calls = JSON.parse(File.read(File.join(forks, ".fluxpinel/profile.json")))["methods"].to_h { |m| [m["name"], m["calls"]] }
+  check("xpin profile of a program that forks", st.success? && calls == { "hot" => 1000, "kid" => 10 } &&
+        Dir.children(File.join(forks, ".fluxpinel")) == ["profile.json"], "#{calls.inspect} #{err}")
   out, err, st = Open3.capture3(XPIN, "promote", "--min", "100", chdir: proj)
   check("xpin promote", st.success? && out.include?("native: lib/score.rb") &&
         out.include?("def self.score: (Integer, Float) -> Float") &&
