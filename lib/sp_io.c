@@ -846,7 +846,11 @@ static void sp_io_rbuf_park(sp_File *f, int fd) {
    poll and the read: the pipe then has two readers, and stdio's read slept
    the same way. */
 static ssize_t sp_io_own_read(sp_File *f, int fd, void *buf, size_t n) {
-  if (f->own_buf == SP_OWN_SOCK) return recv(fd, buf, n, SP_MSG_DONTWAIT);
+  if (f->own_buf == SP_OWN_SOCK) {
+    ssize_t got = recv(fd, buf, n, SP_MSG_DONTWAIT);
+    if (got > 0) SP_HOOK(sp_hook_io_read(fd));
+    return got;
+  }
   if (!sp_io_own_nb(f, fd)) {
     struct pollfd p = { .fd = fd, .events = POLLIN, .revents = 0 };
     int ready = poll(&p, 1, 0);
@@ -1501,6 +1505,7 @@ static sp_int sp_sock_write_op(sp_File *f, const char *s, size_t n, const char *
          the descriptor writable and the park really parks. */
       if (room == 0) continue;
       if (room > 0 && (size_t)room < want) want = (size_t)room;
+      SP_HOOK(sp_hook_io_write(fd));
       put = send(fd, s + off, want, SP_MSG_DONTWAIT);
     }
     else {
@@ -3031,6 +3036,7 @@ static sp_int sp_sock_send_waiting(sp_File *f, const char *data, sp_int len, int
   double deadline = sp_io_deadline(f);
   for (;;) {
     int fd = fileno(sp_io_use(f));
+    SP_HOOK(sp_hook_io_write(fd));
     ssize_t put = to ? sendto(fd, data, (size_t)len, flags | SP_MSG_DONTWAIT, to, tolen)
                      : send(fd, data, (size_t)len, flags | SP_MSG_DONTWAIT);
     int e = errno;
@@ -3058,6 +3064,7 @@ sp_int sp_sock_send(sp_File *f, const char *data, sp_int len, sp_int flags, cons
   /* a use around the send alone, as sp_sock_send_waiting holds one: a close
      in another thread retires the FILE only once it is let go */
   int fd = fileno(sp_io_use(f));
+  SP_HOOK(sp_hook_io_write(fd));
   ssize_t n = tolen ? sendto(fd, data, (size_t)len, fl, (const struct sockaddr *)&to, (socklen_t)tolen)
                     : send(fd, data, (size_t)len, fl);
   int e = errno;
