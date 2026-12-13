@@ -641,6 +641,7 @@ static sp_RbVal fx_fork(const FxBlock *blk) {
   FX_UNLOCKED(pid = sp_sched_fork());
   if (pid < 0) sp_raise_cls(sp_errno_class_name(errno), strerror(errno));
   if (pid > 0) return sp_box_int((sp_int)pid);
+  fx_prof_forked();
   if (!blk) return sp_box_nil();
   int st = 0, sig = 0;
   FX_TRY_PUSH();

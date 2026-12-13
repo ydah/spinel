@@ -52,6 +52,13 @@ Dir.mktmpdir do |tmp|
   # the calls of threads add up: the walker lock orders them
   check("threads", ms.dig("t", "calls") == 4000, ms["t"].inspect)
 
+  # a child of fork writes its own calls, not those of the parent again
+  Dir.mktmpdir do |d|
+    _, err, st = Open3.capture3({ "FLUXPINEL_PROFILE" => File.join(d, "%p.json") }, FX, File.join(HERE, "fork.rb"))
+    runs = Dir.glob(File.join(d, "*.json")).map { |f| JSON.parse(File.read(f))["methods"].to_h { |m| [m["name"], m["calls"]] } }
+    check("fork", st.success? && runs.sort_by(&:keys) == [{ "hot" => 1000 }, { "kid" => 10 }], "#{runs.inspect} #{err}")
+  end
+
   # no FLUXPINEL_PROFILE: no file
   out, = Open3.capture3(FX, File.join(HERE, "kinds.rb"))
   check("no profile", out.empty? && Dir.glob(File.join(tmp, "*")) == [File.join(tmp, "profile.json")])
