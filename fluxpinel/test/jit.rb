@@ -52,6 +52,13 @@ Dir.mktmpdir do |tmp|
   # the calls of threads add up: the walker lock orders them
   check("threads", ms.dig("t", "calls") == 4000, ms["t"].inspect)
 
+  # a child of fork writes its own calls, not those of the parent again
+  Dir.mktmpdir do |d|
+    _, err, st = Open3.capture3({ "FLUXPINEL_PROFILE" => File.join(d, "%p.json") }, FX, File.join(HERE, "fork.rb"))
+    runs = Dir.glob(File.join(d, "*.json")).map { |f| JSON.parse(File.read(f))["methods"].to_h { |m| [m["name"], m["calls"]] } }
+    check("fork", st.success? && runs.sort_by(&:keys) == [{ "hot" => 1000 }, { "kid" => 10 }], "#{runs.inspect} #{err}")
+  end
+
   # no FLUXPINEL_PROFILE: no file
   out, = Open3.capture3(FX, File.join(HERE, "kinds.rb"))
   check("no profile", out.empty? && Dir.glob(File.join(tmp, "*")) == [File.join(tmp, "profile.json")])
@@ -181,6 +188,9 @@ Dir.mktmpdir do |tmp|
     out, err, st = Open3.capture3(env.merge("FLUXPINEL_JIT" => "force", "FLUXPINEL_JIT_HOT" => "100"), binary, "bin/main.rb", chdir: on)
     check("a hot def gets a variant while the program runs", st.success? && out == "6765\n" && err =~ /jit: [1-9]\d* calls ran a native variant \(1 units\)/,
           "#{out}#{err}")
+    cache = File.join(tmp, "cache_fork")
+    _, err, st = Open3.capture3(env.merge("FLUXPINEL_JIT_HOT" => "2000", "FLUXPINEL_JIT_CACHE" => cache), binary, "bin/fork.rb", chdir: on)
+    check("the child of fork counts the calls of the parent", st.success? && !Dir.glob(File.join(cache, "*/online.log")).empty?, err)
     out, err, st = Open3.capture3(env.merge("FLUXPINEL_JIT" => "force", "FLUXPINEL_JIT_HOT" => "100",
                                             "FLUXPINEL_JIT_UNITS" => "2"), binary, "bin/redefine.rb", "4", chdir: on)
     check("the units that load stay at the bound", st.success? && out == "11\n22\n33\n" && err =~ /\((1|2) units\)/, "#{out}#{err}")
