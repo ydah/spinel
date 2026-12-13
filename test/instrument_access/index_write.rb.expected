@@ -1,0 +1,8 @@
+[3, 0]
+{0 => 0, 1 => 10}
+index_write.rb:3 reads 0 writes 1
+index_write.rb:4 reads 0 writes 1
+index_write.rb:6 reads 10 writes 3
+index_write.rb:7 reads 2 writes 2
+index_write.rb:10 reads 1 writes 0
+index_write.rb:11 reads 1 writes 0

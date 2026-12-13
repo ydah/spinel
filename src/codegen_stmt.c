@@ -15024,7 +15024,8 @@ static int acc_str_handle(Compiler *c, int r, Buf *out) {
      (sp_acc_elem), and reads the container, so two threads that fill their
      own elements do not race;
    - the same on a String held in a handle;
-   - an attr_reader's or attr_writer's field, or both for `obj.x += v`.
+   - an attr_reader's or attr_writer's field, or both for `obj.x += v`;
+   - `recv[i] op= v`, `||=`, `&&=` on an Array or a Hash: as `[]=`.
    0 for any other call, and for one whose receiver has a side effect (it
    is emitted twice). With out NULL, only whether it has any. */
 int acc_call_text(Compiler *c, int id, Buf *out) {
@@ -15032,12 +15033,14 @@ int acc_call_text(Compiler *c, int id, Buf *out) {
   if (!g_opt_instrument_access || id == g_acc_done) return 0;
   NodeKind k = nt_kind(nt, id);
   int opw = k == NK_CallOperatorWriteNode || k == NK_CallOrWriteNode || k == NK_CallAndWriteNode;
-  if (k != NK_CallNode && !opw) return 0;
+  int idxw = k == NK_IndexOperatorWriteNode || k == NK_IndexOrWriteNode || k == NK_IndexAndWriteNode;
+  if (k != NK_CallNode && !opw && !idxw) return 0;
   int r = nt_ref(nt, id, "receiver");
   if (!acc_plain_recv(nt, r)) return 0;
   TyKind t = repr_of(c, r).as_ty;
-  const char *name = opw && nt_str(nt, id, "read_name") ? nt_str(nt, id, "read_name") : nt_str(nt, id, "name");
+  const char *name = idxw ? "[]=" : opw && nt_str(nt, id, "read_name") ? nt_str(nt, id, "read_name") : nt_str(nt, id, "name");
   if (!name) return 0;
+  if (idxw && !ty_is_array(t) && !ty_is_hash(t)) return 0;
   if (ty_is_object(t) && !comp_ty_value_obj(c, t)) {
     int cid = ty_object_class(t), iv = -1, write = 0;
     char ivn[260];
@@ -15072,6 +15075,8 @@ int acc_call_text(Compiler *c, int id, Buf *out) {
   int an = nt_ref(nt, id, "arguments"), argc = 0;
   const int *av = an >= 0 ? nt_arr(nt, an, "arguments", &argc) : NULL;
   int blk = nt_ref(nt, id, "block") >= 0;
+  /* (an index write's arguments are the index alone; the value is apart) */
+  if (idxw) { if (argc != 1 || blk) return 0; argc = 2; }
   const BuiltinOp *op = ty_is_array(t) ? bop_find(BOP_ANY_ARRAY, name, argc, blk) :
                         ty_is_hash(t) ? bop_find(BOP_ANY_HASH, name, argc, blk) :
                         t == TY_STRING ? bop_find(TY_STRING, name, argc, blk) : NULL;
@@ -15092,8 +15097,11 @@ int acc_call_text(Compiler *c, int id, Buf *out) {
     g_opt_instrument_access = 0;
     emit_expr(c, av[0], &ib);
     g_opt_instrument_access = 1;
-    buf_printf(out, "sp_acc_read((const void *)(%s), %d), %s(sp_acc_elem((%s), (%s)), %d)",
-               rb.p, site, argc == 2 ? "sp_acc_write" : "sp_acc_read", rb.p, ib.p, site);
+    buf_printf(out, "sp_acc_read((const void *)(%s), %d), ", rb.p, site);
+    /* (`a[i] op= v` reads the element first) */
+    if (idxw) buf_printf(out, "sp_acc_read(sp_acc_elem((%s), (%s)), %d), ", rb.p, ib.p, site);
+    buf_printf(out, "%s(sp_acc_elem((%s), (%s)), %d)",
+               argc == 2 ? "sp_acc_write" : "sp_acc_read", rb.p, ib.p, site);
     free(ib.p);
   }
   /* a Hash's `[]` runs its default block, which may store: a write then */
