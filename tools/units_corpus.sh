@@ -22,9 +22,10 @@ one() {   # FILE: prints PASS, SKIP, or FAIL and why
   # (promote_*.rb runs only in the promote lane, as in make test)
   case $n in promote_*) echo "SKIP $n"; return ;; esac
   if [ ! -f "$f.expected" ] || [ -f "$f.stdin" ] || [ -f "$f.args" ]; then echo "SKIP $n"; return; fi
-  # (a program the compiler refuses as a whole program is no unit test)
-  mkdir -p "$d" && cd "$(dirname "$f")" || return
-  if ! "$SPINEL" "$f" -c --no-line-map --unit u --unit-base 100 -o "$d/u.c" >"$d/log" 2>&1; then echo "SKIP $n"; return; fi
+  # (a program the compiler refuses as a whole program is no unit test;
+  # compiled and run from the top as make test does: __FILE__, $0, paths)
+  mkdir -p "$d" && cd "$top" || return
+  if ! "$SPINEL" "${f#$top/}" -c --no-line-map --unit u --unit-base 100 -o "$d/u.c" >"$d/log" 2>&1; then echo "SKIP $n"; return; fi
   # (a program that uses threads is a threaded one: its unit, the root and the runtime)
   mt=; grep -q "/\* SPINEL_USES_THREADS \*/" "$d/u.c" && mt=_mt
   if ! $CC -O0 -w ${mt:+-DSP_THREADS} -I"$top/lib" -c "$d/u.c" -o "$d/u.o" 2>"$d/log" ||
