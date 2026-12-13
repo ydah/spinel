@@ -28136,7 +28136,8 @@ static void emit_sym_rt(Compiler *c, Buf *b) {
        An entry is stored in the pool, and the count that covers it, before
        its slot is published with a release store, so a reader that sees the
        slot sees the pool block holding the entry. */
-    int mt = g_uses_threads;
+    /* (a root kernel interns for every unit, and a unit may use Threads) */
+    int mt = g_uses_threads || g_unit_root;
     if (mt)
       buf_puts(b, "#ifdef SP_THREADS\n"
                   "static pthread_mutex_t sp_dyn_syms_mu = PTHREAD_MUTEX_INITIALIZER;\n"
