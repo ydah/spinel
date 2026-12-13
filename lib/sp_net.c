@@ -625,6 +625,8 @@ int sp_net_udp_recv_from_flags(int fd, char *buf, int cap, int flags, char *ipbu
     do { n = SP_SIG_BLOCKING(recvfrom(fd, buf, (size_t)cap, flags, (struct sockaddr *)&ss, &sl)); }
     while (n < 0 && errno == EINTR);
     if (n < 0) return -1;
+    if (n > 0) SP_HOOK(sp_hook_io_read(fd));
+    if (n > 0) SP_HOOK(sp_hook_io_read(fd));
     if (ipbuf && ipcap > 0) {
         ipbuf[0] = '\0';
         if (sp_net_sa_ip((const struct sockaddr *)&ss, ipbuf, ipcap, port_out) < 0 && port_out)
@@ -1034,6 +1036,7 @@ static int sp_net_wait_io(int fd, short events) {
 static int sp_net_send_all(int fd, const char *data, size_t total) {
     size_t off = 0;
     while (off < total) {
+        SP_HOOK(sp_hook_io_write(fd));
         ssize_t w = send(fd, data + off, total - off, 0);
         if (w <= 0) {
             if (w < 0 && errno == EINTR) continue;
@@ -1072,6 +1075,7 @@ int sp_net_write_bytes(int fd, const char *data, int n) {
 int sp_net_write_partial(int fd, const char *data, int n) {
     if (n <= 0) return 0;
     for (;;) {
+        SP_HOOK(sp_hook_io_write(fd));
         ssize_t w = send(fd, data, (size_t)n, 0);
         if (w >= 0) return (int)w;
         /* A signal landing mid-call is not a peer event, so retry -- except
@@ -1113,6 +1117,7 @@ const char *sp_net_recv_some(int fd, int maxlen) {
             return sp_net_recv_buf;
         }
         n = SP_SIG_BLOCKING(recv(fd, sp_net_recv_buf, (size_t)maxlen, 0));
+        if (n > 0) SP_HOOK(sp_hook_io_read(fd));
         if (n >= 0) break;
         if (errno == EINTR) continue;   /* e.g. SIGCHLD in a prefork server */
         /* Non-blocking fd would-block: wait for readability and retry rather
@@ -1190,6 +1195,7 @@ const char *sp_net_recv_some_timeout(int fd, int maxlen, double timeout_s) {
         /* MSG_DONTWAIT: the deadline holds on a blocking fd too, where a
            plain recv would wait in the kernel with no way out. */
         n = SP_SIG_BLOCKING(recv(fd, sp_net_recv_buf, (size_t)maxlen, SP_NET_MSG_DONTWAIT));
+        if (n > 0) SP_HOOK(sp_hook_io_read(fd));
         if (n >= 0) break;
         n = 0;
         /* A signal storm must not outlast the deadline. */
@@ -1227,6 +1233,7 @@ const char *sp_net_recv_all(int fd, int max_bytes) {
     while (total < max_bytes) {
         if (sp_net_term_flag) break;
         ssize_t n = SP_SIG_BLOCKING(recv(fd, sp_net_recv_all_buf + total, (size_t)(max_bytes - total), 0));
+        if (n > 0) SP_HOOK(sp_hook_io_read(fd));
         if (n < 0) {
             if (errno == EINTR) continue;   /* retry rather than truncate */
             if ((errno == EAGAIN || errno == EWOULDBLOCK) && sp_net_wait_io(fd, POLLIN)) continue;
