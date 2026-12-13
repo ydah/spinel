@@ -554,7 +554,7 @@ test-jit: all
 	rm -rf $(JIT_DIR)/prof
 	mkdir -p $(JIT_DIR)/prof
 	FLUXPINEL_PROFILE=$(CURDIR)/$(JIT_DIR)/prof/%p.json ruby test/run.rb $(BUILD)/fluxpinel $(TEST_DIRS) \
-	  > $(JIT_DIR)/profile_run.txt
+	  > $(JIT_DIR)/profile_run.txt || { grep -v '^ok ' $(JIT_DIR)/profile_run.txt; exit 1; }
 	$(RUBY) tools/jit_gen.rb $(JIT_DIR)/jit.rb $(SPINEL)/spinel kernel 1 $(JIT_DIR)/prof/*.json
 	$(MAKE) host HOST=$(JIT_DIR)/host KERNEL=$(JIT_DIR)/jit.rb HOST_INT_OVERFLOW=PROMOTE
 	FLUXPINEL_JIT=force ruby test/run.rb --require kernel/fluxpinel_cruby.rb --require $(JIT_DIR)/jit.rb \
@@ -683,7 +683,7 @@ ifneq ($(FX_IFACE),)
 	rm -rf $(HOST)/jit
 	mkdir -p $(HOST)/jit/prof $(HOST)/jit/so
 	FLUXPINEL_PROFILE=$(CURDIR)/$(HOST)/jit/prof/%p.json ruby test/run.rb $(HOST_REQUIRES) $(HOST)/fluxpinel \
-	  $(TEST_DIRS) test/host > $(HOST)/jit/profile_run.txt
+	  $(TEST_DIRS) test/host > $(HOST)/jit/profile_run.txt || { grep -v '^ok ' $(HOST)/jit/profile_run.txt; exit 1; }
 	info="$$(FLUXPINEL_JIT_INFO=1 FLUXPINEL_JIT_CACHE=$(CURDIR)/$(HOST)/jit/cache $(HOST)/fluxpinel -e '')" && \
 	  dir=$$(echo "$$info" | cut -f3) && base=$$(( ($$(echo "$$info" | cut -f2) / 64 + 1) * 64 )) && \
 	  mkdir -p $$dir && chmod 700 $$dir && \
