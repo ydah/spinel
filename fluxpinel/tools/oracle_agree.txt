@@ -4047,7 +4047,6 @@ gc_minor_thread_tls_first_write
 gc_none_alloc
 gc_obj_budget_mark
 gc_obj_budget_walk
-gc_one_cpu_sweeps_inline
 gc_poly_local_int
 gc_poly_local_root
 gc_poly_local_setjmp
@@ -7378,7 +7377,6 @@ pack_endian_modifiers
 pack_float_directives
 pack_hex_nibbles
 pack_modifier_and_utf8_errors
-pack_nan_sign
 pack_poly_string_nul
 pack_string_directive_conversion
 pack_template_comments
