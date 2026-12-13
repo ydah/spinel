@@ -87,8 +87,9 @@ module Fluxpinel
           File.write(@file, JSON.pretty_generate(all) + "\n")
           $stderr.puts "#{@prog}: #{all['methods'].size} methods in #{FILE}"
         end
-        FileUtils.rm_rf(@part)
         exit status
+      ensure
+        FileUtils.rm_rf(@part)
       end
     end
   end
