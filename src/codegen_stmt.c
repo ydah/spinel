@@ -15024,7 +15024,10 @@ static int acc_str_handle(Compiler *c, int r, Buf *out) {
      (sp_acc_elem), and reads the container, so two threads that fill their
      own elements do not race;
    - the same on a String held in a handle;
-   - an attr_reader's or attr_writer's field, or both for `obj.x += v`.
+   - an attr_reader's or attr_writer's field, or both for `obj.x += v`;
+   - `recv[i] op= v` on an Array or a Hash: as `[]=`, the element read
+     too; `recv[i] ||= v` and `&&= v`: as `[]` (the write, only when they
+     store, is iow_acc_open's).
    0 for any other call, and for one whose receiver has a side effect (it
    is emitted twice). With out NULL, only whether it has any. */
 int acc_call_text(Compiler *c, int id, Buf *out) {
@@ -15032,12 +15035,14 @@ int acc_call_text(Compiler *c, int id, Buf *out) {
   if (!g_opt_instrument_access || id == g_acc_done) return 0;
   NodeKind k = nt_kind(nt, id);
   int opw = k == NK_CallOperatorWriteNode || k == NK_CallOrWriteNode || k == NK_CallAndWriteNode;
-  if (k != NK_CallNode && !opw) return 0;
+  int idxw = k == NK_IndexOperatorWriteNode || k == NK_IndexOrWriteNode || k == NK_IndexAndWriteNode;
+  if (k != NK_CallNode && !opw && !idxw) return 0;
   int r = nt_ref(nt, id, "receiver");
   if (!acc_plain_recv(nt, r)) return 0;
   TyKind t = repr_of(c, r).as_ty;
-  const char *name = opw && nt_str(nt, id, "read_name") ? nt_str(nt, id, "read_name") : nt_str(nt, id, "name");
+  const char *name = idxw ? (k == NK_IndexOperatorWriteNode ? "[]=" : "[]") : opw && nt_str(nt, id, "read_name") ? nt_str(nt, id, "read_name") : nt_str(nt, id, "name");
   if (!name) return 0;
+  if (idxw && !ty_is_array(t) && !ty_is_hash(t)) return 0;
   if (ty_is_object(t) && !comp_ty_value_obj(c, t)) {
     int cid = ty_object_class(t), iv = -1, write = 0;
     char ivn[260];
@@ -15072,6 +15077,8 @@ int acc_call_text(Compiler *c, int id, Buf *out) {
   int an = nt_ref(nt, id, "arguments"), argc = 0;
   const int *av = an >= 0 ? nt_arr(nt, an, "arguments", &argc) : NULL;
   int blk = nt_ref(nt, id, "block") >= 0;
+  /* (an index write's arguments are the index alone; the value is apart) */
+  if (idxw) { if (argc != 1 || blk) return 0; if (k == NK_IndexOperatorWriteNode) argc = 2; }
   const BuiltinOp *op = ty_is_array(t) ? bop_find(BOP_ANY_ARRAY, name, argc, blk) :
                         ty_is_hash(t) ? bop_find(BOP_ANY_HASH, name, argc, blk) :
                         t == TY_STRING ? bop_find(TY_STRING, name, argc, blk) : NULL;
@@ -15092,8 +15099,11 @@ int acc_call_text(Compiler *c, int id, Buf *out) {
     g_opt_instrument_access = 0;
     emit_expr(c, av[0], &ib);
     g_opt_instrument_access = 1;
-    buf_printf(out, "sp_acc_read((const void *)(%s), %d), %s(sp_acc_elem((%s), (%s)), %d)",
-               rb.p, site, argc == 2 ? "sp_acc_write" : "sp_acc_read", rb.p, ib.p, site);
+    buf_printf(out, "sp_acc_read((const void *)(%s), %d), ", rb.p, site);
+    /* (`a[i] op= v` reads the element first) */
+    if (k == NK_IndexOperatorWriteNode) buf_printf(out, "sp_acc_read(sp_acc_elem((%s), (%s)), %d), ", rb.p, ib.p, site);
+    buf_printf(out, "%s(sp_acc_elem((%s), (%s)), %d)",
+               argc == 2 ? "sp_acc_write" : "sp_acc_read", rb.p, ib.p, site);
     free(ib.p);
   }
   /* a Hash's `[]` runs its default block, which may store: a write then */
@@ -26753,6 +26763,39 @@ void emit_index_op_write(Compiler *c, int id, Buf *b, int indent) {
 
 /* h[k] &&= v  /  h[k] ||= v  /  a[i] &&= v  /  a[i] ||= v.
    IndexAndWriteNode / IndexOrWriteNode. Receiver and key evaluated once. */
+/* --instrument=access: `h[k] ||= v` and `&&=` write only when they store,
+   so the write goes in the branch that stores; acc_call_text gives the
+   read (iow_acc_read in an expression; the statement's own in
+   emit_stmt_inner). _t<ta> is the receiver, _t<tb> an Array's index (elem). */
+static int iow_acc_on(Compiler *c, int id) {
+  int sv = g_acc_done; g_acc_done = -1;
+  int on = acc_call_text(c, id, NULL);
+  g_acc_done = sv;
+  return on;
+}
+void iow_acc_read(Compiler *c, int id, Buf *b) {
+  if (!iow_acc_on(c, id)) return;
+  Buf ab; memset(&ab, 0, sizeof ab);
+  int sv = g_acc_done; g_acc_done = -1;
+  acc_call_text(c, id, &ab);
+  g_acc_done = sv;
+  buf_printf(b, " %s;", ab.p);
+  free(ab.p);
+}
+int iow_acc_write(Compiler *c, int id, int ta, int tb, int elem, Buf *b) {
+  if (!iow_acc_on(c, id)) return 0;
+  if (elem) buf_printf(b, "sp_acc_write(sp_acc_elem(_t%d, _t%d), %d); ", ta, tb, acc_site(c, id));
+  else buf_printf(b, "sp_acc_write((const void *)_t%d, %d); ", ta, acc_site(c, id));
+  return 1;
+}
+/* (the statement form: a block iow_acc_close ends) */
+static int iow_acc_open(Compiler *c, int id, int ta, int tb, int elem, Buf *b) {
+  if (!iow_acc_on(c, id)) return 0;
+  buf_puts(b, "{ ");
+  return iow_acc_write(c, id, ta, tb, elem, b);
+}
+static void iow_acc_close(int on, Buf *b) { if (on) buf_puts(b, "; }"); }
+
 void emit_index_and_or_write(Compiler *c, int id, Buf *b, int indent, int is_or) {
   const NodeTable *nt = c->nt;
   int recv = nt_ref(nt, id, "receiver");
@@ -26807,10 +26850,12 @@ void emit_index_and_or_write(Compiler *c, int id, Buf *b, int indent, int is_or)
     const char *rs = ok ? "_okey" : "";
     if (vt == TY_POLY) {
       buf_printf(b, "if (%ssp_poly_truthy(sp_%sHash_get(_t%d, _t%d))) ", is_or ? "!" : "", hn, ta, tb);
+      int acc = iow_acc_open(c, id, ta, tb, 0, b);
       int open = 0;
       char *rhs = iow_frozen_hash_rhs(iow_guarded_rhs(c, v, IOW_RHS_BOXED, b, &open), ta, rt);
       buf_printf(b, "sp_%sHash_set(_t%d, _t%d, %s)", hn, ta, tb, rhs);
       iow_guard_close(rhs, open, b);
+      iow_acc_close(acc, b);
     }
     else {
       /* `h[k] ||= v` is `h[k] || (h[k] = v)`: it is the READ that decides, and
@@ -26825,6 +26870,7 @@ void emit_index_and_or_write(Compiler *c, int id, Buf *b, int indent, int is_or)
       else buf_printf(b, "%s _t%d = sp_%sHash_get%s(_t%d, %s); if (", c_type_name(vt), tc, hn, rs, ta, rk);
       emit_slot_nil_test(c, vt, tc, is_or, b);
       buf_puts(b, ") ");
+      int acc = iow_acc_open(c, id, ta, tb, 0, b);
       int open = 0, oset = 0;
       char *rhs = iow_frozen_hash_rhs(iow_guarded_hash_rhs(c, v, rt, b, &open, &oset), ta, rt);
       /* (the value as the Hash holds it, emit_typed_elem_hold) */
@@ -26832,6 +26878,7 @@ void emit_index_and_or_write(Compiler *c, int id, Buf *b, int indent, int is_or)
       emit_typed_elem_hold(c, v, rt, rhs, b);
       buf_puts(b, ")");
       iow_guard_close(rhs, open, b);
+      iow_acc_close(acc, b);
     }
     buf_puts(b, "; }\n");
     return;
@@ -26857,6 +26904,7 @@ void emit_index_and_or_write(Compiler *c, int id, Buf *b, int indent, int is_or)
     default:
       unsupported(c, id, "index and/or write (array type)"); return;
     }
+    int acc = iow_acc_open(c, id, ta, tb, 1, b);
     int open = 0;
     /* a value that can be nil goes into an Integer or Float array with its
        nil (oset), read boxed and unboxed with it */
@@ -26873,6 +26921,7 @@ void emit_index_and_or_write(Compiler *c, int id, Buf *b, int indent, int is_or)
     }
     buf_puts(b, ")");
     iow_guard_close(rhs, open, b);
+    iow_acc_close(acc, b);
     buf_puts(b, "; }\n");
     return;
   }

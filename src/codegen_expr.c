@@ -6951,7 +6951,9 @@ static void emit_index_or_str_array(Compiler *c, int id, int ir, int idx, int iv
   { int ops[2] = { idx, iv }; emit_index_recv_root(c, irt, id, ir, ops, 2, ta, 1, b); }
   emit_captured_init(c, CE_INT, idx, "sp_int", tb, b);
   buf_printf(b, "sp_String *_t%d = sp_StrArray_get_e(_t%d, _t%d);", tc, ta, tb);
+  iow_acc_read(c, id, b);
   buf_printf(b, " if (%s_t%d) { ", is_or ? "!" : "", tc);
+  iow_acc_write(c, id, ta, tb, 1, b);
   Buf pre = {0}, rvb = {0}, *svp = cg_pre_capture(&pre);
   emit_expr(c, iv, &rvb);
   cg_pre_restore(svp);
@@ -7330,7 +7332,9 @@ static void emit_expr_node(Compiler *c, int id, Buf *b) {
       { int ops[2] = { iav[0], iv }; emit_index_recv_root(c, irt, id, ir, ops, 2, ta2, 1, b); }
       emit_captured_init(c, CE_INT, iav[0], "sp_int", tb2, b);
       buf_printf(b, "sp_RbVal _t%d = sp_PolyArray_get(_t%d, _t%d);", tc2, ta2, tb2);
+      iow_acc_read(c, id, b);
       buf_printf(b, " if (%ssp_poly_truthy(_t%d)) { ", is_or2 ? "!" : "", tc2);
+      iow_acc_write(c, id, ta2, tb2, 1, b);
       emit_guarded_poly_slot_assign(c, iv, tc2, b);
       buf_printf(b, "; sp_PolyArray_set(_t%d, _t%d, _t%d); } _t%d; })", ta2, tb2, tc2, tc2);
     }
@@ -7345,7 +7349,9 @@ static void emit_expr_node(Compiler *c, int id, Buf *b) {
       { int ops[2] = { iav[0], iv }; emit_index_recv_root(c, irt, id, ir, ops, 2, ta2, 1, b); }
       emit_captured_init(c, CE_INT, iav[0], "sp_int", tb2, b);
       buf_printf(b, "%s _t%d = sp_%sArray_oget(_t%d, _t%d);", oint_ctype(et), tc2, k, ta2, tb2);
+      iow_acc_read(c, id, b);
       buf_printf(b, " if (%s_t%d.nil) { ", is_or2 ? "" : "!", tc2);
+      iow_acc_write(c, id, ta2, tb2, 1, b);
       emit_guarded_oint_slot_assign(c, iv, et, tc2, b);
       buf_printf(b, "; sp_%sArray_oset(_t%d, _t%d, _t%d); } _t%d%s; })", k, ta2, tb2, tc2, tc2, repr_opt_producer(c, id) ? "" : ".v");
     }
@@ -7384,7 +7390,9 @@ static void emit_expr_node(Compiler *c, int id, Buf *b) {
       const char *rs = ok ? "_okey" : "";
       if (vt == TY_POLY) {
         buf_printf(b, "sp_RbVal _t%d = sp_%sHash_get(_t%d, _t%d);", tc2, hn, ta2, tb2);
+        iow_acc_read(c, id, b);
         buf_printf(b, " if (%ssp_poly_truthy(_t%d)) { ", is_or2 ? "!" : "", tc2);
+        iow_acc_write(c, id, ta2, tb2, 0, b);
         emit_guarded_poly_slot_assign(c, iv, tc2, b);
         buf_printf(b, "; if (sp_gc_is_frozen(_t%d)) sp_raise_frozen_hash_at(_t%d, %s);", ta2, ta2, hash_box_cls(irt));
         buf_printf(b, " sp_%sHash_set(_t%d, _t%d, _t%d); } _t%d; })", hn, ta2, tb2, tc2, tc2);
@@ -7395,7 +7403,9 @@ static void emit_expr_node(Compiler *c, int id, Buf *b) {
            value widened the hash to poly), and the expression answers the
            slot: its oint where the consumer takes one, else the value */
         buf_printf(b, "%s _t%d = sp_%sHash_oget%s(_t%d, %s);", oint_ctype(vt), tc2, hn, rs, ta2, rk);
+        iow_acc_read(c, id, b);
         buf_printf(b, " if (%s_t%d.nil) { ", is_or2 ? "" : "!", tc2);
+        iow_acc_write(c, id, ta2, tb2, 0, b);
         { Buf vpre = {0}, rvb = {0}, *svp = cg_pre_capture(&vpre);
           emit_expr(c, iv, &rvb);
           cg_pre_restore(svp);
@@ -7412,7 +7422,9 @@ static void emit_expr_node(Compiler *c, int id, Buf *b) {
            is read as that handle, a miss takes the value's (emit_typed_elem_hold),
            which the Hash stores, and the expression answers its bytes */
         buf_printf(b, "sp_String *_t%d = sp_%sHash_get%s%s(_t%d, %s);", tc2, hn, rs, typed_elem_store_sfx(irt), ta2, rk);
+        iow_acc_read(c, id, b);
         buf_printf(b, " if (%s_t%d) { ", is_or2 ? "!" : "", tc2);
+        iow_acc_write(c, id, ta2, tb2, 0, b);
         Buf vpre = {0}, rvb = {0}, *svp = cg_pre_capture(&vpre);
         emit_expr(c, iv, &rvb);
         cg_pre_restore(svp);
@@ -7425,9 +7437,11 @@ static void emit_expr_node(Compiler *c, int id, Buf *b) {
       }
       else {
         buf_printf(b, "%s _t%d = sp_%sHash_get%s(_t%d, %s);", c_type_name(vt), tc2, hn, rs, ta2, rk);
+        iow_acc_read(c, id, b);
         buf_puts(b, " if (");
         emit_slot_nil_test(c, vt, tc2, is_or2, b);
         buf_puts(b, ") { ");
+        iow_acc_write(c, id, ta2, tb2, 0, b);
         emit_guarded_slot_assign(c, iv, tc2, b);
         buf_printf(b, "; if (sp_gc_is_frozen(_t%d)) sp_raise_frozen_hash_at(_t%d, %s);", ta2, ta2, hash_box_cls(irt));
         buf_printf(b, " sp_%sHash_set(_t%d, %s, _t%d); } _t%d; })", hn, ta2, sk, tc2, tc2);
@@ -7443,7 +7457,9 @@ static void emit_expr_node(Compiler *c, int id, Buf *b) {
       if (kt2 == TY_INT) {
         emit_captured_init(c, CE_INT, iav[0], "sp_int", tb2, b);
         buf_printf(b, "sp_RbVal _t%d = sp_poly_arr_get_hash(_t%d, _t%d);", tc2, ta2, tb2);
+        iow_acc_read(c, id, b);
         buf_printf(b, " if (%ssp_poly_truthy(_t%d)) { ", is_or2 ? "!" : "", tc2);
+        iow_acc_write(c, id, ta2, tb2, 0, b);
         emit_guarded_poly_slot_assign(c, iv, tc2, b);
         buf_printf(b, "; sp_poly_arr_set_hash(_t%d, _t%d, _t%d); } _t%d; })", ta2, tb2, tc2, tc2);
       }
@@ -7451,7 +7467,9 @@ static void emit_expr_node(Compiler *c, int id, Buf *b) {
         emit_captured_init(c, CE_EXPR, iav[0], "const char *", tb2, b);
         buf_printf(b, "SP_GC_ROOT_STR(_t%d); ", tb2);
         buf_printf(b, "sp_RbVal _t%d = sp_poly_get_str(_t%d, _t%d);", tc2, ta2, tb2);
+        iow_acc_read(c, id, b);
         buf_printf(b, " if (%ssp_poly_truthy(_t%d)) { ", is_or2 ? "!" : "", tc2);
+        iow_acc_write(c, id, ta2, tb2, 0, b);
         emit_guarded_poly_slot_assign(c, iv, tc2, b);
         buf_printf(b, "; sp_poly_set_str(_t%d, _t%d, _t%d); } _t%d; })", ta2, tb2, tc2, tc2);
       }
@@ -7460,7 +7478,9 @@ static void emit_expr_node(Compiler *c, int id, Buf *b) {
         emit_captured_init(c, CE_BOXED, iav[0], "sp_RbVal", tb2, b);
         buf_printf(b, "SP_GC_ROOT_RBVAL(_t%d); ", tb2);
         buf_printf(b, "sp_RbVal _t%d = sp_poly_index_poly(_t%d, _t%d);", tc2, ta2, tb2);
+        iow_acc_read(c, id, b);
         buf_printf(b, " if (%ssp_poly_truthy(_t%d)) { ", is_or2 ? "!" : "", tc2);
+        iow_acc_write(c, id, ta2, tb2, 0, b);
         emit_guarded_poly_slot_assign(c, iv, tc2, b);
         buf_printf(b, "; sp_poly_set_poly(_t%d, _t%d, _t%d); } _t%d; })", ta2, tb2, tc2, tc2);
       }

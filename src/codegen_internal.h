@@ -1160,6 +1160,8 @@ void emit_line_directive(Compiler *c, int id, Buf *b);
 /* --instrument=access (lib/sp_access.h) */
 int acc_site(Compiler *c, int id);
 int acc_call_text(Compiler *c, int id, Buf *out);
+void iow_acc_read(Compiler *c, int id, Buf *b);
+int iow_acc_write(Compiler *c, int id, int ta, int tb, int elem, Buf *b);
 int acc_var_ref(Compiler *c, int id, Buf *ref);
 int acc_cell_ref(Compiler *c, int id, const char *nm, Buf *ref);
 int acc_static_ref(Compiler *c, int id, Buf *ref);
