@@ -18,3 +18,4 @@ p T::BIG
 p T::FLAG
 p T::NEST.flatten.sum
 p T::MAYBE_NIL, T::NIL_VALUE
+p T::CYCLE.size, T::CYCLE[1].equal?(T::CYCLE)
