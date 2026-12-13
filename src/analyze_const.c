@@ -914,6 +914,13 @@ int an_const_read_is_value(Compiler *c, int id) {
    literal of the value would infer: an Array of Integers alone is an
    sp_IntArray, a Hash of Strings to Integers an sp_StrIntHash. A value no
    narrower kind holds is boxed (TY_POLY). */
+static TyKind baked_kind(Compiler *c, Mv v);
+/* the kind of a part of a value, as its container needs it: a scalar's, or
+   TY_POLY for any other (not walked: a part can hold its container) */
+static TyKind baked_part(Compiler *c, Mv v) {
+  return v.k == MV_ARR || v.k == MV_HASH || v.k == MV_RANGE || v.k == MV_OBJ ? TY_POLY : baked_kind(c, v);
+}
+
 static TyKind baked_kind(Compiler *c, Mv v) {
   switch (v.k) {
   case MV_NIL: return TY_NIL;
@@ -925,21 +932,21 @@ static TyKind baked_kind(Compiler *c, Mv v) {
   case MV_SYM: return TY_SYMBOL;
   case MV_RANGE: {
     /* (an end of nil: a beginless or endless Range of the other's kind) */
-    TyKind b = baked_kind(c, v.a[0]), e = baked_kind(c, v.a[1]);
+    TyKind b = baked_part(c, v.a[0]), e = baked_part(c, v.a[1]);
     TyKind t = b == TY_NIL ? e : e == TY_NIL || e == b ? b : TY_UNKNOWN;
     return t == TY_INT ? TY_RANGE : t == TY_FLOAT ? TY_FLOAT_RANGE : t == TY_STRING ? TY_STR_RANGE : TY_POLY;
   }
   case MV_ARR: {
-    TyKind e = v.n ? baked_kind(c, v.a[0]) : TY_UNKNOWN;
+    TyKind e = v.n ? baked_part(c, v.a[0]) : TY_UNKNOWN;
     for (int i = 1; i < v.n && e != TY_UNKNOWN; i++)
-      if (baked_kind(c, v.a[i]) != e) e = TY_UNKNOWN;
+      if (baked_part(c, v.a[i]) != e) e = TY_UNKNOWN;
     return e == TY_INT || e == TY_FLOAT || e == TY_STRING ? ty_array_of(e) : TY_POLY_ARRAY;
   }
   case MV_HASH: {
-    TyKind k = v.n ? baked_kind(c, v.a[0]) : TY_UNKNOWN, e = v.n ? baked_kind(c, v.a[1]) : TY_UNKNOWN;
+    TyKind k = v.n ? baked_part(c, v.a[0]) : TY_UNKNOWN, e = v.n ? baked_part(c, v.a[1]) : TY_UNKNOWN;
     for (int i = 1; i < v.n; i++) {
-      if (baked_kind(c, v.a[2 * i]) != k) k = TY_UNKNOWN;
-      if (baked_kind(c, v.a[2 * i + 1]) != e) e = TY_UNKNOWN;
+      if (baked_part(c, v.a[2 * i]) != k) k = TY_UNKNOWN;
+      if (baked_part(c, v.a[2 * i + 1]) != e) e = TY_UNKNOWN;
     }
     if (k == TY_SYMBOL) return TY_SYM_POLY_HASH;
     if (k != TY_STRING && k != TY_INT) return TY_POLY_POLY_HASH;

@@ -10,6 +10,12 @@ def pick(k) = k == 1 ? [1, 2] : ["a", :b]
 def find(h, k) = h[k]
 def count(n) = n.times.map { |i| i.even? ? i : i.to_s }
 
+def cycle
+  a = [1]
+  a << a
+  a
+end
+
 module T
   # spinel: bake
   BYNAME = %w[x y z].each_with_index.to_h.freeze
@@ -53,5 +59,6 @@ module T
   MAYBE_NIL = [1, 2].map { |v| v > 1 ? v : nil }
   # spinel: bake
   NIL_VALUE = { "a" => 1, "b" => 2 }.transform_values { |v| v > 1 ? v : nil }
+  # spinel: bake
+  CYCLE = cycle
 end
-
