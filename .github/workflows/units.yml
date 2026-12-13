@@ -4,10 +4,10 @@ name: Units
 # runs Fluxpinel's checks. It joins make gate once its results stay green.
 on:
   push:
-    branches: [master]
+    branches: [master, units-runtime, units-iface]
     paths: ['src/**', 'lib/**', 'tools/**', 'test/units/**', 'test/scale/gen_units.sh', 'Makefile', 'mk/**']
   pull_request:
-    branches: [master]
+    branches: [master, units-runtime, units-iface]
     paths: ['src/**', 'lib/**', 'tools/**', 'test/units/**', 'test/scale/gen_units.sh', 'Makefile', 'mk/**']
   workflow_dispatch:
 
