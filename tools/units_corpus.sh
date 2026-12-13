@@ -40,7 +40,10 @@ one() {   # FILE: prints PASS, SKIP, or FAIL and why
   fi
   if command -v timeout >/dev/null 2>&1; then timeout "$to" "$d/a" > "$d/out" 2>/dev/null </dev/null
   else "$d/a" > "$d/out" 2>/dev/null </dev/null; fi
-  if cmp -s "$d/out" "$f.expected"; then echo "PASS $n"; else echo "FAIL $n (output)"; fi
+  # (a line's trailing CR dropped on both sides, as make test does: STRIP_CR)
+  cr=$(printf "\r")
+  LC_ALL=C sed "s/$cr\$//" "$d/out" > "$d/out.n"; LC_ALL=C sed "s/$cr\$//" "$f.expected" > "$d/exp.n"
+  if cmp -s "$d/out.n" "$d/exp.n"; then echo "PASS $n"; else echo "FAIL $n (output)"; fi
   rm -rf "$d"
 }
 # (one program: units_corpus.sh --one TMP FILE, run by the loop below)
