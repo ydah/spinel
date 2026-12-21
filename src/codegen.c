@@ -10081,6 +10081,18 @@ static void emit_lambda_home_enter(Buf *b) {
 static void emit_env_load(Compiler *c, Scope *dm, Buf *b, NameSet *caps, char *capst, size_t cap);
 static void emit_env_decl(Compiler *c, const Scope *dm);
 static int rbs_method_type_into(Compiler *c, Buf *b, Scope *s);
+/* The end of the RBS parameter at p: its `,` or the list's `)`, past any
+   `,` inside `Hash[K, V]`, a tuple or a proc type (the NUL if none). */
+static const char *sig_param_end(const char *p) {
+  int depth = 0;
+  for (; *p; p++) {
+    if (*p == '[' || *p == '(' || *p == '{') depth++;
+    else if ((*p == ']' || *p == ')' || *p == '}') && depth-- == 0) return p;
+    else if (*p == ',' && depth == 0) return p;
+  }
+  return p;
+}
+
 static int unit_class_is_module(Compiler *c, int ci) {
   return ci >= 0 && ci < c->nclasses && comp_class_is_module(c, &c->classes[ci]);
 }
@@ -10180,8 +10192,13 @@ static void unit_check(Compiler *c) {
     if (!single && !sp_streq(name, "initialize") && comp_method_vis_in_chain(c, ci, name) != SP_VIS_PUBLIC)
       unit_refuse("--iface %s: %s is not public, so no other unit can call it", own->path, what, "");
     int declared = 0;
-    const char *open = strchr(m->sig, '('), *close = strchr(m->sig, ')');
-    if (open && close && close > open + 1) { declared = 1; for (const char *q = open + 1; q < close; q++) if (*q == ',') declared++; }
+    const char *open = strchr(m->sig, '(');
+    if (open && open[1] != ')')
+      for (const char *q = open + 1;; q++) {
+        declared++;
+        q = sig_param_end(q);
+        if (*q != ',') break;
+      }
     if (s->nparams != declared || s->rest_idx >= 0 || s->nrequired != s->nparams)
       unit_refuse("--iface %s: %s must take exactly the required parameters of its interface (%s)", own->path, what, m->sig);
     /* ponytail: a method of an included module is compiled once per class
@@ -10195,7 +10212,9 @@ static void unit_check(Compiler *c) {
     for (int i = 0; i <= s->nparams; i++) {
       char dt[256], gt[256];
       int last = i == s->nparams;
-      const char *de = last ? NULL : strpbrk(dp, ",)"), *ge = last ? NULL : strpbrk(gp, ",)");
+      const char *de = last ? NULL : sig_param_end(dp), *ge = last ? NULL : sig_param_end(gp);
+      if (de && !*de) de = NULL;
+      if (ge && !*ge) ge = NULL;
       if (last) {
         const char *da = strstr(m->sig, "-> "), *ga = strstr(got.p ? got.p : "", "-> ");
         snprintf(dt, sizeof dt, "%s", da ? da + 3 : "");
