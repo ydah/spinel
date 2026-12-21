@@ -176,7 +176,8 @@ one line that names `make fluxpinel`.
 
 Spinel can read RBS files to seed the analyzer. When invoked with
 `--rbs DIR`, `spinel` runs `spinel_rbs_extract` over a directory of
-`*.rbs` files (the same layout `rbs` and Steep use) and feeds the
+`*.rbs` files (the same layout `rbs` and Steep use; `--rbs` may be given
+more than once, and may name a single file) and feeds the
 resulting seed into the analyzer. A signature Spinel cannot represent
 is dropped, and inference falls back to what it would infer anyway. One
 it can is an assertion, not a hint: it pins the slot. A contradiction
@@ -530,7 +531,9 @@ Override install prefix: `make install PREFIX=$HOME/.local`
 
 [Prism](https://github.com/ruby/prism) is the Ruby parser used by
 `spinel_parse`. `make deps` downloads the prism gem tarball from
-rubygems.org and extracts its C sources to `vendor/prism`. If you
+rubygems.org and extracts its C sources to `vendor/prism` (and the rbs
+gem's C parser to `vendor/rbs`); `make deps GEMS_URL=...` fetches them
+from a rubygems.org mirror instead. If you
 already have the prism gem installed, the build auto-detects it; you
 can also point at a custom location with `PRISM_DIR=/path/to/prism`.
 

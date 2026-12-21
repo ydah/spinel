@@ -510,8 +510,8 @@ const char *sp_file_readlink(const char *path) {SP_GC_ROOT_STR(path); sp_file_pa
 /* `exception: false` asks Kernel#Complex / #Rational for nil rather than a
    raise on an unparseable String. The parsers below set this instead of
    raising while it is on; the caller reads it back and answers nil (#3893). */
-sp_bool sp_convert_soft = 0;
-sp_bool sp_convert_failed = 0;
+SP_TLS sp_bool sp_convert_soft = 0;
+SP_TLS sp_bool sp_convert_failed = 0;
 /* A rational-syntax denominator written as digits that reads zero raises
    ZeroDivisionError, as CRuby's does, with `exception: false` too. The raise
    leaves the parse before its caller clears sp_convert_soft, so it is
@@ -545,7 +545,7 @@ static double sp_c_num(const char *p, char **end) {
   }
   size_t n = (size_t)(q - p), k = 0;
   char sb[64], *buf = n < sizeof sb ? sb : (char *)malloc(n + 1);
-  if (!buf) sp_raise_cls("NoMemoryError", "failed to allocate memory");
+  if (!buf) { sp_convert_soft = 0; sp_raise_cls("NoMemoryError", "failed to allocate memory"); }
   for (const char *c = p; c < q; c++) if (*c != '_') buf[k++] = *c;
   buf[k] = '\0';
   double v = strtod(buf, NULL);
@@ -1441,11 +1441,12 @@ const char *sp_file_join(const char **parts, int n) {
 }
 
 sp_StrArray *sp_file_readlines_sep(const char *path, const char *sep, sp_bool chomp);
+FILE *sp_fopen_waits(const char *path, const char *mode);   /* (below, beside File.open) */
 sp_StrArray *sp_file_readlines(const char *path) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
   if (sp_rs_set) return sp_file_readlines_sep(path, sp_rs, 0);   /* an assigned `$/` */
   sp_StrArray *a = sp_StrArray_new();
   SP_GC_ROOT(a);
-  FILE *_fp = fopen(path ? path : "", "r");
+  FILE *_fp = sp_fopen_waits(path ? path : "", "r");
   /* a file that can't be opened raises, as CRuby's (Errno::ENOENT, ...) */
   if (!_fp) sp_file_raise_errno("rb_sysopen", path);
   /* getline answers each line whole, however long, as ARGF's gets reads it */
@@ -1469,7 +1470,7 @@ sp_StrArray *sp_file_readlines_chomp(const char *path) {SP_GC_ROOT_STR(path); sp
   if (sp_rs_set) return sp_file_readlines_sep(path, sp_rs, 1);
   sp_StrArray *a = sp_StrArray_new();
   SP_GC_ROOT(a);
-  FILE *_fp = fopen(path ? path : "", "r");
+  FILE *_fp = sp_fopen_waits(path ? path : "", "r");
   /* a file that can't be opened raises, as CRuby's (Errno::ENOENT, ...) */
   if (!_fp) sp_file_raise_errno("rb_sysopen", path);
   char *_buf = NULL;
@@ -1745,7 +1746,7 @@ const char *sp_slurp_stream_parked(sp_File *f) {SP_GC_ROOT(f);
 }
 
 const char *sp_file_read(const char *path) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
-  FILE *f = fopen(path, "r");
+  FILE *f = sp_fopen_waits(path, "r");
   if (!f) {
     int e = errno;
     if (e == EISDIR) {
@@ -1821,7 +1822,7 @@ sp_Time sp_filev_birthtime(const char *path) {SP_GC_ROOT_STR(path);  /* (#2985) 
   struct stat st;
   if (stat(path, &st) == -1) sp_file_raise_errno("rb_file_s_birthtime", path);
   return (sp_Time){(int64_t)st.st_birthtimespec.tv_sec, (int32_t)st.st_birthtimespec.tv_nsec, 0};
-#elif defined(__linux__) && defined(STATX_BTIME)
+#elif defined(__linux__) && defined(STATX_BTIME) && !(defined(__ANDROID__) && __ANDROID_API__ < 30)
   /* a statx that fails is the path's Errno (a missing file is ENOENT, as in
      CRuby's rb_file_s_birthtime); only a filesystem that answers without a
      birth time is the NotImplementedError */
@@ -2171,6 +2172,11 @@ sp_RbVal sp_process_setproctitle(sp_String *h) {
     setproctitle("-%.*s", (int)(lim - 13), t);
   }
 #endif
+#ifdef __OpenBSD__
+  /* ps there reads the kernel's copy too, not this memory: setproctitle(3) shows "<program>: <title>", as it
+     does for CRuby, which passes the whole String to it (libc cuts a title at its own buffer) */
+  if (sp_title_len) setproctitle("%.*s", (int)h->len, t);
+#endif
   return sp_box_obj(h, SP_BUILTIN_STRBUF);
 }
 const char *sp_process_argv0(void) { return sp_env_str(sp_title_argv0); }
@@ -2232,7 +2238,7 @@ sp_IntArray *sp_file_binread_bytes(const char *path) {SP_GC_ROOT_STR(path); sp_f
   if (sp_file_directory(path)) {
     sp_raise_cls("Errno::EISDIR", sp_sprintf("Is a directory @ io_fread - %s", path));
   }
-  FILE *f = fopen(path, "rb");
+  FILE *f = sp_fopen_waits(path, "rb");
   sp_IntArray *a = sp_IntArray_new();
   if (!f) {
     sp_raise_cls(errno == ENOENT ? "Errno::ENOENT" : errno == EACCES ? "Errno::EACCES" : "RuntimeError",
@@ -2337,7 +2343,7 @@ const char *sp_str_splice_at(const char *s, sp_int from, sp_int n, const char *v
   return r;
 }
 
-sp_int sp_poly_cmp_int_arrays(sp_RbVal a, sp_RbVal b, sp_bool *comparable) {
+sp_int sp_poly_cmp_int_arrays(sp_RbVal a, sp_RbVal b, sp_bool *comparable) { a = sp_arr_res(a); b = sp_arr_res(b);
   if (a.tag != SP_TAG_OBJ || b.tag != SP_TAG_OBJ ||
       a.cls_id != SP_BUILTIN_INT_ARRAY || b.cls_id != SP_BUILTIN_INT_ARRAY) { *comparable = FALSE; return 0; }
   sp_IntArray *x = (sp_IntArray *)a.v.p, *y = (sp_IntArray *)b.v.p;
@@ -2376,15 +2382,19 @@ SP_NORETURN static void sp_typed_replace_elem_error(sp_RbVal v, const char *kind
 /* A typed array replaced from an array of another kind takes each element as
    the boxed []= stores one: its own kind, nil as its nil, an Integer into a
    Float array; any other element raises before the receiver changes. */
-static void sp_typed_array_replace_boxed(sp_RbVal recv, sp_RbVal src) {
+static void sp_typed_array_replace_boxed(sp_RbVal recv, sp_RbVal src) { recv = sp_arr_res(recv);
   SP_GC_ROOT_RBVAL(recv); SP_GC_ROOT_RBVAL(src);
-  sp_int frozen = recv.cls_id == SP_BUILTIN_INT_ARRAY ? ((sp_IntArray *)recv.v.p)->frozen
+  sp_int frozen = recv.cls_id == SP_BUILTIN_INT_ARRAY || recv.cls_id == SP_BUILTIN_SYM_ARRAY ? ((sp_IntArray *)recv.v.p)->frozen
                 : recv.cls_id == SP_BUILTIN_FLT_ARRAY ? ((sp_FloatArray *)recv.v.p)->frozen
                 : recv.cls_id == SP_BUILTIN_STR_ARRAY ? ((sp_StrArray *)recv.v.p)->frozen
                 : ((sp_PtrArray *)recv.v.p)->frozen;
   if (frozen) { sp_raise_frozen_array_at(recv.v.p, recv.cls_id); return; }
   sp_PolyArray *els = sp_PolyArray_new(); SP_GC_ROOT(els);
   sp_poly_replace(sp_box_poly_array(els), src);
+  /* an element the typed array cannot hold: it becomes a general Array,
+     which takes them all */
+  recv = sp_arr_for_store_all(recv, els);
+  if (recv.cls_id == SP_BUILTIN_POLY_ARRAY) { sp_poly_replace(recv, sp_box_poly_array(els)); return; }
   switch (recv.cls_id) {
     case SP_BUILTIN_INT_ARRAY: {
       sp_IntArray *st = sp_IntArray_new(); SP_GC_ROOT(st);
@@ -2393,6 +2403,16 @@ static void sp_typed_array_replace_boxed(sp_RbVal recv, sp_RbVal src) {
         if (e.tag == SP_TAG_INT) sp_IntArray_push(st, e.v.i);
         else if (e.tag == SP_TAG_NIL) sp_IntArray_push_nil(st);
         else sp_typed_replace_elem_error(e, "Integer");
+      }
+      sp_IntArray_replace((sp_IntArray *)recv.v.p, st);
+      break;
+    }
+    case SP_BUILTIN_SYM_ARRAY: {
+      sp_IntArray *st = sp_IntArray_new(); SP_GC_ROOT(st);
+      for (sp_int i = 0; i < els->len; i++) {
+        sp_RbVal e = els->data[i];
+        if (e.tag == SP_TAG_SYM) sp_IntArray_push(st, e.v.i);
+        else sp_typed_replace_elem_error(e, "Symbol");
       }
       sp_IntArray_replace((sp_IntArray *)recv.v.p, st);
       break;
@@ -2432,7 +2452,7 @@ static void sp_typed_array_replace_boxed(sp_RbVal recv, sp_RbVal src) {
   }
 }
 
-sp_RbVal sp_poly_replace(sp_RbVal recv, sp_RbVal src) {SP_GC_ROOT_RBVAL(recv);SP_GC_ROOT_RBVAL(src);
+sp_RbVal sp_poly_replace(sp_RbVal recv, sp_RbVal src) {recv = sp_arr_res(recv); src = sp_arr_res(src);SP_GC_ROOT_RBVAL(recv);SP_GC_ROOT_RBVAL(src);
   if (recv.tag != SP_TAG_OBJ) return recv;
   /* String#replace on a shared-mutable handle: swap the buffer contents in
      place, from a plain string box or another handle (#3227). The receiver
@@ -2445,6 +2465,8 @@ sp_RbVal sp_poly_replace(sp_RbVal recv, sp_RbVal src) {SP_GC_ROOT_RBVAL(recv);SP
   }
   if (src.tag != SP_TAG_OBJ) return recv;
   if (recv.cls_id == SP_BUILTIN_INT_ARRAY && src.cls_id == SP_BUILTIN_INT_ARRAY)
+    sp_IntArray_replace((sp_IntArray *)recv.v.p, (sp_IntArray *)src.v.p);
+  else if (recv.cls_id == SP_BUILTIN_SYM_ARRAY && src.cls_id == SP_BUILTIN_SYM_ARRAY)
     sp_IntArray_replace((sp_IntArray *)recv.v.p, (sp_IntArray *)src.v.p);
   else if (recv.cls_id == SP_BUILTIN_FLT_ARRAY && src.cls_id == SP_BUILTIN_FLT_ARRAY)
     sp_FloatArray_replace((sp_FloatArray *)recv.v.p, (sp_FloatArray *)src.v.p);
@@ -2460,17 +2482,19 @@ sp_RbVal sp_poly_replace(sp_RbVal recv, sp_RbVal src) {SP_GC_ROOT_RBVAL(recv);SP
     d->len = 0;
     for (sp_int i = 0; i < sa->len; i++) sp_PtrArray_push(d, sa->data[i]);
   }
-  else if ((recv.cls_id == SP_BUILTIN_INT_ARRAY || recv.cls_id == SP_BUILTIN_FLT_ARRAY ||
-            recv.cls_id == SP_BUILTIN_STR_ARRAY || recv.cls_id == SP_BUILTIN_PTR_ARRAY) &&
-           (src.cls_id == SP_BUILTIN_INT_ARRAY || src.cls_id == SP_BUILTIN_FLT_ARRAY ||
-            src.cls_id == SP_BUILTIN_STR_ARRAY || src.cls_id == SP_BUILTIN_PTR_ARRAY ||
-            src.cls_id == SP_BUILTIN_POLY_ARRAY))
+  else if ((recv.cls_id == SP_BUILTIN_INT_ARRAY || recv.cls_id == SP_BUILTIN_SYM_ARRAY ||
+            recv.cls_id == SP_BUILTIN_FLT_ARRAY || recv.cls_id == SP_BUILTIN_STR_ARRAY ||
+            recv.cls_id == SP_BUILTIN_PTR_ARRAY) &&
+           (src.cls_id == SP_BUILTIN_INT_ARRAY || src.cls_id == SP_BUILTIN_SYM_ARRAY ||
+            src.cls_id == SP_BUILTIN_FLT_ARRAY || src.cls_id == SP_BUILTIN_STR_ARRAY ||
+            src.cls_id == SP_BUILTIN_PTR_ARRAY || src.cls_id == SP_BUILTIN_POLY_ARRAY))
     sp_typed_array_replace_boxed(recv, src);
   else if (recv.cls_id == SP_BUILTIN_POLY_ARRAY) {
     sp_PolyArray *d = (sp_PolyArray *)recv.v.p;
     d->len = 0;
     switch (src.cls_id) {
       case SP_BUILTIN_INT_ARRAY: { sp_IntArray *s = (sp_IntArray *)src.v.p; for (sp_int i = 0; i < s->len; i++) sp_PolyArray_push(d, sp_IntArray_box_elem(s, i)); break; }
+      case SP_BUILTIN_SYM_ARRAY: { sp_IntArray *s = (sp_IntArray *)src.v.p; for (sp_int i = 0; i < s->len; i++) sp_PolyArray_push(d, sp_box_sym((sp_sym)s->data[s->start + i])); break; }
       case SP_BUILTIN_FLT_ARRAY: { sp_FloatArray *s = (sp_FloatArray *)src.v.p; for (sp_int i = 0; i < s->len; i++) sp_PolyArray_push(d, sp_FloatArray_box_elem(s, i)); break; }
       case SP_BUILTIN_STR_ARRAY: { sp_StrArray *s = (sp_StrArray *)src.v.p; for (sp_int i = 0; i < s->len; i++) sp_PolyArray_push(d, SP_SEBOX(s->data[i])); break; }
       case SP_BUILTIN_POLY_ARRAY: { sp_PolyArray *s = (sp_PolyArray *)src.v.p; for (sp_int i = 0; i < s->len; i++) sp_PolyArray_push(d, s->data[i]); break; }
@@ -2724,7 +2748,7 @@ void sp_poly_repeated_permutation_recur(sp_PolyArray *src, sp_int k, sp_PolyArra
   if (buf != buf_sb) free(buf);
 }
 
-int sp_json_kind(sp_RbVal v) {
+int sp_json_kind(sp_RbVal v) { v = sp_arr_res(v);
   if (v.tag != SP_TAG_OBJ) return 0;
   switch (v.cls_id) {
     case SP_BUILTIN_INT_ARRAY: case SP_BUILTIN_FLT_ARRAY:
@@ -2958,7 +2982,7 @@ sp_StrArray *sp_dir_entries_impl(const char *path, int children) {
 /* The rows of a transpose are Arrays; a row that is not is CRuby's TypeError,
    named by the class of what was there. This unit sees the tags alone, so the
    naming is by tag. */
-static int sp_transpose_row_p(sp_RbVal rv) {
+static int sp_transpose_row_p(sp_RbVal rv) { rv = sp_arr_res(rv);
   return rv.tag == SP_TAG_OBJ &&
          (rv.cls_id == SP_BUILTIN_INT_ARRAY || rv.cls_id == SP_BUILTIN_FLT_ARRAY ||
           rv.cls_id == SP_BUILTIN_STR_ARRAY || rv.cls_id == SP_BUILTIN_SYM_ARRAY ||
@@ -3182,6 +3206,21 @@ sp_PolyArray *sp_str_chars_poly(const char *s) {SP_GC_ROOT_STR(s);
     sp_String *ch = bin ? sp_String_from_cbinstr(p, n) : sp_String_new_inline_len(p, n);
     sp_PolyArray_push(a, sp_box_obj(ch, SP_BUILTIN_STRBUF));
     p += n;
+  }
+  return a;
+}
+
+sp_PolyArray *sp_str_gclusters_poly(const char *s) {SP_GC_ROOT_STR(s);
+  sp_PolyArray *a = sp_PolyArray_new();
+  SP_GC_ROOT(a);
+  if (!s) sp_nil_recv("grapheme_clusters");
+  int bin = sp_str_is_binary(s);
+  size_t bl = sp_str_byte_len(s);
+  for (size_t at = 0; at < bl; ) {
+    size_t n = sp_str_gcluster_width(s, bl, at);
+    sp_String *g = bin ? sp_String_from_cbinstr(s + at, n) : sp_String_new_inline_len(s + at, n);
+    sp_PolyArray_push(a, sp_box_obj(g, SP_BUILTIN_STRBUF));
+    at += n;
   }
   return a;
 }
@@ -3764,9 +3803,9 @@ sp_bool sp_file_executable_real(const char *path);
 const char *sp_file_realdirpath(const char *path);
 sp_Addrinfo *sp_addrinfo_new(const char *ip, sp_int port, sp_int stype, sp_int is_unix);
 const char *sp_addrinfo_inspect(sp_Addrinfo *a);
+const char *sp_addrinfo_inspect_sockaddr(sp_Addrinfo *a);
 sp_Addrinfo *sp_addrinfo_empty(sp_int stype);
-sp_SockOpt *sp_sockopt_new(sp_int family, sp_int level, sp_int optname, sp_int value);
-const char *sp_sockopt_inspect(sp_SockOpt *o);
+sp_SockOpt *sp_sockopt_new(sp_int family, sp_int level, sp_int optname, const char *data);
 sp_File *sp_io_for_fd(sp_int fd, const char *mode, sp_bool autoclose);
 sp_File *sp_io_wait_events(sp_File *f, double timeout, sp_int kind);
 sp_RbVal sp_io_select(sp_PolyArray *rd, sp_PolyArray *wr, sp_PolyArray *er, double timeout);
@@ -4212,6 +4251,11 @@ sp_RbVal sp_File_flock(sp_File *f, sp_int op) {
   if (op & LOCK_NB) {
     r = flock(fd, (int)op);
   }
+  else if (!sp_sched_other_threads_live()) {
+    /* One thread: a trap proc runs while the wait goes on, and the default
+       SIGINT / SIGTERM raises in it, as in a read or a sleep */
+    do { r = SP_SIG_TRAPWAIT(flock(fd, (int)op)); } while (r != 0 && errno == EINTR);
+  }
   else {
     sp_native_enter();
     while ((r = flock(fd, (int)op)) != 0 && errno == EINTR) {}
@@ -4343,11 +4387,14 @@ static void sp_file_read_refuse_dir(FILE *fp, const char *path) {
   sp_raise_cls("Errno::EISDIR", sp_sprintf("Is a directory @ io_fread - %s", path));
 }
 const char *sp_file_read_len(const char *path, sp_int n) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
-  FILE *fp = fopen(path ? path : "", "rb");
+  FILE *fp = sp_fopen_waits(path ? path : "", "rb");
   if (!fp)
     sp_raise_cls("Errno::ENOENT",
                  sp_sprintf("No such file or directory @ rb_sysopen - %s", path ? path : ""));
-  if (n < 0) n = 0;
+  if (n < 0) {
+    fclose(fp);
+    sp_raise_cls("ArgumentError", sp_sprintf("negative length %lld given", (long long)n));
+  }
   sp_file_read_refuse_dir(fp, path);
   char *r = sp_str_alloc(n);
   size_t got = SP_SIG_BLOCKING(fread(r, 1, (size_t)n, fp));
@@ -4359,7 +4406,7 @@ const char *sp_file_read_len(const char *path, sp_int n) {SP_GC_ROOT_STR(path); 
 }
 static FILE *sp_file_open_at(const char *path, sp_int off) { sp_file_path_nil(path);
   if (off < 0) sp_raise_cls("ArgumentError", sp_sprintf("negative offset %lld given", (long long)off));
-  FILE *fp = fopen(path ? path : "", "rb");
+  FILE *fp = sp_fopen_waits(path ? path : "", "rb");
   if (!fp) sp_file_raise_errno("rb_sysopen", path);
   if (fseeko(fp, (off_t)off, SEEK_SET) != 0) {
     fclose(fp);
@@ -4396,7 +4443,7 @@ const char *sp_file_read_o(const char *path, sp_oint n) { sp_file_path_nil(path)
 /* File.read opens the file before it converts the length, so a missing
    file is named ahead of a length of the wrong kind */
 void sp_file_read_open_check(const char *path) {SP_GC_ROOT_STR(path);
-  FILE *fp = fopen(path ? path : "", "rb");
+  FILE *fp = sp_fopen_waits(path ? path : "", "rb");
   if (!fp) sp_file_raise_errno("rb_sysopen", path);
   fclose(fp);
 }
@@ -4433,7 +4480,7 @@ sp_int sp_file_write_at(const char *path, const char *data, sp_int off) {SP_GC_R
   return w < 0 ? 0 : (sp_int)w;
 }
 sp_int sp_file_write_mode(const char *path, const char *data, const char *mode) {SP_GC_ROOT_STR(path);SP_GC_ROOT_STR(data); sp_file_path_nil(path);
-  FILE *fp = fopen(path ? path : "", mode && mode[0] ? mode : "w");
+  FILE *fp = sp_fopen_waits(path ? path : "", mode && mode[0] ? mode : "w");
   if (!fp)
     sp_raise_cls("Errno::ENOENT",
                  sp_sprintf("No such file or directory @ rb_sysopen - %s", path ? path : ""));
@@ -4489,12 +4536,10 @@ static int sp_fifo_opened(int fd) {
    readable (below). */
 static int sp_fifo_open_read(const char *path, int fl, int perm) {
   if (!sp_sched_other_threads_live()) {
+    /* (a trap proc runs while the open waits, and the default SIGINT /
+       SIGTERM raises in it: SP_SIG_TRAPWAIT) */
     int fd;
-    sp_native_enter();
-    while ((fd = open(path, fl, (mode_t)perm)) < 0 && errno == EINTR) {}
-    int e = errno;
-    sp_native_leave();
-    errno = e;
+    while ((fd = SP_SIG_TRAPWAIT(open(path, fl, (mode_t)perm))) < 0 && errno == EINTR) {}
     return fd;
   }
   /* (opened once and asked again on the one descriptor, as CRuby's reader
@@ -4574,9 +4619,12 @@ static int sp_fifo_open_read(const char *path, int fl, int perm) {
    stat(2) does not block on a FIFO, so asking first is safe. Anything else,
    including a path that does not exist yet, opens exactly as before and pays
    one stat: no other shape inherits O_NONBLOCK's different answers. */
+void sp_sig_after_wait(void);   /* (below, beside Signal.trap) */
 int sp_open_fifo_aware(const char *path, int fl, int perm) {
   struct stat st;
-  if (stat(path, &st) != 0 || !S_ISFIFO(st.st_mode))
+  /* (a FIFO opened with File::NONBLOCK answers as open(2) does: ENXIO for
+     a writer with no reader) */
+  if (stat(path, &st) != 0 || !S_ISFIFO(st.st_mode) || (fl & O_NONBLOCK))
     return open(path, fl, (mode_t)perm);
   if ((fl & O_ACCMODE) == O_RDONLY) return sp_fifo_open_read(path, fl, perm);
   for (int spans = 0;; spans = 1) {
@@ -4600,7 +4648,21 @@ int sp_open_fifo_aware(const char *path, int fl, int perm) {
        and a collector waiting for this worker waited for good, while the
        thread that was to start the reader waited for the collection. */
     sp_sleep(0.001);
+    sp_sig_after_wait();   /* (a trap proc runs while the open waits, as CRuby's) */
   }
+}
+/* fopen(3) through sp_open_fifo_aware: a FIFO's open waits as File.open's
+   does, running a trap proc while it waits (sp_fifo_open_read) and letting
+   the other green threads run. A mode File.open does not read goes to
+   fopen as it is. */
+FILE *sp_fopen_waits(const char *path, const char *mode) {
+  int fl = sp_io_mode_open_flags(mode);
+  if (fl < 0) return fopen(path, mode);
+  int fd = sp_open_fifo_aware(path, fl, 0666);
+  if (fd < 0) return NULL;
+  FILE *fp = fdopen(fd, sp_io_fdopen_mode(fl));
+  if (!fp) { int e = errno; close(fd); errno = e; }
+  return fp;
 }
 sp_File *sp_File_open_flags_perm(const char *path, sp_int fl, sp_oint perm) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
   path = sp_str_keep(path);   /* (the File keeps its path: a copy of a live payload, sp_str_keep) */
@@ -4756,7 +4818,7 @@ static int sp_fd_btime(int fd, const struct stat *st, sp_Time *out) {
   (void)fd;
   *out = (sp_Time){(int64_t)st->st_birthtimespec.tv_sec, (int32_t)st->st_birthtimespec.tv_nsec, 0};
   return 1;
-#elif defined(__linux__) && defined(STATX_BTIME)
+#elif defined(__linux__) && defined(STATX_BTIME) && !(defined(__ANDROID__) && __ANDROID_API__ < 30)
   (void)st;
   struct statx stx;
   if (statx(fd, "", AT_EMPTY_PATH | AT_STATX_SYNC_AS_STAT, STATX_BTIME, &stx) != 0) return -1;
@@ -5225,7 +5287,7 @@ sp_StrArray *sp_Dir_entries_h(sp_Dir *d, sp_int children) {SP_GC_ROOT(d);
     if (sp_enc_default_ext_bin) sp_str_mark_binary((char *)name);
     sp_StrArray_push_e(a, sp_String_new_shared(name));
   }
-  rewinddir(d->dp);
+  /* (the cursor stays at the end, as CRuby's Dir#entries and #children leave it: a read after answers nil) */
   return a;
 }
 sp_int sp_Dir_fchdir(sp_int fd) {
@@ -5344,6 +5406,8 @@ sp_RbVal sp_enum_with_index_result(sp_Enumerator *e, sp_PolyArray *mapped);
 sp_Enumerator *sp_Enumerator_new_from_items(sp_PolyArray *items);
 sp_Enumerator *sp_Enumerator_with_index(sp_Enumerator *e, sp_int off);
 sp_Enumerator *sp_Enumerator_new_gen(void (*gen)(sp_Fiber *), void *cap, sp_RbVal size);
+void sp_range_nobeg_gen(sp_Fiber *f);   /* lib/sp_poly_cold.c */
+int sp_srange_each_p(const sp_Enumerator *e);   /* lib/sp_poly_cold.c */
 sp_RbVal sp_enum_gen_pull(sp_Enumerator *e);
 sp_RbVal sp_enum_next_item(sp_Enumerator *e);
 sp_RbVal sp_enum_peek_item(sp_Enumerator *e);
@@ -5367,11 +5431,22 @@ sp_Enumerator *sp_Enumerator_dup(sp_Enumerator *e) {SP_GC_ROOT(e);
   *d = *e;
   return d;
 }
-/* Public dup clears frozen state; clone and internal walkers keep raw copies. */
+/* A public copy of a generator walk that #next has started would share its
+   fiber, so it raises as CRuby's does (until #rewind); one of a walk that has
+   ended starts over */
+sp_Enumerator *sp_Enumerator_clone(sp_Enumerator *e) {SP_GC_ROOT(e);
+  if (!e || !e->gen || !e->fib) return sp_Enumerator_dup(e);
+  if (!e->gen_finished) sp_raise_cls("TypeError", "can't copy execution context");
+  sp_Enumerator *d = sp_Enumerator_dup(e);
+  d->fib = NULL; d->gen_finished = FALSE; d->peeked = FALSE; d->gen_result = sp_box_nil();
+  d->feed = sp_box_nil(); d->has_feed = FALSE;
+  return d;
+}
+/* Public dup clears frozen state; internal walkers keep raw copies. */
 sp_Enumerator *sp_Enumerator_dup_unfrozen(sp_Enumerator *e) {SP_GC_ROOT(e);
   /* an arithmetic sequence has no allocator in CRuby: its dup raises */
   if (e && e->is_aseq) sp_raise_cls("TypeError", "allocator undefined for Enumerator::ArithmeticSequence");
-  sp_Enumerator *d = sp_Enumerator_dup(e);
+  sp_Enumerator *d = sp_Enumerator_clone(e);
   if (d) d->frozen = FALSE;
   return d;
 }
@@ -5390,9 +5465,11 @@ void sp_Enumerator_scan(void *p) {
   sp_Enumerator *e = (sp_Enumerator *)p;
   if (e->items) sp_gc_mark(e->items);
   if (e->fib) sp_gc_mark(e->fib);
+  if (e->re_home) sp_gc_mark(e->re_home);
   if (e->gen_cap) sp_gc_mark(e->gen_cap);
   if (e->peeked) sp_mark_rbval(e->peek_val);
   if (e->is_bsearch) sp_mark_rbval(e->bsearch_result);
+  if (e->bsearch_src) sp_gc_mark(e->bsearch_src);
   sp_mark_rbval(e->sub_pat);
   sp_mark_rbval(e->size);
   if (e->has_feed) sp_mark_rbval(e->feed);
@@ -5400,6 +5477,8 @@ void sp_Enumerator_scan(void *p) {
   sp_mark_rbval(e->source);
   sp_mark_string(e->meth);
   if (e->walk_buf) sp_gc_mark(e->walk_buf);
+  if (e->walk_of) sp_gc_mark(e->walk_of);
+  if (e->insp_meth) { sp_mark_rbval(e->insp_src); sp_mark_rbval(e->insp_arg); }
 }
 sp_Enumerator *sp_enum_with_src(sp_Enumerator *e, sp_RbVal src, const char *meth) { sp_gc_wb((void*)e);
   e->source = src;
@@ -5419,13 +5498,21 @@ sp_Enumerator *sp_enum_as_gen(sp_Enumerator *e) {
   e->gen_label = TRUE;
   return e;
 }
+sp_Enumerator *sp_enum_set_insp(sp_Enumerator *e, sp_RbVal src, const char *meth, sp_int nargs, sp_RbVal arg) {
+  sp_gc_wb((void *)e);
+  e->insp_src = src;
+  e->insp_arg = arg;
+  e->insp_nargs = nargs;
+  e->insp_meth = meth;
+  return e;
+}
 /* Recognize the annotated materialized walks in the existing return
    dispatch; an inspect label must not turn a supported walk into an error. */
 static void sp_io_codepoint_gen(sp_Fiber *f);
 static int sp_enum_returns_source(sp_Enumerator *e) {
   if (e->gen == sp_io_codepoint_gen) return 1;
   const char *m = e->meth;
-  return m && (strcmp(m, "each") == 0 || strcmp(m, "each_with_index") == 0 ||
+  return m && (strcmp(m, "each") == 0 || strcmp(m, "each_entry") == 0 || strcmp(m, "each_with_index") == 0 ||
                strncmp(m, "cycle(", 6) == 0 || strncmp(m, "combination(", 12) == 0 ||
                strcmp(m, "permutation") == 0 || strncmp(m, "permutation(", 12) == 0 ||
                strncmp(m, "repeated_combination(", 21) == 0 ||
@@ -5451,9 +5538,24 @@ sp_RbVal sp_enum_with_index_value(sp_Enumerator *e) {SP_GC_ROOT(e);
                           e->meth ? e->meth : "generator"));
   return sp_box_nil();
 }
+int sp_enum_with_index_streams(sp_Enumerator *e) {
+  return e && e->gen && e->gen != sp_enum_direct_generate && !e->items &&
+         e->source.tag == SP_TAG_NIL && e->meth && strcmp(e->meth, "each") == 0;
+}
+int sp_enum_with_index_gen_pull(sp_Enumerator *run, sp_Fiber **fiber, sp_int *cursor, sp_RbVal feed,
+                            sp_RbVal *out, sp_RbVal *ret) {
+  SP_GC_ROOT(run); SP_GC_ROOT_RBVAL(feed);
+  sp_RbVal v = sp_box_nil(); SP_GC_ROOT_RBVAL(v);
+  sp_EnumRunStep step = sp_enum_run_pull(run, fiber, cursor, feed, &v);
+  if (step == SP_ENUM_RUN_YIELD) { *out = v; return 1; }
+  if (step == SP_ENUM_RUN_RETURN) *ret = v;
+  return 0;
+}
 sp_RbVal sp_enum_with_index_result(sp_Enumerator *e, sp_PolyArray *mapped) {SP_GC_ROOT(e);
   if (e->meth && (strcmp(e->meth, "map") == 0 || strcmp(e->meth, "collect") == 0))
     return sp_box_poly_array(mapped);
+  /* (a sequence's source is not its receiver) */
+  if (e->is_aseq) return sp_aseq_receiver(e);
   if (sp_enum_returns_source(e))
     return e->source;
   sp_raise_cls("NotImplementedError",
@@ -5483,6 +5585,16 @@ sp_Fiber *sp_Enumerator_new_fiber(sp_Enumerator *e) {
   if (!e || !e->gen) return NULL;
   SP_GC_ROOT(e);
   sp_Fiber *f = sp_Fiber_new(e->gen);
+  /* its block reads and writes the `$~` of the frame it was made in, not a
+     fiber's own: the registers of the fiber the Enumerator was made in,
+     whichever fiber of that thread runs #next. Another thread's #next runs
+     it in the registers of the fiber that resumes it: that thread's slot
+     and the maker's would be one, which two workers switch at once. */
+  f->re_shared = 2;
+  if (e->re_home && e->re_thread == sp_thread_cur_id()) {
+    sp_gc_wb(f);
+    f->re_owner = e->re_home;
+  }
   if (e->gen_cap) {
     sp_gc_wb(f);
     f->user_data = e->gen_cap;
@@ -5623,7 +5735,9 @@ static sp_EnumRunStep sp_enum_with_index_pull(sp_EnumDirect *direct, sp_RbVal fe
   sp_RbVal value;
   sp_EnumRunStep step = sp_enum_derived_pull(run, feed, &value);
   if (step != SP_ENUM_RUN_YIELD) {
-    if (step == SP_ENUM_RUN_RETURN) *out = value;
+    /* (an arithmetic sequence's each answers the sequence, its with_index
+       the step's receiver) */
+    if (step == SP_ENUM_RUN_RETURN) *out = run->walk && run->walk->is_aseq ? sp_aseq_receiver(run->walk) : value;
     return step;
   }
   SP_GC_ROOT_RBVAL(value);
@@ -5680,7 +5794,7 @@ static sp_EnumRunStep sp_enum_regroup_pull(sp_EnumDirect *direct, sp_RbVal feed,
     run->exhausted = items->len < run->arg;
   }
   if (!items || !items->len || (run->cons && run->exhausted)) {
-    *out = sp_box_obj(run->source, SP_BUILTIN_ENUMERATOR);
+    *out = run->memo.tag != SP_TAG_NIL ? run->memo : sp_box_obj(run->source, SP_BUILTIN_ENUMERATOR);
     return SP_ENUM_RUN_RETURN;
   }
   if (run->cons) {
@@ -5792,21 +5906,47 @@ sp_Enumerator *sp_Enumerator_regroup_gen(sp_Enumerator *e, sp_int n, sp_bool con
     size = sp_box_int(cons ? (z >= n ? z - n + 1 : 0) : z / n + (z % n != 0));
   }
   else if (e && e->is_aseq && e->size.tag == SP_TAG_FLT) size = e->size;
+  /* the windows of an endless Integer Range are endless too */
+  else if (e && e->source.tag == SP_TAG_OBJ && e->source.cls_id == SP_BUILTIN_RANGE && e->source.v.p &&
+           ((sp_Range *)e->source.v.p)->noend) size = sp_box_float(1.0 / 0.0);
   sp_Enumerator *r = sp_enum_derived(e, sp_enum_regroup_pull, n, cons, size);
   SP_GC_ROOT(r);
   const char *m = sp_sprintf(cons ? "each_cons(%lld)" : "each_slice(%lld)", (long long)n);
   sp_gc_wb(r);
   if (e) r->source = sp_box_obj(e, SP_BUILTIN_ENUMERATOR);
   r->meth = m;
+  if (sp_srange_each_p(e)) sp_enum_set_insp(r, r->source, m, 0, sp_box_nil());
+  return r;
+}
+
+/* regroup_gen over the items of a receiver that is no Enumerator: a walk answers the receiver */
+sp_Enumerator *sp_Enumerator_regroup_over(sp_Enumerator *src, sp_int n, sp_bool cons, sp_RbVal recv) {
+  SP_GC_ROOT(src); SP_GC_ROOT_RBVAL(recv);
+  sp_Enumerator *r = sp_Enumerator_regroup_gen(src, n, cons);
+  SP_GC_ROOT(r);
+  sp_EnumDerivedRun *capture = (sp_EnumDerivedRun *)r->gen_cap;
+  sp_gc_wb(capture);
+  capture->memo = recv;
   return r;
 }
 
 sp_Enumerator *sp_Enumerator_with_index(sp_Enumerator *e, sp_int off) {
   /* one over a String handle pairs its items again at each walk */
   if (sp_enum_live(e)) return sp_enum_derive(e, SP_ENUM_DER_PAIRS, off);
+  /* ...and one over an Array pairs the Array's elements as it is walked */
+  if (SP_UNLIKELY(e && e->str_tail) && sp_enum_str(e)->has_ary && sp_enum_str(e)->ary_kind == SP_ENUM_ARY_EACH) {
+    SP_GC_ROOT(e);
+    const char *m = off ? sp_sprintf("with_index(%lld)", (long long)off) : SPL("with_index");
+    sp_Enumerator *r = sp_enum_ary_new(sp_enum_str(e)->ary, SP_ENUM_ARY_PAIRS, off, m);
+    r->source = sp_box_obj(e, SP_BUILTIN_ENUMERATOR);
+    return sp_enum_inherit_size(r, e);
+  }
   if (e && (e->gen || e->endless)) {
     sp_Enumerator *r = sp_enum_derived(e, sp_enum_with_index_pull, off, FALSE, e->size);
     r->yields_pair = SP_PAIR_EACH;
+    /* (one on a String Range's walk inspects nested in it, as before that
+       walk was a generator) */
+    if (sp_srange_each_p(e)) sp_enum_set_insp(r, sp_box_obj(e, SP_BUILTIN_ENUMERATOR), SPL("with_index"), off ? 1 : 0, sp_box_int(off));
     return r;
   }
   sp_PolyArray *src = e ? e->items : NULL;
@@ -5836,6 +5976,8 @@ sp_Enumerator *sp_Enumerator_with_index(sp_Enumerator *e, sp_int off) {
 sp_Enumerator *sp_Enumerator_new_gen(void (*gen)(sp_Fiber *), void *cap, sp_RbVal size) {SP_GC_ROOT_RBVAL(size);
   sp_Enumerator *e = (sp_Enumerator *)sp_gc_alloc(sizeof(sp_Enumerator), NULL, sp_Enumerator_scan);
   e->items = NULL; e->cursor = 0; e->gen = gen; e->gen_cap = cap; e->fib = NULL; e->peeked = FALSE; e->size = size; e->feed = sp_box_nil(); e->has_feed = FALSE; e->gen_result = sp_box_nil(); e->source = sp_box_nil(); e->meth = SPL("each");
+  e->re_home = sp_fiber_re_home();
+  e->re_thread = sp_thread_cur_id();
   return e;
 }
 /* Blockless Dir.foreach and Dir.each_child: each run reads its own entries,
@@ -5909,6 +6051,7 @@ static void sp_loop_gen(sp_Fiber *f) {
 sp_Enumerator *sp_loop_enum(void) {
   sp_Enumerator *e = sp_Enumerator_new_gen(sp_loop_gen, NULL, sp_box_nil());
   e->meth = SPL("loop");
+  e->size = sp_box_float(1.0 / 0.0);   /* loop.size is Infinity */
   return e;
 }
 
@@ -6017,11 +6160,11 @@ const char *sp_io_copy_stream_read(sp_File *f) {SP_GC_ROOT(f);
 
 /* IO.copy_stream(src_path, dst_path): stream one file to another, byte count. */
 sp_int sp_io_copy_stream(const char *src, const char *dst) {SP_GC_ROOT_STR(src);SP_GC_ROOT_STR(dst);
-  FILE *in = fopen(src ? src : "", "rb");
+  FILE *in = sp_fopen_waits(src ? src : "", "rb");
   if (!in)
     sp_raise_cls("Errno::ENOENT",
                  sp_sprintf("No such file or directory @ rb_sysopen - %s", src ? src : ""));
-  FILE *out = fopen(dst ? dst : "", "wb");
+  FILE *out = sp_fopen_waits(dst ? dst : "", "wb");
   if (!out) { fclose(in); sp_raise_cls("Errno::ENOENT",
                  sp_sprintf("No such file or directory @ rb_sysopen - %s", dst ? dst : "")); }
   char buf[8192]; size_t got; sp_int total = 0;
@@ -6345,21 +6488,79 @@ static void sp_enum_bsearch_advance(sp_Enumerator *e) {
   sp_RbVal v = e->has_feed ? e->feed : sp_box_nil();
   e->has_feed = FALSE; e->feed = sp_box_nil();
   if (v.tag == SP_TAG_INT) {
-    if (v.v.i == 0) { e->bsearch_result = e->items->data[e->bsearch_mid]; e->bsearch_hi = e->bsearch_mid - 1; }
+    if (v.v.i == 0) { e->bsearch_result = e->bsearch_src->data[e->bsearch_mid]; e->bsearch_hi = e->bsearch_mid - 1; }
     else if (v.v.i < 0) e->bsearch_hi = e->bsearch_mid - 1;
     else e->bsearch_lo = e->bsearch_mid + 1;
   }
   else if (v.tag == SP_TAG_FLT) {
-    if (v.v.f == 0.0) { e->bsearch_result = e->items->data[e->bsearch_mid]; e->bsearch_hi = e->bsearch_mid - 1; }
+    if (v.v.f == 0.0) { e->bsearch_result = e->bsearch_src->data[e->bsearch_mid]; e->bsearch_hi = e->bsearch_mid - 1; }
     else if (v.v.f < 0.0) e->bsearch_hi = e->bsearch_mid - 1;
     else e->bsearch_lo = e->bsearch_mid + 1;
   }
   else if (v.tag != SP_TAG_NIL && !(v.tag == SP_TAG_BOOL && !v.v.b)) {
-    e->bsearch_result = e->items->data[e->bsearch_mid];
+    e->bsearch_result = e->bsearch_src->data[e->bsearch_mid];
     e->bsearch_hi = e->bsearch_mid - 1;
   }
   else e->bsearch_lo = e->bsearch_mid + 1;
   e->bsearch_waiting = FALSE;
+}
+/* The walk of a blockless bsearch's Enumerator that a boxed receiver's each
+   runs (sp_poly_iter_walk): each step's element is the one the block's
+   answer for the step before leads to (the feed), as sp_enum_bsearch_next
+   steps; at the end the walk returns the element found, nil for none,
+   which the each answers */
+typedef struct {
+  sp_EnumDirect direct;
+  sp_Enumerator *search;       /* a copy of the search, which this run moves */
+} sp_BsearchRun;
+static void sp_bsearch_run_scan(void *p) {
+  sp_BsearchRun *run = (sp_BsearchRun *)p;
+  sp_mark_rbval(run->direct.last);
+  if (run->search) sp_gc_mark(run->search);
+}
+static sp_EnumDirect *sp_bsearch_run_fresh(sp_EnumDirect *direct) {
+  sp_BsearchRun *source = (sp_BsearchRun *)direct;
+  SP_GC_ROOT(source);
+  sp_BsearchRun *run = (sp_BsearchRun *)sp_gc_alloc(sizeof *run, NULL, sp_bsearch_run_scan);
+  SP_GC_ROOT(run);
+  run->direct.fresh = direct->fresh;
+  run->direct.pull = direct->pull;
+  sp_Enumerator *s = sp_Enumerator_dup(source->search);
+  sp_gc_wb((void *)run);
+  run->search = s;
+  sp_Enumerator_rewind(s);
+  return &run->direct;
+}
+static sp_EnumRunStep sp_bsearch_run_pull(sp_EnumDirect *direct, sp_RbVal feed, sp_RbVal *out) {
+  sp_BsearchRun *run = (sp_BsearchRun *)direct;
+  SP_GC_ROOT(run); SP_GC_ROOT_RBVAL(feed);
+  sp_Enumerator *e = run->search;
+  /* (a find-any block's 0 is the element found: the search ends there, as the block form's does) */
+  if (e->bsearch_waiting && ((feed.tag == SP_TAG_INT && feed.v.i == 0) || (feed.tag == SP_TAG_FLT && feed.v.f == 0.0))) {
+    e->bsearch_waiting = FALSE;
+    *out = e->bsearch_src->data[e->bsearch_mid];
+    return SP_ENUM_RUN_RETURN;
+  }
+  if (e->bsearch_waiting) { sp_gc_wb((void *)e); e->feed = feed; e->has_feed = TRUE; }
+  sp_enum_bsearch_advance(e);
+  if (e->bsearch_lo > e->bsearch_hi) { *out = e->bsearch_result; return SP_ENUM_RUN_RETURN; }
+  e->bsearch_mid = e->bsearch_lo + (e->bsearch_hi - e->bsearch_lo + 1) / 2;
+  e->bsearch_waiting = TRUE;
+  *out = e->bsearch_src->data[e->bsearch_mid];
+  return SP_ENUM_RUN_YIELD;
+}
+sp_Enumerator *sp_enum_bsearch_walk(sp_Enumerator *e) {
+  SP_GC_ROOT(e);
+  sp_BsearchRun *saved = (sp_BsearchRun *)sp_gc_alloc(sizeof *saved, NULL, sp_bsearch_run_scan);
+  SP_GC_ROOT(saved);
+  saved->direct.fresh = sp_bsearch_run_fresh;
+  saved->direct.pull = sp_bsearch_run_pull;
+  sp_gc_wb((void *)saved);
+  saved->search = e;
+  sp_Enumerator *w = sp_Enumerator_new_direct(&saved->direct, sp_box_nil());
+  SP_GC_ROOT(w);
+  sp_enum_with_src(w, e->source, SPL("bsearch"));
+  return w;
 }
 static sp_RbVal sp_enum_bsearch_next(sp_Enumerator *e) {
   SP_GC_ROOT(e);
@@ -6367,7 +6568,7 @@ static sp_RbVal sp_enum_bsearch_next(sp_Enumerator *e) {
   if (e->bsearch_lo > e->bsearch_hi) sp_raise_stop_iteration(e->bsearch_result);
   e->bsearch_mid = e->bsearch_lo + (e->bsearch_hi - e->bsearch_lo + 1) / 2;
   e->bsearch_waiting = TRUE;
-  return e->items->data[e->bsearch_mid];
+  return e->bsearch_src->data[e->bsearch_mid];
 }
 /* What a materialized Enumerator's each returns, StopIteration#result at
    its end: its source, or a blockless each_with_object's memo */
@@ -6379,11 +6580,17 @@ static sp_RbVal sp_enum_each_value(sp_Enumerator *e) {
   /* an Enumerator's each_with_index or with_index: what that Enumerator's
      each answers */
   if (e->meth && (!strcmp(e->meth, "each_with_index") || !strncmp(e->meth, "with_index", 10)) &&
-      e->source.tag == SP_TAG_OBJ && e->source.cls_id == SP_BUILTIN_ENUMERATOR && e->source.v.p)
-    return sp_enum_each_value((sp_Enumerator *)e->source.v.p);
+      e->source.tag == SP_TAG_OBJ && e->source.cls_id == SP_BUILTIN_ENUMERATOR && e->source.v.p) {
+    sp_Enumerator *src = (sp_Enumerator *)e->source.v.p;
+    /* (over an Array, the elements its #next run paired) */
+    if (SP_UNLIKELY(e->str_tail)) src = sp_enum_ary_run_source(e, src);
+    return sp_enum_each_value(src);
+  }
   return e->source;
 }
 sp_RbVal sp_enum_next_item(sp_Enumerator *e) {SP_GC_ROOT(e);
+  /* (an each or reverse_each over an Array reads it a step at a time) */
+  if (SP_UNLIKELY(e->str_tail)) { sp_RbVal v; if (sp_enum_ary_pull(e, FALSE, &v)) return v; }
   if (e->is_bsearch) {
     if (e->peeked) { e->peeked = FALSE; e->bsearch_waiting = TRUE; return e->peek_val; }
     return sp_enum_bsearch_next(e);
@@ -6410,12 +6617,13 @@ sp_RbVal sp_enum_next_item(sp_Enumerator *e) {SP_GC_ROOT(e);
   return e->items->data[e->cursor++];
 }
 sp_RbVal sp_enum_peek_item(sp_Enumerator *e) {SP_GC_ROOT(e); sp_gc_wb((void*)e);
+  if (SP_UNLIKELY(e->str_tail)) { sp_RbVal v; if (sp_enum_ary_pull(e, TRUE, &v)) return v; }
   if (e->is_bsearch) {
     if (!e->peeked) {
       sp_enum_bsearch_advance(e);
       if (e->bsearch_lo > e->bsearch_hi) sp_raise_stop_iteration(e->bsearch_result);
       e->bsearch_mid = e->bsearch_lo + (e->bsearch_hi - e->bsearch_lo + 1) / 2;
-      e->peek_val = e->items->data[e->bsearch_mid]; e->peeked = TRUE;
+      e->peek_val = e->bsearch_src->data[e->bsearch_mid]; e->peeked = TRUE;
     }
     return e->peek_val;
   }
@@ -6444,7 +6652,7 @@ sp_Enumerator *sp_Enumerator_rewind(sp_Enumerator *e) { sp_gc_wb((void*)e);
   if (e->gen == sp_io_codepoint_gen) sp_io_codepoint_rewind(e);
   if (e->gen) { e->fib = NULL; e->gen_finished = FALSE; e->peeked = FALSE; e->gen_result = sp_box_nil(); }
   else { e->cursor = 0; e->gen_finished = FALSE; e->peeked = FALSE; if (SP_UNLIKELY(e->live)) sp_enum_live_rewind(e); }
-  if (e->is_bsearch) { e->bsearch_lo = 0; e->bsearch_hi = e->items ? e->items->len - 1 : -1; e->bsearch_mid = -1; e->bsearch_waiting = FALSE; e->bsearch_result = sp_box_nil(); e->peeked = FALSE; }
+  if (e->is_bsearch) { e->bsearch_lo = 0; e->bsearch_hi = e->bsearch_src ? e->bsearch_src->len - 1 : -1; e->bsearch_mid = -1; e->bsearch_waiting = FALSE; e->bsearch_result = sp_box_nil(); e->peeked = FALSE; }
   e->feed = sp_box_nil(); e->has_feed = FALSE;
   return e;
 }
@@ -6469,6 +6677,8 @@ static void sp_enum_collect_generator(sp_Enumerator *e, sp_PolyArray *r, sp_int 
 }
 sp_PolyArray *sp_Enumerator_take(sp_Enumerator *e, sp_int n) {SP_GC_ROOT(e);
   if (n < 0) sp_raise_cls("ArgumentError", "attempt to take negative size");
+  /* (Enumerable#take and #first make their Array of n before the walk, enum_take, enum_first) */
+  if (n > SP_ARY_MAX_SIZE) sp_ary_size_too_big();
   sp_PolyArray *r = sp_PolyArray_new();
   SP_GC_ROOT(r);
   if (n == 0) return r;
@@ -6581,6 +6791,22 @@ static int sp_sig_wake[2] = { -1, -1 };
    whichever comes first runs the proc and the other finds none. */
 static volatile int sp_sig_flag_main_too;
 #endif
+/* Nonzero while the program waits in a call SP_SIG_TRAPWAIT marks: with
+   no trap thread, the handler runs the trap procs itself */
+volatile int sp_sig_trap_inline;
+void sp_sig_run_pending(void);
+static void sp_sig_trap_inline_run(void) {
+  int sv = sp_sig_trap_inline;
+  sp_sig_trap_inline = 0;   /* (a wait of the proc's own runs its procs as usual) */
+  sp_sig_run_pending();
+  sp_sig_trap_inline = sv;
+}
+/* SP_SIG_TRAPWAIT's entry: a delivery recorded before the call runs first,
+   and the handler runs the procs from here until the call returns */
+void sp_sig_trap_inline_begin(void) {
+  if (SP_ATOMIC_LOAD(&sp_sig_pending_flag, __ATOMIC_ACQUIRE)) sp_sig_run_pending();
+  sp_sig_trap_inline++;
+}
 void sp_sig_c_handler(int no) {
   if (no <= 0 || no >= SP_SIG_MAX) return;
   int e = errno;
@@ -6590,8 +6816,10 @@ void sp_sig_c_handler(int no) {
   if (wfd >= 0) { char b = 0; ssize_t w = write(wfd, &b, 1); (void)w; }
   if (wfd < 0 || SP_ATOMIC_LOAD(&sp_sig_flag_main_too, __ATOMIC_RELAXED))
     SP_ATOMIC_STORE(&sp_sig_pending_flag, 1, __ATOMIC_RELEASE);   /* no thread yet: as below */
+  if (wfd < 0 && sp_sig_trap_inline > 0 && !sp_sched_other_threads_live()) sp_sig_trap_inline_run();
 #else
   SP_ATOMIC_STORE(&sp_sig_pending_flag, 1, __ATOMIC_RELEASE);
+  if (sp_sig_trap_inline > 0) sp_sig_trap_inline_run();
 #endif
   errno = e;
 }
@@ -6775,16 +7003,16 @@ static void sp_sig_thread_body(sp_Fiber *f) {
     sp_sig_thread_dispatch();
   }
 }
+static int sp_sig_thread_started;
 static void sp_sig_thread_start(void) {
-  static int started = 0;
-  if (started) return;
+  if (sp_sig_thread_started) return;
   int pf[2];
   if (sp_io_make_pipe(pf) != 0) return;
   for (int e = 0; e < 2; e++) { int fl = fcntl(pf[e], F_GETFL, 0); if (fl >= 0) fcntl(pf[e], F_SETFL, fl | O_NONBLOCK); }
   sp_sig_wake[0] = pf[0];
   SP_ATOMIC_STORE(&sp_sig_wake[1], pf[1], __ATOMIC_RELEASE);   /* the handler writes it from here on */
   { extern int sp_sched_single_worker(void); SP_ATOMIC_STORE(&sp_sig_flag_main_too, sp_sched_single_worker(), __ATOMIC_RELAXED); }
-  started = 1;
+  sp_sig_thread_started = 1;
   sp_Thread_spawn_internal(sp_Fiber_new(sp_sig_thread_body));
   /* a delivery recorded before the pipe, whose proc has not run yet */
   if (SP_ATOMIC_LOAD(&sp_sig_pending_flag, __ATOMIC_ACQUIRE)) { char b = 0; ssize_t w = write(pf[1], &b, 1); (void)w; }
@@ -6797,6 +7025,24 @@ static void sp_sig_thread_start(void) {
 static int sp_sig_trapped;
 void sp_sig_threads_began(void) {
   if (sp_sig_trapped) sp_sig_thread_start();
+}
+/* The child of a fork made after the trap thread started: that thread is
+   the parent's and gone with the rest, so a signal is again flagged for the
+   main thread's safe points and waits, as before the first thread, and the
+   child's first thread starts a trap thread of its own (lib/sp_sched.c,
+   sp_sched_fork). */
+void sp_sig_fork_child_threads(void) {
+  if (!sp_sig_thread_started) return;
+  int rfd = sp_sig_wake[0], wfd = sp_sig_wake[1];
+  SP_ATOMIC_STORE(&sp_sig_wake[1], -1, __ATOMIC_RELEASE);
+  sp_sig_wake[0] = -1;
+  if (rfd >= 0) close(rfd);
+  if (wfd >= 0) close(wfd);
+  sp_sig_thread_started = 0;
+  sp_sig_trap_thread = NULL;
+  SP_ATOMIC_STORE(&sp_sig_flag_main_too, 0, __ATOMIC_RELAXED);
+  for (int no = 1; no < SP_SIG_MAX; no++)
+    if (SP_ATOMIC_LOAD(&sp_sig_pending[no], __ATOMIC_ACQUIRE)) SP_ATOMIC_STORE(&sp_sig_pending_flag, 1, __ATOMIC_RELEASE);
 }
 #endif
 void sp_sig_exit_dispatch(void) {
@@ -6836,6 +7082,51 @@ void *sp_proc_bound_method(sp_Proc *p);
 void (*sp_sig_default_handler_fn)(int);
 /* the handler of a signal was given as a Method, which reads back as itself */
 static unsigned char sp_trap_method_given[SP_SIG_MAX];
+/* The default of SIGINT and SIGTERM in a program that starts threads: the
+   signal may reach any OS thread of the scheduler, so it is taken as a trap
+   is (sp_sig_c_handler records it, and main or the trap thread runs its
+   proc), by a proc of the runtime's that raises the Interrupt or the
+   SignalException, which lands in the main thread as a trap proc's raise
+   does. sp_sig_thr_dflt marks a signal whose proc is that one: it reads back
+   as "DEFAULT", and a "DEFAULT" command puts it back. */
+static void (*sp_sig_thr_raiser)(int);
+static unsigned char sp_sig_thr_dflt[SP_SIG_MAX];
+static sp_int sp_sig_thr_int_fn(void *cap, sp_int argc, sp_int *args) {
+  (void)cap; (void)argc; (void)args;
+  sp_sig_thr_raiser(SIGINT);
+  return 0;
+}
+static sp_int sp_sig_thr_term_fn(void *cap, sp_int argc, sp_int *args) {
+  (void)cap; (void)argc; (void)args;
+  sp_sig_thr_raiser(SIGTERM);
+  return 0;
+}
+static void sp_sig_thr_arm(int no) {
+  sp_trap_proc[no] = sp_proc_of_cfn(no == SIGINT ? (void *)sp_sig_thr_int_fn : (void *)sp_sig_thr_term_fn);
+  sp_sig_thr_dflt[no] = 1;
+#ifdef SP_THREADS
+  sp_sig_trapped = 1;
+  if (sp_sched_threads_started()) sp_sig_thread_start();
+#endif
+  struct sigaction sa; memset(&sa, 0, sizeof sa);
+  sa.sa_handler = sp_sig_c_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESTART;
+  sigaction(no, &sa, NULL);
+}
+void sp_sig_threads_default(void (*raiser)(int)) {
+  static const int sigs[] = { SIGINT, SIGTERM };
+  sp_sig_thr_raiser = raiser;
+  for (int i = 0; i < 2; i++) {
+    int no = sigs[i];
+    if (sp_trap_proc[no] || sp_trap_state[no]) continue;
+    /* a signal the process started with ignored stays ignored, as CRuby's
+       does (sp_sig_install_defaults) */
+    struct sigaction o;
+    if (sigaction(no, NULL, &o) == 0 && o.sa_handler == SIG_IGN) continue;
+    sp_sig_thr_arm(no);
+  }
+}
 sp_RbVal sp_signal_trap(sp_RbVal sig, sp_RbVal handler) {SP_GC_ROOT_RBVAL(sig);SP_GC_ROOT_RBVAL(handler);
   int no = sp_signal_resolve(sig);
   if (no == SIGKILL || no == SIGSTOP)
@@ -6850,12 +7141,14 @@ sp_RbVal sp_signal_trap(sp_RbVal sig, sp_RbVal handler) {SP_GC_ROOT_RBVAL(sig);S
      ignored (nohup, a job a shell runs in the background) reads "IGNORE",
      as CRuby's does: the runtime left it ignored (sp_sig_install_defaults) */
   const char *untouched = NULL;
+  int thr_dflt = no != 0 && pp && sp_sig_thr_dflt[no];
   if (no != 0 && !pp && !sp_trap_state[no]) {
     struct sigaction o;
     if (sigaction(no, NULL, &o) == 0 && o.sa_handler == SIG_IGN) untouched = (&("\xff" "IGNORE")[1]);
   }
   sp_RbVal prev = sp_trap_state[no] == sp_trap_exit_state ? sp_box_str_fresh(sp_trap_exit_state)
                 : sp_trap_state[no] == sp_trap_nil_state ? sp_box_nil()
+                : thr_dflt ? sp_box_str_fresh(dflt)
                 : pp && sp_trap_method_given[no] ? sp_box_obj(sp_proc_bound_method(pp), SP_BUILTIN_METHOD)
                 : pp ? sp_box_proc(pp)
                 : sp_trap_state[no] ? sp_box_str_fresh(sp_trap_state[no])
@@ -6868,6 +7161,7 @@ sp_RbVal sp_signal_trap(sp_RbVal sig, sp_RbVal handler) {SP_GC_ROOT_RBVAL(sig);S
   int exit_cmd = hs0 && strcmp(hs0, "EXIT") == 0 && no != 0;
   int method_given = handler.tag == SP_TAG_OBJ && handler.cls_id == SP_BUILTIN_METHOD && handler.v.p;
   sp_trap_method_given[no] = (unsigned char)method_given;
+  sp_sig_thr_dflt[no] = 0;
   if (method_given) handler = sp_box_proc(sp_proc_of_method(handler.v.p));
   else if (exit_cmd) handler = sp_box_proc(sp_proc_of_cfn((void *)sp_trap_exit_fn));
   if (handler.tag == SP_TAG_OBJ && handler.cls_id == SP_BUILTIN_PROC && handler.v.p) {
@@ -6906,7 +7200,8 @@ sp_RbVal sp_signal_trap(sp_RbVal sig, sp_RbVal handler) {SP_GC_ROOT_RBVAL(sig);S
     if (no != 0) {
       /* DEFAULT on SIGINT or SIGTERM puts back the handler that raises
          Interrupt or SignalException, as an untrapped signal has */
-      if (!ignore && !sysdef && (no == SIGINT || no == SIGTERM) && sp_sig_default_handler_fn) {
+      if (!ignore && !sysdef && (no == SIGINT || no == SIGTERM) && sp_sig_thr_raiser) sp_sig_thr_arm(no);
+      else if (!ignore && !sysdef && (no == SIGINT || no == SIGTERM) && sp_sig_default_handler_fn) {
         struct sigaction sa; memset(&sa, 0, sizeof sa);
         sa.sa_handler = sp_sig_default_handler_fn;
         sigemptyset(&sa.sa_mask);
@@ -6935,12 +7230,25 @@ sp_int sp_process_kill1(sp_RbVal sig, sp_int pid) {SP_GC_ROOT_RBVAL(sig);
 /* These searches can stop at their first hit, so CRuby gives their
    Enumerator no size; neither gsub's nor gsub!'s Enumerator has one. */
 sp_bool sp_enum_meth_sizeless(const sp_Enumerator *e) {
-  return e->meth && (strcmp(e->meth, "bsearch") == 0 ||
+  return e->meth && (strcmp(e->meth, "bsearch") == 0 || strcmp(e->meth, "bsearch_index") == 0 ||
                      strcmp(e->meth, "index") == 0 || strcmp(e->meth, "rindex") == 0 ||
                      strcmp(e->meth, "find_index") == 0 || strcmp(e->meth, "find") == 0 ||
                      strcmp(e->meth, "detect") == 0 || strcmp(e->meth, "take_while") == 0 ||
                      strcmp(e->meth, "drop_while") == 0 ||
                      strncmp(e->meth, "gsub(", 5) == 0 || strncmp(e->meth, "gsub!(", 6) == 0);
+}
+/* whether e walks a beginless Range, directly or through the Enumerators it
+   was made over (a reverse_each walks it from its end) */
+static sp_bool sp_enum_over_nobeg(sp_Enumerator *e) {
+  for (int depth = 0; e && depth < 64; depth++) {
+    if (e->meth && !strncmp(e->meth, "reverse_each", 12)) return FALSE;
+    sp_RbVal s = e->source;
+    if (s.tag != SP_TAG_OBJ || !s.v.p) return FALSE;
+    if (s.cls_id == SP_BUILTIN_RANGE) return ((sp_Range *)s.v.p)->nobeg;
+    if (s.cls_id != SP_BUILTIN_ENUMERATOR) return FALSE;
+    e = (sp_Enumerator *)s.v.p;
+  }
+  return FALSE;
 }
 sp_RbVal sp_Enumerator_size(sp_Enumerator *e) {SP_GC_ROOT(e);
   if (!e) return sp_box_nil();
@@ -6949,11 +7257,23 @@ sp_RbVal sp_Enumerator_size(sp_Enumerator *e) {SP_GC_ROOT(e);
      unknown until it is walked: nil, though the items here are a snapshot */
   if (e->gen_label) return sp_box_nil();
   if (e->size_nil) return sp_box_nil();
+  /* a beginless Range's has no size, nor has one made over it, however deep
+     (with_index, each_slice(2).each_cons(2)): its count raises as its walk does */
+  if (!sp_enum_meth_sizeless(e) && sp_enum_over_nobeg(e))
+    sp_raise_cls("TypeError", "can't iterate from NilClass");
   /* an argless cycle is endless unless there is nothing to repeat */
   if (e->endless) return (e->items && e->items->len > 0) ? sp_box_float(1.0 / 0.0) : sp_box_int(0);
   if (sp_enum_meth_sizeless(e)) return sp_box_nil();
+  /* a Float Range's walk (sp_frange_enum_named): its size walks it */
+  {
+    extern int sp_frange_enum_p(const sp_Enumerator *e);    /* lib/sp_poly_cold.c */
+    extern void sp_frange_enum_size_raise(sp_RbVal src);
+    if (sp_frange_enum_p(e)) sp_frange_enum_size_raise(e->source);
+  }
   /* over a String handle, the String's count now */
   if (SP_UNLIKELY(e->live)) return sp_enum_live_size(e);
+  /* ...and over an Array, counted from its length now */
+  if (SP_UNLIKELY(e->str_tail) && sp_enum_str(e)->has_ary) return sp_box_int(sp_enum_ary_size(e));
   if (e->items) return sp_box_int(e->items->len);
   if (e->size.tag == SP_TAG_OBJ && e->size.cls_id == SP_BUILTIN_PROC) {
     (void)sp_proc_call((sp_Proc *)e->size.v.p, 0, NULL);
@@ -7084,7 +7404,7 @@ sp_StrStrHash *sp_env_clear(void) {
 sp_StrStrHash *sp_env_update_h(sp_StrStrHash *h, int replace) {
   if (h) {
     SP_GC_ROOT(h);
-    for (sp_int i = 0; i < h->len; i++) {
+    for (sp_int i = 0; i < SP_HLEN(h); i++) {
       const char *v = sp_StrStrHash_get(h, h->order[i]);
       sp_env_chk(h->order[i], 0);
       if (v) setenv(h->order[i], sp_env_chk(v, 1), 1); else unsetenv(h->order[i]);
@@ -7093,7 +7413,7 @@ sp_StrStrHash *sp_env_update_h(sp_StrStrHash *h, int replace) {
   sp_StrStrHash *env = sp_env_to_h();
   if (replace) {
     SP_GC_ROOT(env);
-    for (sp_int i = 0; i < env->len; i++)
+    for (sp_int i = 0; i < SP_HLEN(env); i++)
       if (!h || !sp_StrStrHash_has_key(h, env->order[i])) unsetenv(env->order[i]);
     env = sp_env_to_h();
   }
@@ -7138,12 +7458,18 @@ const char *sp_str_setbyte_cow(const char *s, sp_int i, sp_int v) {SP_GC_ROOT_ST
   {
     unsigned char m = ((const unsigned char *)s)[-1];
     if (m == 0xfe || m == 0xfd) {
-      (((sp_str_hdr *)(s - 1)) - 1)->hash = 0;  /* invalidate cached key hash */
-      (((sp_str_hdr *)(s - 1)) - 1)->size &= ~SP_STR_SIZE_ASCII7;  /* and the 7-bit answer */
-      /* and the character count: an invalid byte changes it, and the
-         count is what tells valid UTF-8 (sp_str_check_valid) */
-      sp_str_lcache_drop(s);
+      sp_str_hdr *h = ((sp_str_hdr *)(s - 1)) - 1;
       ((char *)s)[i] = (char)(v & 0xff);
+      sp_str_hash_word_store(h, 0);  /* invalidate cached key hash */
+      /* clear the 7-bit answer and invalidate cached char count/validity
+         (an invalid byte changes both) */
+      if (m == 0xfd) {
+        sp_str_fd_publish_flags(h, 0);
+      } else {
+        sp_str_hdr_size_and(h, ~SP_STR_SIZE_ASCII7);
+        sp_str_fe_mut_bump();
+      }
+      sp_str_lcache_drop_only(s);
       return s;
     }
   }
@@ -7345,10 +7671,13 @@ sp_bool sp_range_cover_f(sp_Range *r, sp_float x){
 sp_Range sp_range_new_fend(sp_int f, sp_float e, sp_int x) {
   sp_Range r = sp_range_new(f, 0, 0);
   r.fend = e; r.fe = x ? 2 : 1;
+  if (e == HUGE_VAL) { r.last = SP_RANGE_NO_END; r.noend = 1; return r; }
   sp_float fl = floor(e);
   if (e != e) sp_raise_cls("ArgumentError", "bad value for range");   /* NaN compares with nothing */
-  if (fl >= 9.2e18) { r.last = INTPTR_MAX; return r; }  /* past sp_int: no end to walk to */
-  if (fl <= -9.2e18) { r.last = f - 1; return r; }
+  const sp_float lo_lim = (sp_float)INTPTR_MIN;          /* exact -2^(W-1) */
+  const sp_float hi_lim = -lo_lim;                       /* exact +2^(W-1) */
+  if (fl >= hi_lim) { r.last = INTPTR_MAX; return r; }   /* past sp_int: no end to walk to */
+  if (fl < lo_lim) { r.last = f; r.excl = 1; return r; }
   r.last = (sp_int)fl;
   if (x && fl == e) r.excl = 1;                         /* 1...3.0 stops before 3 */
   return r;
@@ -7372,7 +7701,11 @@ const char *sp_range_inspect(sp_Range r) {
   return sp_range_str(r);
 }
 const char *sp_range_str(sp_Range r) {
-  if (r.fe) return sp_sprintf("%lld%s%s", (long long)r.first, r.fe == 2 ? "..." : "..", sp_float_to_s(r.fend));
+  if (r.fe) {
+    const char *dots = r.fe == 2 ? "..." : "..";
+    return r.nobeg ? sp_sprintf("%s%s", dots, sp_float_to_s(r.fend))
+                   : sp_sprintf("%lld%s%s", (long long)r.first, dots, sp_float_to_s(r.fend));
+  }
   const char *dots = r.excl ? "..." : "..";
   if (r.nobeg && r.noend) return dots;
   if (r.nobeg) return sp_sprintf("%s%lld", dots, (long long)r.last);
@@ -7414,20 +7747,40 @@ const char*sp_int_chr_utf8(sp_int n){
 }
 /* Integer#chr(Encoding::US_ASCII) and chr(Encoding::BINARY): one byte, 7-bit
    for US-ASCII. A code past the encoding's range is CRuby's RangeError: out
-   of char range beyond 32 bits, an invalid codepoint of the encoding below. */
-static const char*sp_int_chr_byte_enc(sp_int n,sp_int max,const char*en){
+   of char range beyond 32 bits, an invalid codepoint of the encoding below.
+   BINARY asks for bytes, so every byte of it is BINARY, 0..127 too, as
+   "A".b is; US-ASCII is the text side. */
+static void sp_int_chr_byte_check(sp_int n,sp_int max,const char*en){
   if(n<0||(int64_t)n>0xFFFFFFFFLL)sp_raise_cls("RangeError",sp_sprintf("%lld out of char range",(long long)n));
   if(n>max)sp_raise_cls("RangeError",sp_sprintf("invalid codepoint 0x%llX in %s",(long long)n,en));
-  return sp_int_chr(n);
 }
-const char*sp_int_chr_ascii(sp_int n){return sp_int_chr_byte_enc(n,127,"US-ASCII");}
-const char*sp_int_chr_binary(sp_int n){return sp_int_chr_byte_enc(n,255,"ASCII-8BIT");}
+const char*sp_int_chr_ascii(sp_int n){sp_int_chr_byte_check(n,127,"US-ASCII");return sp_plain_char((unsigned char)n);}
+const char*sp_int_chr_binary(sp_int n){sp_int_chr_byte_check(n,255,"ASCII-8BIT");return sp_bin_char((unsigned char)n);}
+const char *sp_poly_arg_str_chk_slow(sp_RbVal v);
 /* Integer#chr(enc) with an encoding known only at run time (an Encoding
    or a name, resolved as Encoding.find does: an unknown name is its
    ArgumentError). Spinel's Strings are UTF-8 or ASCII-8BIT, so another
    encoding has no String to answer. */
-const char*sp_int_chr_enc(sp_int n,sp_RbVal enc){
+sp_int sp_int_chr_code(sp_int n) {
+  /* Ruby validates the integer before calling the name's to_str. */
+  if (sp_int_bit_length(n) > 62) sp_raise_cls("RangeError", "bignum out of char range");
+  if (n < 0 || (int64_t)n > 0xFFFFFFFFLL)
+    sp_raise_cls("RangeError", sp_sprintf("%lld out of char range", (long long)n));
+  return n;
+}
+const char *sp_int_chr_enc(sp_int n, sp_RbVal enc) {
+  return sp_int_chr_encode(sp_int_chr_code(n), enc);
+}
+const char *sp_int_chr_encode(sp_int n, sp_RbVal enc) {
+  if (enc.tag != SP_TAG_ENCODING && !sp_rbval_is_string(enc)) {
+    SP_GC_ROOT_RBVAL(enc);
+    const char *name = sp_poly_arg_str_chk_slow(enc);
+    SP_GC_ROOT(name);
+    enc = sp_box_str_new(name);
+  }
   sp_RbVal e=sp_encoding_find(enc);
+  /* Encoding.find("internal") is nil without a default internal encoding. */
+  if (e.tag == SP_TAG_NIL) return sp_int_chr_binary(n);
   const char*en=e.v.s;
   if(!strcmp(en,"UTF-8"))return sp_int_chr_utf8(n);
   if(!strcmp(en,"ASCII-8BIT"))return sp_int_chr_binary(n);
@@ -7624,7 +7977,43 @@ static const sp_LoadCand *sp_require_cand(const char *base, const sp_LoadCand *c
     if (cands[i].path && strcmp(cands[i].path, base) == 0) return &cands[i];
   return NULL;
 }
-int sp_require_search(const char *path, const sp_LoadCand *cands, int n, const char *dir, int rel,
+/* The loaded flags of files whose load began and raised (sp_load_file
+   clears the flag): a require by a computed name may run such a file again,
+   as CRuby retries a feature that failed (sp_require_search). Threads load
+   files in parallel in the threaded runtime, so the list is behind a lock.
+   It is kept here, not beside sp_load_file: sp_poly_cold.c may hold no
+   writable static (poly-cold-test). */
+#ifdef SP_THREADS
+#include <pthread.h>
+static pthread_mutex_t sp_failed_loads_lock = PTHREAD_MUTEX_INITIALIZER;
+#define SP_FAILED_LOADS_LOCK()   pthread_mutex_lock(&sp_failed_loads_lock)
+#define SP_FAILED_LOADS_UNLOCK() pthread_mutex_unlock(&sp_failed_loads_lock)
+#else
+#define SP_FAILED_LOADS_LOCK()   ((void)0)
+#define SP_FAILED_LOADS_UNLOCK() ((void)0)
+#endif
+static int **sp_failed_loads;
+static int sp_nfailed_loads;
+void sp_load_note_failed(int *loaded) {
+  SP_FAILED_LOADS_LOCK();
+  int i = 0;
+  while (i < sp_nfailed_loads && sp_failed_loads[i] != loaded) i++;
+  if (i == sp_nfailed_loads) {
+    int **n = realloc(sp_failed_loads, (size_t)(sp_nfailed_loads + 1) * sizeof *n);
+    if (!n) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    sp_failed_loads = n;
+    sp_failed_loads[sp_nfailed_loads++] = loaded;
+  }
+  SP_FAILED_LOADS_UNLOCK();
+}
+int sp_load_failed(const int *loaded) {
+  int found = 0;
+  SP_FAILED_LOADS_LOCK();
+  for (int i = 0; i < sp_nfailed_loads && !found; i++) found = sp_failed_loads[i] == loaded;
+  SP_FAILED_LOADS_UNLOCK();
+  return found;
+}
+int sp_require_search(const char *path, const sp_LoadCand *cands, int n, const char *dir, int rel, int unplaced,
                       int (*require)(const char *, int *, void (*)(void))) {
   SP_GC_ROOT_STR(path);   /* (a temporary no frame roots, and the expansion allocates) */
   char p[4096];
@@ -7650,6 +8039,10 @@ int sp_require_search(const char *path, const sp_LoadCand *cands, int n, const c
     }
   }
   if (!c) sp_raise_load_error(path);
+  if (c->top && unplaced && c->defines && c->loaded && !*c->loaded && !sp_load_failed(c->loaded)) {
+    const char *base = strrchr(c->path, '/');
+    sp_raise_cls("NotImplementedError", sp_sprintf("spinel: a file whose methods and classes are compiled at its literal require (%s.rb) is loaded ahead of it through a require by a computed name", base ? base + 1 : c->path));
+  }
   if (c->top) return require(NULL, c->loaded, c->top);
   if (c->loaded) return *c->loaded ? 0 : (*c->loaded = 1);
   return 0;
@@ -7723,11 +8116,23 @@ int sp_argf_ensure(void) {
   if (!fn) sp_raise_cls("TypeError", "no implicit conversion of nil into String");
   sp_argf_obj.fname = sp_str_retained(fn);   /* marked with the ARGV globals */
   if (fn[0] == '-' && fn[1] == 0) { sp_argf_obj.cur = stdin; return 1; }
-  FILE *f = fopen(fn, "r");
+  FILE *f = sp_fopen_waits(fn, "r");
   if (!f) sp_file_raise_errno("rb_sysopen", fn);
   if (sp_argf_inplace) sp_argf_inplace_open(fn, f);
   sp_argf_obj.cur = f;
   return 1;
+}
+/* With nothing in stdio's buffer, ARGF waits for its file as IO#gets does
+   (sp_io_wait_fd_readable): a trap proc runs during the wait, and the
+   default SIGINT / SIGTERM raises in it. A line that comes in parts may
+   still wait once more inside getline(3). */
+static void sp_argf_wait(FILE *in) {
+  sp_File tf; memset(&tf, 0, sizeof tf); tf.fp = in;
+  if (sp_io_pending(&tf) == 0) sp_io_wait_fd_readable(fileno(in));
+}
+static int sp_argf_getc(FILE *in) {
+  sp_argf_wait(in);
+  return SP_SIG_BLOCKING(getc(in));
 }
 /* ARGF's line under another separator than "\n": a String, "" (paragraph
    mode: a run of blank lines ends a line and is skipped before the next) or
@@ -7742,20 +8147,20 @@ static const char *sp_argf_gets_sep(const char *sep) {
     FILE *in = sp_argf_obj.cur;
     int ch;
     if (para) {
-      while ((ch = SP_SIG_BLOCKING(getc(in))) == '\n') { }
+      while ((ch = sp_argf_getc(in)) == '\n') { }
       if (ch != EOF) ungetc(ch, in);
     }
     size_t cap = 256, len = 0;
     char *buf = malloc(cap);
     int ended = 0;
-    while ((ch = SP_SIG_BLOCKING(getc(in))) != EOF) {
+    while ((ch = sp_argf_getc(in)) != EOF) {
       if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
       buf[len++] = (char)ch;
       if (tl && len >= tl && (unsigned char)ch == (unsigned char)term[tl - 1] &&
           memcmp(buf + len - tl, term, tl) == 0) { ended = 1; break; }
     }
     if (para && ended) {
-      while ((ch = SP_SIG_BLOCKING(getc(in))) == '\n') { }
+      while ((ch = sp_argf_getc(in)) == '\n') { }
       if (ch != EOF) ungetc(ch, in);
     }
     if (len) {
@@ -7779,6 +8184,7 @@ const char *sp_argf_gets(void) {
   static size_t cap = 0;
   for (;;) {
     if (!sp_argf_ensure()) return NULL;
+    sp_argf_wait(sp_argf_obj.cur);
     ssize_t n = SP_SIG_BLOCKING(getline(&line, &cap, sp_argf_obj.cur));
     if (n >= 0) {
       char *r = sp_str_alloc_raw((size_t)n + 1);
@@ -7803,6 +8209,26 @@ sp_StrArray *sp_argf_readlines(void) {
   sp_StrArray *a = sp_StrArray_new(); SP_GC_ROOT(a);
   const char *line;
   while ((line = sp_argf_gets())) sp_StrArray_push_e(a, sp_String_new_shared(line));
+  return a;
+}
+/* ARGF's line under a separator, a limit or chomp:, as IO#gets reads them
+   (sp_File_gets_limit), from the file ARGF is on; at the end of one it goes
+   on to the next. */
+const char *sp_argf_gets_limit(const char *sep, sp_oint limit, sp_bool chomp) {SP_GC_ROOT_STR(sep);
+  for (;;) {
+    if (!sp_argf_ensure()) return NULL;
+    const char *r = sp_File_gets_limit(sp_io_argf(sp_argf_obj.cur), sep, limit, chomp);
+    if (r) return r;
+    if (sp_argf_obj.cur != stdin) fclose(sp_argf_obj.cur);
+    sp_argf_obj.cur = NULL;
+    sp_io_argf(NULL);
+  }
+}
+sp_StrArray *sp_argf_readlines_sep(const char *sep, sp_int limit, sp_bool chomp) {SP_GC_ROOT_STR(sep);
+  sp_StrArray *a = sp_StrArray_new(); SP_GC_ROOT(a);
+  const char *line;
+  while ((line = sp_argf_gets_limit(sep, limit ? sp_oint_of(limit) : sp_oint_nil(), chomp)))
+    sp_StrArray_push_e(a, sp_String_new_shared(line));
   return a;
 }
 /* CRuby opens the next file to name it, so ARGV loses it here too */
@@ -7900,8 +8326,9 @@ sp_StrArray *sp_srange_first_n(sp_RbVal box, sp_int n, int take) {
   const char *cur = sp_srange_first(r), *last = sp_srange_last(r);
   SP_GC_ROOT_STR(cur); SP_GC_ROOT_STR(last);
   if (n < 0) sp_raise_cls("ArgumentError", take ? "attempt to take negative size" : "negative array size (or size too big)");
-  /* first(n) makes its Array of n before it walks (range_first) */
-  if (!take && n > SP_ARY_MAX_SIZE) sp_ary_size_too_big();
+  /* first(n) makes its Array of n before it walks (range_first), and so
+     does Enumerable#take (enum_take) */
+  if (n > SP_ARY_MAX_SIZE) sp_ary_size_too_big();
   if (!cur) {
     if (take) sp_raise_cls("TypeError", "can't iterate from NilClass");
     sp_raise_cls("RangeError", "cannot get the first element of beginless range");
@@ -8437,16 +8864,17 @@ sp_StrStrHash *sp_encoding_aliases(void) {
   }
   return h;
 }
-/* force_encoding with an Encoding or a name known only at run time: 1 for
-   ASCII-8BIT, 0 for UTF-8 or US-ASCII, -1 for an encoding spinel has no tag
-   for. A bad argument raises as CRuby's does. */
+/* force_encoding and encode use the same canonical destination tags. */
+static int sp_encoding_mode(const char *name) {
+  if (!name) return -1;
+  if (!strcmp(name, "UTF-8")) return SP_STR_UTF8;
+  if (!strcmp(name, "ASCII-8BIT")) return SP_STR_BINARY;
+  if (!strcmp(name, "US-ASCII")) return SP_STR_US_ASCII;
+  return -1;
+}
 int sp_force_encoding_mode(sp_RbVal enc) {
   sp_RbVal e = sp_encoding_find(enc);
-  const char *n = e.tag == SP_TAG_ENCODING ? e.v.s : NULL;
-  if (!n) return -1;
-  if (!strcmp(n, "ASCII-8BIT")) return 1;
-  if (!strcmp(n, "UTF-8") || !strcmp(n, "US-ASCII")) return 0;
-  return -1;
+  return sp_encoding_mode(e.tag == SP_TAG_ENCODING ? e.v.s : NULL);
 }
 /* The encoding a set_encoding argument names, of the two a String can
    have: 1 UTF-8, 3 US-ASCII (read as UTF-8, named as set), 2 ASCII-8BIT (nil is the default
@@ -8612,15 +9040,6 @@ sp_Time *sp_trange_step_next(const sp_TimeRange *r, const sp_Time *t, double sec
   if (secs == 0 || secs != secs || (r->last && sp_time_cmp(t, r->last) == 0)) return NULL;
   sp_Time *n = sp_time_add_f(t, secs);
   return sp_time_cmp(n, t) == 0 ? NULL : n;
-}
-sp_PolyArray *sp_trange_step_ary(const sp_TimeRange *r, double secs) {
-  SP_GC_ROOT(r);
-  sp_trange_step_check(r);
-  sp_PolyArray *a = sp_PolyArray_new(); SP_GC_ROOT(a);
-  if (!r->last) sp_raise_cls("NotImplementedError", "Range#step without a block over an endless Range of Times");
-  sp_Time *t = r->first; SP_GC_ROOT(t);
-  while (sp_trange_step_on(r, t, secs)) { sp_PolyArray_push(a, sp_box_time(t)); t = sp_trange_step_next(r, t, secs); }
-  return a;
 }
 /* Range#min without iterating: the begin, nil for an empty Range */
 sp_RbVal sp_trange_min_v(const sp_TimeRange *r) {
@@ -8863,6 +9282,7 @@ const char *sp_str_sub_str_str_hash(const char *str, const char *pat, sp_StrStrH
   size_t slen = sp_str_byte_len(str), plen = sp_str_byte_len(pat);
   const char *found = sp_bytestr(str, slen, pat, plen);
   if (!found) { if (sp_re_track_last) sp_re_clear_last_match(); return str; }
+  sp_re_sub_matched = 1;
   size_t before = (size_t)(found - str);
   if (sp_re_track_last) sp_re_set_lit_match(str, (sp_int)before, (sp_int)(before + plen));
   const char *rep = (h && sp_StrStrHash_has_key(h, pat)) ? sp_StrStrHash_get(h, pat) : &("\xff" "")[1];
@@ -8893,6 +9313,7 @@ const char *sp_str_gsub_str_str_hash(const char *str, const char *pat, sp_StrStr
   if (plen == 0) { for (size_t i = 0; i < slen; i++) if (bin || ((unsigned char)str[i] & 0xC0) != 0x80) n++; n++; }
   else for (const char *q = sp_bytestr(str, slen, pat, plen); q; q = sp_bytestr(q + plen, slen - (size_t)(q + plen - str), pat, plen)) n++;
   if (n == 0) { if (sp_re_track_last) sp_re_clear_last_match(); return str; }
+  sp_re_sub_matched = 1;
   size_t total = slen + n * rlen - (plen ? n * plen : 0);
   char *out = sp_str_alloc_raw(total + 1);
   /* the answer is held across `$~`'s allocations at the end */
@@ -8978,21 +9399,84 @@ sp_RbVal sp_complex_abs2_v(sp_Complex a) {
   if (!sp_complex_re_is_f(a) && !sp_complex_im_is_f(a)) return sp_complex_comp_v(v, 0);
   return sp_box_float(v);
 }
-unsigned char sp_class_frozen_map[4096];
 unsigned char *(*sp_rtclass_frozen_fn)(sp_int id);
 sp_int (*sp_obj_rtclass_fn)(sp_RbVal v);
-/* (the pointer is published by another thread's first sp_rtclass_new) */
+
+/* Keep the common case direct. Builtins have negative ids and singleton
+   classes occupy separate ranges. Key the remaining slots by the full id
+   so a large program class can neither alias a builtin nor lose a freeze.
+   Entries only ever become frozen and live for the process. */
+static unsigned char sp_frozen_classes[4096];
+typedef struct sp_FrozenClass {
+  sp_int id;
+  struct sp_FrozenClass *next;
+} sp_FrozenClass;
+static sp_FrozenClass *sp_frozen_extra[256];
+
+static sp_bool sp_class_freeze_state(sp_int id, int set) {
+  if (id == SP_CLASS_NIL_ID || id == SP_CLASS_BY_NAME) return 0;
+  unsigned char *slot = NULL;
+  if (id >= 0 && id < (sp_int)sizeof sp_frozen_classes) slot = &sp_frozen_classes[id];
+  else if (sp_rtclass_id_p(id)) {
+    unsigned char *(*rf)(sp_int) = SP_ATOMIC_LOAD(&sp_rtclass_frozen_fn, __ATOMIC_ACQUIRE);
+    if (rf) slot = rf(id);
+  }
+  if (slot) {
+    if (set) SP_ATOMIC_STORE(slot, 1, __ATOMIC_RELEASE);
+    return SP_ATOMIC_LOAD(slot, __ATOMIC_ACQUIRE);
+  }
+  sp_FrozenClass **bucket = &sp_frozen_extra[id & 255];
+  sp_FrozenClass *head = SP_ATOMIC_LOAD(bucket, __ATOMIC_ACQUIRE);
+  for (;;) {
+    for (sp_FrozenClass *p = head; p; p = p->next) if (p->id == id) return 1;
+    if (!set) return 0;
+    sp_FrozenClass *entry = malloc(sizeof *entry);
+    if (!entry) sp_oom_die();
+    *entry = (sp_FrozenClass){ id, head };
+    if (SP_ATOMIC_CAS(bucket, &head, entry, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+    free(entry);
+  }
+}
 void sp_class_freeze_id(sp_int cls_id) {
-  unsigned char *(*rf)(sp_int) = SP_ATOMIC_LOAD(&sp_rtclass_frozen_fn, __ATOMIC_ACQUIRE);
-  if (rf && sp_rtclass_id_p(cls_id)) { *rf(cls_id) = 1; return; }
-  sp_int ix = cls_id >= 0 ? cls_id : (3900 - cls_id);
-  if (ix >= 0 && ix < 4096) sp_class_frozen_map[ix] = 1;
+  sp_class_freeze_state(cls_id, 1);
 }
 sp_bool sp_class_frozen_id(sp_int cls_id) {
-  unsigned char *(*rf)(sp_int) = SP_ATOMIC_LOAD(&sp_rtclass_frozen_fn, __ATOMIC_ACQUIRE);
-  if (rf && sp_rtclass_id_p(cls_id)) return (sp_bool)*rf(cls_id);
-  sp_int ix = cls_id >= 0 ? cls_id : (3900 - cls_id);
-  return (ix >= 0 && ix < 4096) ? (sp_bool)sp_class_frozen_map[ix] : 0;
+  /* Freezing a class freezes its singleton class too, in that direction only. */
+  return sp_class_freeze_state(cls_id, 0) ||
+         (sp_sclass_id_p(cls_id) && sp_class_freeze_state(sp_sclass_base_id(cls_id), 0));
+}
+#ifdef SP_THREADS
+#include <pthread.h>
+#endif
+/* See sp_alloc.h. A named class keeps its slot for the run; the names past
+   the last slot share slot 0. */
+sp_int sp_class_civ_slot(sp_Class k, sp_int nb) {
+  static char *names[SP_CIV_NAMED_SLOTS];
+  static int n;
+  if (k.name) {
+    sp_int slot = 0;
+#ifdef SP_THREADS
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+#endif
+    int i = 0;
+    while (i < n && strcmp(names[i], k.name) != 0) i++;
+    if (i < n) slot = nb + i;
+    else if (n < SP_CIV_NAMED_SLOTS) {
+      size_t len = strlen(k.name) + 1;
+      char *d = (char *)malloc(len);
+      if (d) {
+        memcpy(d, k.name, len);
+        names[n] = d;
+        slot = nb + n++;
+      }
+    }
+#ifdef SP_THREADS
+    pthread_mutex_unlock(&lock);
+#endif
+    return slot;
+  }
+  return k.cls_id < 0 && k.cls_id > -nb ? -k.cls_id : 0;
 }
 
 /* ---- Round helpers / typed-array frozen-check / IO.pipe / sysopen --
@@ -9001,12 +9485,12 @@ sp_bool sp_class_frozen_id(sp_int cls_id) {
 /* Float#round(half:) tie-breaking: :even is banker's rounding (rint under
    the default FE_TONEAREST), :down rounds ties toward zero. (:up is the
    plain round().) */
-double sp_round_half_even(double x) { return rint(x); }
-double sp_round_half_down(double x) { return x >= 0 ? ceil(x - 0.5) : floor(x + 0.5); }
+sp_float sp_round_half_even(sp_float x) { return rint(x); }
+sp_float sp_round_half_down(sp_float x) { return x >= 0 ? ceil(x - 0.5) : floor(x + 0.5); }
 /* Frozen flag of a builtin array, matching what sp_*Array_splice check (the
    struct field, which the promote path would otherwise bypass by building a new
    array, and which lets us check frozen up front before any GC root is live). */
-int sp_typed_arr_frozen(sp_RbVal v) {
+int sp_typed_arr_frozen(sp_RbVal v) { v = sp_arr_res(v);
   switch (v.cls_id) {
     case SP_BUILTIN_INT_ARRAY: return ((sp_IntArray *)v.v.p)->frozen;
     case SP_BUILTIN_FLT_ARRAY: return ((sp_FloatArray *)v.v.p)->frozen;
@@ -9048,12 +9532,24 @@ sp_File *sp_io_for_fd(sp_int fd, const char *mode, sp_bool autoclose) {SP_GC_ROO
   if (!autoclose) {
     int d = dup((int)fd);
     if (d < 0) sp_raise_cls("SystemCallError", sp_sprintf("dup(2) failed for fd %d", (int)fd));
-    sp_File *f = sp_io_fdopen_ex(d, mode && *mode ? mode : SPL("r"), 0);
+    sp_File *f = sp_io_fdopen_ex(d, mode && *mode ? mode : SPL("r"), 1);  /* (the dup is ours: closed if fdopen fails) */
     if (f) { f->no_autoclose = 1; f->fno_plus1 = (int)fd + 1; sp_io_take_own_buf(f); }
     return f;
   }
   sp_File *f = sp_io_fdopen_ex((int)fd, mode && *mode ? mode : SPL("r"), 0);
   if (f) sp_io_take_own_buf(f);
+  return f;
+}
+
+/* File.new(fd [, mode] [, path:, autoclose:]): IO.for_fd's handle, whose
+   #path is the path: given (nil without one), as CRuby's File.new of a
+   descriptor answers -- Tempfile.create(anonymous: true) names its unlinked
+   file "#{tmpdir}/" this way. */
+sp_File *sp_File_for_fd_path(sp_int fd, const char *mode, sp_bool autoclose, const char *path) {
+  if (path) path = sp_str_keep(path);   /* (a copy of a live payload, as File.open's) */
+  SP_GC_ROOT_STR(path);
+  sp_File *f = sp_io_for_fd(fd, mode, autoclose);
+  if (f && path) { f->path = path; f->is_file = 1; }
   return f;
 }
 
@@ -9458,7 +9954,12 @@ sp_int sp_io_sysopen(const char *path, sp_int flags, sp_int perm) {SP_GC_ROOT_ST
    nanosleep(); Windows uses Sleep() (milliseconds). Negative or NaN
    inputs no-op. */
 void sp_sleep(sp_float s) {
-  if (!(s > 0.0)) return;
+  if (!(s > 0.0)) {
+#ifdef SP_THREADS
+    if (s == 0.0) sp_fiber_fire_inject_if_pending();
+#endif
+    return;
+  }
 #ifdef SP_THREADS
   /* Scheduler-aware: park the green thread and free its OS worker for others; a
      monitor thread wakes it after the duration (see lib/sp_sched.c). */
@@ -9573,24 +10074,29 @@ void sp_addrinfo_scan(void *p) {
   sp_Addrinfo *a = (sp_Addrinfo *)p;
   if (a->ip) sp_mark_string((void *)a->ip);
   if (a->afname) sp_mark_string((void *)a->afname);
+  if (a->canon) sp_mark_string((void *)a->canon);
+  if (a->raw) sp_mark_string((void *)a->raw);
 }
 sp_RbVal sp_box_addrinfo(sp_Addrinfo *v) { return sp_box_obj(v, SP_BUILTIN_ADDRINFO); }
 sp_RbVal sp_box_sockopt(sp_SockOpt *v) { return sp_box_obj(v, SP_BUILTIN_SOCKOPT); }
-sp_SockOpt *sp_sockopt_new(sp_int family, sp_int level, sp_int optname, sp_int value) {
-  sp_SockOpt *o = (sp_SockOpt *)sp_gc_alloc(sizeof(sp_SockOpt), NULL, NULL);
-  o->family = family; o->level = level; o->optname = optname; o->value = value;
-  return o;
+static void sp_sockopt_scan(void *p) {
+  sp_SockOpt *o = (sp_SockOpt *)p;
+  if (o->data) sp_mark_string((void *)o->data);
 }
-const char *sp_sockopt_inspect(sp_SockOpt *o) {SP_GC_ROOT(o);
-  if (!o) return sp_sprintf("nil");
-  return sp_sprintf("#<Socket::Option: INET %lld %lld %lld>",
-                    (long long)o->level, (long long)o->optname, (long long)o->value);
+sp_SockOpt *sp_sockopt_new(sp_int family, sp_int level, sp_int optname, const char *data) {SP_GC_ROOT_STR(data);
+  sp_SockOpt *o = (sp_SockOpt *)sp_gc_alloc(sizeof(sp_SockOpt), NULL, sp_sockopt_scan);
+  o->family = family; o->level = level; o->optname = optname; o->data = NULL;
+  SP_GC_ROOT(o);
+  char *d = (char *)sp_str_from_bytes(data ? data : "", data ? (size_t)sp_str_byte_len(data) : 0);
+  sp_str_mark_binary(d);
+  sp_gc_wb((void *)o); o->data = sp_str_retained(d);
+  return o;
 }
 /* Addrinfo.tcp / .udp / .ip / .unix, and the endpoint behind #local_address /
    #remote_address. `stype` is SOCK_STREAM / SOCK_DGRAM, 0 for a bare address. */
 sp_Addrinfo *sp_addrinfo_new(const char *ip, sp_int port, sp_int stype, sp_int is_unix) {SP_GC_ROOT_STR(ip);
   sp_Addrinfo *a = (sp_Addrinfo *)sp_gc_alloc(sizeof(sp_Addrinfo), NULL, sp_addrinfo_scan);
-  a->ip = NULL; a->afname = NULL;
+  a->ip = NULL; a->afname = NULL; a->canon = NULL; a->raw = NULL;
   SP_GC_ROOT(a);
   /* each sprintf can collect and promote the rooted object, so each store
      takes the barrier after the allocation it stores: one barrier after
@@ -9601,6 +10107,7 @@ sp_Addrinfo *sp_addrinfo_new(const char *ip, sp_int port, sp_int stype, sp_int i
   s = sp_sprintf("%s", is_unix ? "AF_UNIX" : v6 ? "AF_INET6" : "AF_INET");
   sp_gc_wb((void *)a); a->afname = sp_str_retained(s);
   a->afamily = is_unix ? AF_UNIX : v6 ? AF_INET6 : AF_INET;
+  a->pfamily = a->afamily;
   a->port = port;
   a->socktype = stype;
   a->protocol = 0;
@@ -9615,7 +10122,36 @@ sp_Addrinfo *sp_addrinfo_empty(sp_int stype) {
   const char *s = sp_sprintf("%s", "AF_UNSPEC");
   sp_gc_wb((void *)a); a->afname = sp_str_retained(s);
   a->afamily = AF_UNSPEC;
+  a->pfamily = AF_UNSPEC;
   return a;
+}
+/* Addrinfo#inspect_sockaddr, the address part of #inspect: ip:port
+   ([ip]:port for IPv6, the address alone for port 0), and a UNIX path as
+   CRuby shows it -- an absolute one as it is, another after "UNIX ", an
+   empty one as the sockaddr it packs, and one with a byte that is not a
+   printable ASCII graphic (an abstract name's NUL, a space) as hex bytes */
+const char *sp_addrinfo_inspect_sockaddr(sp_Addrinfo *a) {SP_GC_ROOT(a);
+  if (!a) return sp_sprintf("nil");
+  if (a->afamily == AF_UNSPEC) return sp_sprintf("empty-sockaddr");
+  if (a->raw) return sp_sprintf("%s", a->ip);
+  if (strcmp(a->afname, "AF_UNIX") == 0) {
+    const char *p = a->ip ? a->ip : "";
+    size_t n = (size_t)sp_str_byte_len(p);
+    if (n == 0) return sp_sprintf("empty-path-AF_UNIX-sockaddr");
+    int graph = 1;
+    for (size_t i = 0; i < n && graph; i++) graph = (unsigned char)p[i] > 0x20 && (unsigned char)p[i] < 0x7f;
+    if (graph) return sp_sprintf(p[0] == '/' ? "%s" : "UNIX %s", p);
+    char *hex = (char *)malloc(5 + n * 3 + 1);
+    if (!hex) sp_raise_cls("NoMemoryError", "failed to allocate memory");
+    size_t k = (size_t)snprintf(hex, 6, "UNIX");
+    for (size_t i = 0; i < n; i++) k += (size_t)snprintf(hex + k, 4, ":%02x", (unsigned char)p[i]);
+    const char *r = sp_sprintf("%s", hex);
+    free(hex);
+    return r;
+  }
+  if (a->port == 0) return sp_sprintf("%s", a->ip);
+  if (strcmp(a->afname, "AF_INET6") == 0) return sp_sprintf("[%s]:%lld", a->ip, (long long)a->port);
+  return sp_sprintf("%s:%lld", a->ip, (long long)a->port);
 }
 const char *sp_addrinfo_inspect(sp_Addrinfo *a) {SP_GC_ROOT(a);
   if (!a) return sp_sprintf("nil");
@@ -9628,18 +10164,14 @@ const char *sp_addrinfo_inspect(sp_Addrinfo *a) {SP_GC_ROOT(a);
                   : a->socktype == SOCK_RAW ? " SOCK_RAW"
 #endif
                   : "";
-  if (a->afamily == AF_UNSPEC) return sp_sprintf("#<Addrinfo: empty-sockaddr%s>", ust);
-  if (strcmp(a->afname, "AF_UNIX") == 0) {
-    /* as CRuby shows the path: an absolute one as it is, another after
-       "UNIX ", and an empty one as the sockaddr it packs */
-    if (!a->ip || !a->ip[0]) return sp_sprintf("#<Addrinfo: empty-path-AF_UNIX-sockaddr%s>", ust);
-    return sp_sprintf(a->ip[0] == '/' ? "#<Addrinfo: %s%s>" : "#<Addrinfo: UNIX %s%s>", a->ip, ust);
-  }
+  const char *sa = sp_addrinfo_inspect_sockaddr(a);
+  SP_GC_ROOT_STR(sa);
+  if (a->afamily == AF_UNSPEC || a->raw || strcmp(a->afname, "AF_UNIX") == 0) return sp_sprintf("#<Addrinfo: %s%s>", sa, ust);
   const char *st = a->socktype == SOCK_DGRAM ? " UDP"
                  : a->socktype == SOCK_STREAM ? " TCP" : "";
-  if (strcmp(a->afname, "AF_INET6") == 0)
-    return sp_sprintf("#<Addrinfo: [%s]:%lld%s>", a->ip, (long long)a->port, st);
-  return sp_sprintf("#<Addrinfo: %s:%lld%s>", a->ip, (long long)a->port, st);
+  /* the host name it was resolved from follows in parentheses, as CRuby's */
+  const char *cn = a->canon ? sp_sprintf(" (%s)", a->canon) : "";
+  return sp_sprintf("#<Addrinfo: %s%s%s>", sa, st, cn);
 }
 const char *sp_brat_to_s(sp_BigRational *r) {SP_GC_ROOT(r);
   /* Each text is a fresh string-heap string that nothing but its local refers
@@ -9663,7 +10195,10 @@ const char *sp_brat_inspect(sp_BigRational *r) {SP_GC_ROOT(r);
    taken in Bignums with about 62 bits, a nonzero remainder kept in its low
    bit, and the one rounding is the conversion of that to a double. */
 sp_Bigint *sp_bigint_pow(sp_Bigint *base, int64_t exp);
-sp_float sp_brat_to_f(sp_BigRational *r) {SP_GC_ROOT(r);
+#if SP_USE_FLOAT32
+sp_float sp_brat_to_f(sp_BigRational *r) { return (sp_float)sp_brat_to_d(r); }
+#endif
+double sp_brat_to_d(sp_BigRational *r) {SP_GC_ROOT(r);
   int sn = sp_bigint_sign(r->num), sd = sp_bigint_sign(r->den);
   if (sn == 0 || sd == 0) return sp_bigint_to_double(r->num) / sp_bigint_to_double(r->den);
   sp_Bigint *zero = sp_bigint_new_int(0); SP_GC_ROOT(zero);
@@ -9706,15 +10241,9 @@ static inline int sp_bytes_non_ascii(const char *p, size_t n) {
   return 0;
 }
 
-static inline uint64_t sp_bytes_fnv1a(const char *m, size_t mlen, int m_bin, int *saw_high) {
-  uint64_t hk = 14695981039346656037ULL;
-  int hi = 0;
-  for (size_t i = 0; i < mlen; i++) {
-    unsigned char c = (unsigned char)m[i];
-    hi |= (c >= 0x80);
-    hk ^= c;
-    hk *= 1099511628211ULL;
-  }
+static inline uint64_t sp_bytes_str_hash(const char *m, size_t mlen, int m_bin, int *saw_high) {
+  int hi;
+  uint64_t hk = sp_str_hash_n(m, mlen, &hi);
   if (hi && m_bin) hk ^= 0x9e3779b97f4a7c15ULL;
   if (!hk) hk = 1;
   *saw_high = hi;
@@ -9726,7 +10255,7 @@ static inline const char *re_gsub_str_hash_lookup(sp_StrStrHash *h, const char *
   sp_strelem res = h->default_v;
   if (h->len > 0 && h->keys) {
     int hi = 0;
-    uint64_t hk = sp_bytes_fnv1a(m, mlen, m_bin, &hi);
+    uint64_t hk = sp_bytes_str_hash(m, mlen, m_bin, &hi);
     sp_int idx = (sp_int)(hk & (uint64_t)h->mask);
     while (h->keys[idx]) {
       const char *sk = h->keys[idx];
@@ -9828,6 +10357,7 @@ static const char *re_gsub_hash(mrb_regexp_pattern *pat, const char *str, sp_Str
     if (st == 1) sp_str_mark_binary(res);
     return res;
   }
+  sp_re_sub_matched = 1;   /* (the bang forms' nil contract: a match, whatever it wrote) */
   if (pos < slen) {
     size_t rest = (size_t)(slen - pos);
     if (olen + rest >= cap) GSH_GROW(olen + rest + 1);
@@ -9858,6 +10388,7 @@ static const char *re_sub_hash(mrb_regexp_pattern *pat, const char *str, sp_StrS
   int caps[64];
   int n = spinel_re_exec(pat, str, slen, 0, caps, 64, 0);
   if (n <= 0 || caps[0] < 0) { if (sp_re_track_last) sp_re_clear_last_match(); return str; }
+  sp_re_sub_matched = 1;
   size_t mlen = (size_t)(caps[1] - caps[0]);
   int str_bin = sp_str_is_binary(str) ? 1 : 0;
   /* a missing key answers the hash's DEFAULT, which is what Hash.new("?")
@@ -9964,7 +10495,7 @@ sp_Exception *sp_interrupt_new(const char *msg) {SP_GC_ROOT_STR(msg);
    as sp_PolyArray* read garbage lengths and marshalled NULL (the toy LoRA
    flatline). nil passes as NULL (the C idiom for an absent array); any other
    runtime kind raises loudly rather than silently handing the callee NULL. */
-const int64_t *sp_ffi_int_array_data(sp_RbVal v) {SP_GC_ROOT_RBVAL(v);
+const int64_t *sp_ffi_int_array_data(sp_RbVal v) { v = sp_arr_res(v);SP_GC_ROOT_RBVAL(v);
   if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_INT_ARRAY)
     return sp_IntArray_ffi_data((sp_IntArray *)v.v.p);
   if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_POLY_ARRAY)
@@ -9973,7 +10504,7 @@ const int64_t *sp_ffi_int_array_data(sp_RbVal v) {SP_GC_ROOT_RBVAL(v);
   sp_raise_cls("TypeError", "no implicit conversion into an FFI :int_array");
   return (const int64_t *)0;  /* unreached */
 }
-const double *sp_ffi_float_array_data(sp_RbVal v) {SP_GC_ROOT_RBVAL(v);
+const double *sp_ffi_float_array_data(sp_RbVal v) { v = sp_arr_res(v);SP_GC_ROOT_RBVAL(v);
   if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_FLT_ARRAY)
     return sp_FloatArray_ffi_data((sp_FloatArray *)v.v.p);
   if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_POLY_ARRAY)
@@ -9983,7 +10514,8 @@ const double *sp_ffi_float_array_data(sp_RbVal v) {SP_GC_ROOT_RBVAL(v);
   return (const double *)0;  /* unreached */
 }
 /* FFI array hand-off. Concrete arrays expose their element storage zero-copy
-   (sp_int/sp_float are int64/double on 64-bit targets). A poly_array can't
+   (sp_int/sp_float are int64/double on 64-bit targets, and
+   converted into a fresh buffer where they are narrower: 32-bit sp_int, SP_USE_FLOAT32). A poly_array can't
    be punned -- its ->data is sp_RbVal[] (boxed) -- so unbox element-wise into
    a fresh GC-tracked buffer (sp_gc_alloc_nogc: no collection mid-build, so a
    sibling array arg's buffer can't be swept; freed at a later GC). */
@@ -10003,7 +10535,7 @@ const double *sp_PolyArray_ffi_float_data(sp_PolyArray *a) {SP_GC_ROOT(a);
    non-object, a user object, a hash, etc.). Lets assoc/rassoc skip non-array
    and too-short pairs without indexing them, so a `nil` search key cannot
    spuriously match an out-of-bounds (nil) read. */
-sp_int sp_array_kind_len(sp_RbVal el) {
+sp_int sp_array_kind_len(sp_RbVal el) { el = sp_arr_res(el);
   if (el.tag != SP_TAG_OBJ || !el.v.p) return -1;
   switch (el.cls_id) {
     case SP_BUILTIN_INT_ARRAY:
@@ -10049,6 +10581,9 @@ SP_NORETURN void sp_raise_float_cmp(sp_float with) {
    words it by the conversion the slot makes: 0 rb_num2long's, 1
    rb_convert_type's (and NUM2SIZET's), 2 NUM2OFFT's, an IO offset (rb_num2long's wording where off_t is a long, rb_num2ll's
    where it is wider: a 32-bit build, macOS). */
+SP_NORETURN void sp_raise_nil_bitop(const char *op) {
+  sp_raise_cls("TypeError", sp_sprintf("nil receiver of %s where the answer is used as an Integer (nil %s x is true or false)", op, op));
+}
 SP_NORETURN void sp_raise_nil_to_int(int of_wording) {
   sp_raise_cls("TypeError", of_wording == 2 ? (sizeof(off_t) == sizeof(long) ? "no implicit conversion from nil to integer"
                                                                               : "no implicit conversion from nil")
@@ -10097,12 +10632,6 @@ SP_NORETURN void sp_raise_cannot_freeze(const char *cls, void *p) {
    or undef: other than nil or :replace, a replace: that is no String or is
    broken UTF-8, raise as CRuby's options do. They were not read before:
    `s.encode(1)` and `s.encode("l")` answered the String unchanged. */
-static int sp_enc_kind(const char *n) {   /* 1 UTF-8, 2 binary, 3 US-ASCII, 0 another */
-  if (!strcmp(n, "UTF-8")) return 1;
-  if (!strcmp(n, "ASCII-8BIT")) return 2;
-  if (!strcmp(n, "US-ASCII")) return 3;
-  return 0;
-}
 /* CRuby's Encoding#ascii_compatible?, for the encodings it answers false,
    by canonical name (sp_encoding_find's); Encoding.compatible? and the
    boxed Encoding's predicate ask it too (spinel_rt.h) */
@@ -10244,31 +10773,64 @@ static const char *sp_enc_cp_desc(const unsigned char *p, size_t w) {
   else if (w == 4) cp = ((p[0] & 0x07u) << 18) | ((p[1] & 0x3Fu) << 12) | ((p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu);
   return sp_sprintf("U+%04X", cp);
 }
-static int sp_enc_repl_kind(const char *r) { return sp_str_is_binary(r) ? 2 : 1; }
+/* n bytes at p as a String, binary where the source is ASCII-8BIT */
+static const char *sp_enc_bytes_str(const char *p, size_t n, int binary) {
+  char *out = sp_str_alloc_raw(n + 1);
+  memcpy(out, p, n);
+  out[n] = 0;
+  sp_str_set_len(out, n);
+  return binary ? sp_str_as_binary(out) : out;
+}
+/* Stages the Array the error's readers read from, on the xkey slot: [source
+   name, destination name, the n bytes of the character or bytes (binary when
+   asked), the byte that cut a sequence short or nil, whether the String
+   ended inside a sequence]. */
+void sp_enc_stage_info(const char *sn, const char *dn, const char *bytes, size_t n, int binary,
+                       const char *again, int incomplete) {
+  SP_GC_ROOT_STR(again);
+  sp_PolyArray *info = sp_PolyArray_new();
+  SP_GC_ROOT(info);
+  sp_PolyArray_push(info, sp_box_str_new(sp_str_dup(sn)));
+  sp_PolyArray_push(info, sp_box_str_new(sp_str_dup(dn)));
+  sp_PolyArray_push(info, sp_box_str_new(sp_enc_bytes_str(bytes, n, binary)));
+  sp_PolyArray_push(info, again ? sp_box_str_new(again) : sp_box_nil());
+  sp_PolyArray_push(info, sp_box_bool(incomplete));
+  sp_pending_exc_key = sp_box_poly_array(info);
+  sp_pending_exc_flags |= 2;
+}
 /* The conversion error at s[i] (w bytes, of bl): the bytes quoted, or the
-   character as U+XXXX, rooted while the message is built */
+   character as U+XXXX, rooted while the message is built. The error's
+   readers (source_encoding_name, error_char, error_bytes, ...) read from
+   the Array sp_enc_stage_info stages. */
 static void sp_enc_raise_at(const char *s, size_t i, size_t w, size_t bl, int bad, int from, int to,
                             const char *sn, const char *dn) {
   unsigned char b = (unsigned char)s[i];
-  const char *d = !bad && from == 1 ? sp_enc_cp_desc((const unsigned char *)s + i, w)
-                : sp_enc_bytes_desc(s + i, bad && from == 1 ? w : 1);
+  const char *d = !bad && from == SP_STR_UTF8 ? sp_enc_cp_desc((const unsigned char *)s + i, w)
+                : sp_enc_bytes_desc(s + i, bad && from == SP_STR_UTF8 ? w : 1);
   SP_GC_ROOT_STR(d);
-  const char *msg;
-  if (bad && from == 3) msg = sp_sprintf("%s on US-ASCII", d);
+  const char *msg = NULL;
+  SP_GC_ROOT_STR(msg);  /* the following byte can allocate after formatting */
+  const char *again = NULL;
+  int incomplete = 0;
+  if (bad && from == SP_STR_US_ASCII) msg = sp_sprintf("%s on US-ASCII", d);
   else if (bad) {
     /* a lead byte cut short names what cut it, or that the String ended */
     int lead = b >= 0xC2 && b <= 0xF4;
     if (!lead) msg = sp_sprintf("%s on UTF-8", d);
-    else if (i + w >= bl) msg = sp_sprintf("incomplete %s on UTF-8", d);
+    else if (i + w >= bl) { msg = sp_sprintf("incomplete %s on UTF-8", d); incomplete = 1; }
     else {
       const char *nx = sp_enc_bytes_desc(s + i + w, 1);
       SP_GC_ROOT_STR(nx);
       msg = sp_sprintf("%s followed by %s on UTF-8", d, nx);
+      again = sp_enc_bytes_str(s + i + w, 1, 1);
     }
-  } else if (from == 2 && to == 3)
+  } else if (from == SP_STR_BINARY && to == SP_STR_US_ASCII) {
+    sn = "ASCII-8BIT"; dn = "UTF-8";   /* the hop that failed */
     msg = sp_sprintf("%s to UTF-8 in conversion from ASCII-8BIT to UTF-8 to US-ASCII", d);
-  else
+  } else
     msg = sp_sprintf("%s from %s to %s", d, sn, dn);
+  SP_GC_ROOT_STR(again);
+  sp_enc_stage_info(sn, dn, s + i, from == SP_STR_UTF8 ? w : 1, bad || from == SP_STR_BINARY, again, incomplete);
   sp_raise_cls(bad ? "Encoding::InvalidByteSequenceError" : "Encoding::UndefinedConversionError", msg);
 }
 const char *sp_str_encode(const char *s, int npos, sp_RbVal dst, sp_RbVal src,
@@ -10287,7 +10849,7 @@ const char *sp_str_encode(const char *s, int npos, sp_RbVal dst, sp_RbVal src,
   if (repl && !sp_str_is_binary(repl) &&
       sp_str_scrub_bad(repl, (sp_int)sp_str_byte_len(repl), 0, &bad_len) < (sp_int)sp_str_byte_len(repl))
     sp_raise_cls("ArgumentError", sp_sprintf("replacement string is broken: %s as UTF-8", sp_str_dump(repl)));
-  const char *own = sp_str_is_binary(s) ? "ASCII-8BIT" : "UTF-8";
+  const char *own = sp_str_is_binary(s) ? "ASCII-8BIT" : sp_str_ascii_name(s) ? "US-ASCII" : "UTF-8";
   int dk = 1, sk = 1;
   /* no destination is the default internal encoding, nil, which keeps the
      String's own */
@@ -10297,11 +10859,11 @@ const char *sp_str_encode(const char *s, int npos, sp_RbVal dst, sp_RbVal src,
   SP_GC_ROOT_STR(sn);
   if (!dk || !sk) {
     /* the same name twice converts nothing; CRuby answers the bytes, as binary */
-    if (!strcasecmp(dn, sn)) return sp_str_as_binary(sp_str_dup(s));
+    if (!strcasecmp(dn, sn)) return sp_str_apply_encoding(sp_str_dup(s), SP_STR_BINARY);
     sp_raise_cls("Encoding::ConverterNotFoundError",
                  sp_sprintf("code converter not found (%s to %s)", sn, dn));
   }
-  int from = sp_enc_kind(sn), to = sp_enc_kind(dn);
+  int from = sp_encoding_mode(sn), to = sp_encoding_mode(dn);
   /* a replace: without invalid: :replace puts the replacement in for an
      undefined character too, as CRuby's option reading does */
   int inv_rep = sp_enc_kw_replace(invalid), undef_rep = sp_enc_kw_replace(undef) || (repl && !inv_rep);
@@ -10315,7 +10877,7 @@ const char *sp_str_encode(const char *s, int npos, sp_RbVal dst, sp_RbVal src,
      names it. */
   size_t bl = sp_str_byte_len(s);
   int ascii = sp_str_is_ascii7(s) || sp_bytes_all_ascii(s, bl);
-  if (!from || !to) {
+  if (from < 0 || to < 0) {
     /* (an empty String has no bytes in any encoding) */
     int empty = !bl && (!repl || sp_str_ascii_only(repl));
     if (!empty && !(ascii && sp_enc_ascii_compat(sn) && sp_enc_ascii_compat(dn)))
@@ -10324,49 +10886,43 @@ const char *sp_str_encode(const char *s, int npos, sp_RbVal dst, sp_RbVal src,
                               "US-ASCII only", sn, dn));
     const char *t = sp_str_dup(s);
     if (ascii) sp_str_mark_ascii7(t);
-    return to == 2 ? sp_str_as_binary(t) : to ? sp_str_as_text(t) : t;
+    return sp_str_apply_encoding(t, to);
   }
-  sp_int nlen = 0, nb = (from == 1 && !ascii) ? sp_str_scrub_bad(s, (sp_int)bl, 0, &nlen) : (sp_int)bl;
+  sp_int nlen = 0, nb = (from == SP_STR_UTF8 && !ascii) ? sp_str_scrub_bad(s, (sp_int)bl, 0, &nlen) : (sp_int)bl;
   if (from == to) {
     /* the bytes, tagged as the encoding they are named in (a binary
        "\xC3\xA9" encoded from UTF-8 to UTF-8 is U+00E9); invalid: :replace
        scrubs them. Its replacement has to suit that encoding, which CRuby
        looks at unless the String is already clean in it: when there is
        something to replace, or the String is tagged otherwise */
-    int dirty = from == 1 ? nb < (sp_int)bl : from == 3 && !ascii;
-    /* (a String spinel holds is never tagged US-ASCII, so CRuby looks at a
-       US-ASCII one's replacement always) */
-    if (inv_rep && repl && !sp_str_ascii_only(repl) && sp_enc_repl_kind(repl) != from &&
-        (dirty || from == 3 || from != (sp_str_is_binary(s) ? 2 : 1)))
+    int dirty = from == SP_STR_UTF8 ? nb < (sp_int)bl : from == SP_STR_US_ASCII && !ascii;
+    if (inv_rep && repl && !sp_str_ascii_only(repl) && sp_str_encoding_mode_of(repl) != from &&
+        (dirty || from == SP_STR_US_ASCII || from != sp_encoding_mode(own)))
       sp_raise_cls("Encoding::CompatibilityError",
                    sp_sprintf("incompatible character encodings: %s and %s",
-                              from == 2 ? "BINARY (ASCII-8BIT)" : sn,
+                              from == SP_STR_BINARY ? "BINARY (ASCII-8BIT)" : sn,
                               sp_str_is_binary(repl) ? "BINARY (ASCII-8BIT)" : "UTF-8"));
-    /* CRuby tags the bytes US-ASCII as they are, a broken String spinel's
-       US-ASCII (ASCII in UTF-8) cannot hold */
-    if (from == 3 && dirty && !inv_rep)
-      sp_raise_cls("NotImplementedError",
-                   "String#encode from US-ASCII to US-ASCII of non-ASCII text: spinel's US-ASCII "
-                   "holds ASCII only");
+    /* A same-encoding copy preserves invalid bytes unless the
+       caller requested replacement, including broken US-ASCII. */
     if (!inv_rep || !dirty) {
       const char *t = sp_str_dup(s);
       if (ascii) sp_str_mark_ascii7(t);
-      return to == 2 ? sp_str_as_binary(t) : sp_str_as_text(t);
+      return sp_str_apply_encoding(t, to);
     }
-    if (from == 1) return sp_str_as_text(sp_str_scrub_utf8(s, repl));
+    if (from == SP_STR_UTF8) return sp_str_as_text(sp_str_scrub_utf8(s, repl));
     /* US-ASCII scrubs each byte >= 0x80, in the walk below */
   }
   if (ascii) {
     const char *t = sp_str_dup(s);
     sp_str_mark_ascii7(t);
-    return to == 2 ? sp_str_as_binary(t) : sp_str_as_text(t);
+    return sp_str_apply_encoding(t, to);
   }
-  const char *r = repl ? repl : to == 1 ? "\xEF\xBF\xBD" : "?";
+  const char *r = repl ? repl : to == SP_STR_UTF8 ? "\xEF\xBF\xBD" : "?";
   size_t rl = repl ? sp_str_byte_len(repl) : strlen(r);
   /* a replacement goes in as the destination holds it, which only ASCII
      does across encodings; CRuby converts it as it opens the converter,
      which ASCII text between these encodings never needs */
-  if (from != to && repl && !sp_str_ascii_only(repl) && sp_enc_repl_kind(repl) != to)
+  if (from != to && repl && !sp_str_ascii_only(repl) && sp_str_encoding_mode_of(repl) != to)
     sp_raise_cls("Encoding::ConverterNotFoundError",
                  sp_sprintf("code converter not found (%s to %s)", sn, dn));
   size_t cap = bl + 1, o = 0;
@@ -10376,8 +10932,8 @@ const char *sp_str_encode(const char *s, int npos, sp_RbVal dst, sp_RbVal src,
     unsigned char b = (unsigned char)s[i];
     if (b < 0x80) { if (o + 1 >= cap) { cap *= 2; out = (char *)realloc(out, cap); if (!out) sp_oom_die(); } out[o++] = (char)b; i++; continue; }
     size_t w = 1;
-    int bad = from == 3;   /* a high byte read as US-ASCII is no character */
-    if (from == 1) {
+    int bad = from == SP_STR_US_ASCII;   /* a high byte read as US-ASCII is no character */
+    if (from == SP_STR_UTF8) {
       bad = (sp_int)i == nb;
       w = bad ? (size_t)nlen : (size_t)sp_utf8_advance(s + i);
     }
@@ -10388,12 +10944,12 @@ const char *sp_str_encode(const char *s, int npos, sp_RbVal dst, sp_RbVal src,
     while (o + rl + 1 >= cap) { cap *= 2; out = (char *)realloc(out, cap); if (!out) sp_oom_die(); }
     memcpy(out + o, r, rl); o += rl;
     i += w;
-    if (from == 1 && (sp_int)i > nb) nb = sp_str_scrub_bad(s, (sp_int)bl, (sp_int)i, &nlen);
+    if (from == SP_STR_UTF8 && (sp_int)i > nb) nb = sp_str_scrub_bad(s, (sp_int)bl, (sp_int)i, &nlen);
   }
   char *res = sp_str_alloc_raw(o + 1);
   memcpy(res, out, o); res[o] = 0; sp_str_set_len(res, o);
   free(out);
-  return to == 2 ? sp_str_as_binary(res) : sp_str_as_text(res);
+  return sp_str_apply_encoding(res, to);
 }
 /* String#encode! on `s`, given the String encode answered for it (`t`). The
    same bytes retag `s` in place, which every name for the String sees, and
@@ -10409,8 +10965,7 @@ const char *sp_str_encode_into(const char *s, const char *t) {
     sp_raise_cls("NotImplementedError",
                  "String#encode! that replaces characters is not supported on this String "
                  "(one held in a variable supports it); write `s = s.encode(...)`");
-  if (sp_str_is_binary(t)) sp_str_as_binary(s); else sp_str_as_text(s);
-  return s;
+  return sp_str_apply_encoding(s, sp_str_encoding_mode_of(t));
 }
 /* The same for a String whose single slot takes it back (no other name
    sees it): the String,
@@ -10418,8 +10973,7 @@ const char *sp_str_encode_into(const char *s, const char *t) {
 const char *sp_str_encode_slot(const char *s, const char *t) {
   size_t n = sp_str_byte_len(s);
   if (n != sp_str_byte_len(t) || memcmp(s, t, n)) return t;
-  if (sp_str_is_binary(t)) sp_str_as_binary(s); else sp_str_as_text(s);
-  return s;
+  return sp_str_apply_encoding(s, sp_str_encoding_mode_of(t));
 }
 /* The same on a shared String handle, which takes new bytes itself */
 void sp_String_encode_into(sp_String *h, const char *t) {
@@ -10427,7 +10981,7 @@ void sp_String_encode_into(sp_String *h, const char *t) {
   const char *s = sp_String_cstr(h);
   size_t n = sp_str_byte_len(t);
   if (n != sp_str_byte_len(s) || memcmp(s, t, n)) sp_String_set_bin(h, t);
-  sp_String_force_encoding(h, sp_str_is_binary(t) ? 1 : 0);
+  sp_String_force_encoding(h, sp_str_encoding_mode_of(t));
 }
 
 /* ---- Warning module: category flags (Warning[] / Warning[]=) ----

@@ -25,7 +25,8 @@ static const FxClass *fx_record_of(const FxClass *k) {
 
 static FxClass *fx_class_anon(int is_module, FxClass *super, FxClass *lexical) {
   FxClass *k = fx_class_new(NULL, is_module, super, lexical);
-  k->name = fx_name_dup(sp_sprintf("#<%s:0x%016llx>", is_module ? "Module" : "Class", (unsigned long long)(uintptr_t)k));
+  fx_class_set_name(k, fx_name_dup(sp_sprintf("#<%s:0x%016llx>", is_module ? "Module" : "Class",
+                                            (unsigned long long)(uintptr_t)k)));
   k->anon = 1;
   return k;
 }
@@ -59,28 +60,38 @@ static const char *fx_rec_names(sp_PolyArray *names, int colon) {
 /* ---- the record classes ---- */
 
 /* Struct.new(:a, :b, keyword_init: true) { body } and Data.define(:a, :b). */
-static FxClass *fx_record_define(FxFrame *f, int kind, int argc, sp_RbVal *argv, const FxBlock *blk) {
+static FxClass *fx_record_define(FxFrame *f, int kind, FxClass *super, int argc, sp_RbVal *argv, const FxBlock *blk) {
   int kw_init = 0;
   if (argc > 0 && fx_is_kwhash(argv[argc - 1])) {
     sp_RbVal key = sp_box_sym(sp_sym_intern("keyword_init"));
     sp_RbVal ki = fx_send(argv[--argc], "[]", 1, &key);
     if (kind == FX_REC_STRUCT && ki.tag != SP_TAG_NIL) kw_init = sp_poly_truthy(ki) ? 1 : -1;
   }
-  if (kind == FX_REC_STRUCT && argc > 0 && fx_is_string(argv[0]))
+  int anon = 0;
+  if (kind == FX_REC_STRUCT && argc > 0 && argv[0].tag == SP_TAG_NIL) {
+    argv++;
+    argc--;
+    anon = 1;
+  }
+  if (kind == FX_REC_STRUCT && !anon && argc > 0 && fx_is_string(argv[0]))
     fx_gap("Struct.new with a class name");
   sp_sym *members = malloc(sizeof *members * (size_t)(argc > 0 ? argc : 1));
   for (int i = 0; i < argc; i++) {
     sp_RbVal a = argv[i];
     if (a.tag == SP_TAG_SYM) members[i] = (sp_sym)a.v.i;
     else if (fx_is_string(a)) members[i] = sp_sym_intern(sp_poly_recv_s(a, "new"));
-    else if (kind == FX_REC_STRUCT && i == 0)
+    else if (kind == FX_REC_STRUCT && !anon && i == 0)
       sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into String", sp_poly_class_name(a)));
     else sp_raise_cls("TypeError", sp_sprintf("%s is not a symbol nor a string", sp_poly_inspect(a)));
     for (int j = 0; j < i; j++)
       if (members[j] == members[i])
         sp_raise_cls("ArgumentError", sp_sprintf("duplicate member: %s", sp_sym_to_s(members[i])));
   }
-  FxClass *k = fx_class_anon(0, fx_builtin(kind == FX_REC_DATA ? "Data" : "Struct"), f ? f->cref : L.object);
+  FxClass *k = fx_class_anon(0, super, f ? f->cref : L.object);
+  sp_RbVal kv = fx_class_box(k);
+  SP_GC_ROOT_RBVAL(kv);
+  FxMethod *hook = super->cls_id >= 0 ? fx_find_smethod(super, sp_sym_intern("inherited")) : NULL;
+  if (hook) fx_invoke(hook, fx_class_box(super), 1, &kv);
   k->record = kind;
   k->keyword_init = kw_init;
   k->members = members;
@@ -164,7 +175,7 @@ static sp_PolyArray *fx_record_keywords(sp_RbVal self, const FxClass *rk, sp_RbV
   SP_GC_ROOT(h);
   sp_PolyArray *unknown = sp_PolyArray_new();
   SP_GC_ROOT(unknown);
-  for (sp_int j = 0; j < h->len; j++) {
+  for (sp_int j = 0; j < SP_HLEN(h); j++) {
     sp_int slot = h->order[j];
     sp_RbVal shown;
     int i = fx_record_kw_index(rk, h->keys[slot], &shown);
@@ -227,11 +238,64 @@ static void fx_record_init(sp_RbVal self, int argc, sp_RbVal *argv) {
   for (int i = 0; i < argc; i++) fx_rec_set(self, rk, i, argv[i]);
 }
 
+/* Whether s is a constant path ("Foo", "::Foo::Bar", "Ä"): each name
+   between "::" starts with an uppercase letter and goes on with letters,
+   digits and underscores. */
+static int fx_const_path_p(const char *s) {
+  if (!strncmp(s, "::", 2)) s += 2;
+  for (;;) {
+    uint32_t cp;
+    int n = sp_utf8_decode(s, &cp);
+    if (!(cp >= 'A' && cp <= 'Z') && !(cp >= 0x80 && sp_uc_tolower(cp) != cp)) return 0;
+    s += n;
+    while ((*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z') || (*s >= '0' && *s <= '9') || *s == '_' ||
+           (unsigned char)*s >= 0x80)
+      s++;
+    if (!*s) return 1;
+    if (strncmp(s, "::", 2)) return 0;
+    s += 2;
+  }
+}
+
+/* Whether k is a class of the program below Struct and not a record class
+   itself: its builtin ancestor is Struct. */
+static int fx_struct_sub_p(const FxClass *k) {
+  if (k->cls_id < 0) return 0;
+  const FxClass *s = k->super;
+  while (s && s->cls_id >= 0 && !s->record) s = s->super;
+  return s && s->cls_id < 0 && !strcmp(s->name, "Struct");
+}
+
 /* Class.new, Module.new, Struct.new, Data.define, and new, [] and members
    of a record class. */
 static int fx_struct_class(FxFrame *f, FxClass *k, const char *name, int argc, sp_RbVal *argv,
                              const FxBlock *blk, sp_RbVal *out) {
-  if (k->anon && argc == 0 && FX_IS("name")) { *out = sp_box_nil(); return 1; }
+  if (k->anon && !k->tmpname && argc == 0 && FX_IS("name")) { *out = sp_box_nil(); return 1; }
+  if (FX_IS("set_temporary_name")) {
+    if (argc != 1) fx_arity_error(argc, 1, 0, 0);
+    if (!k->anon) sp_raise_cls("RuntimeError", "can't change permanent name");
+    if (argv[0].tag == SP_TAG_NIL) {
+      fx_class_set_name(k, fx_name_dup(sp_sprintf("#<%s:0x%016llx>", k->is_module ? "Module" : "Class",
+                                                (unsigned long long)(uintptr_t)k)));
+      k->tmpname = 0;
+    } else {
+      sp_RbVal s = fx_is_string(argv[0]) ? argv[0] : fx_to_str_arg(argv[0]);
+      if (!fx_is_string(s))
+        sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into String", sp_poly_class_name(s)));
+      const char *tn = sp_poly_recv_s(s, name);
+      if (!*tn) sp_raise_cls("ArgumentError", "empty class/module name");
+      if (fx_const_path_p(tn))
+        sp_raise_cls("ArgumentError", "the temporary name must not be a constant path to avoid confusion");
+      /* a to_str that assigned the class to a constant leaves the name
+         temporary, as in CRuby */
+      fx_class_set_name(k, fx_name_dup(tn));
+      k->anon = 1;
+      k->tmpname = 1;
+    }
+    fx_name_nested(k);
+    *out = fx_class_box(k);
+    return 1;
+  }
   if (k->cls_id < 0) {
     int cls = !strcmp(k->name, "Class"), mod = !strcmp(k->name, "Module");
     if ((cls || mod) && FX_IS("new")) {
@@ -257,13 +321,20 @@ static int fx_struct_class(FxFrame *f, FxClass *k, const char *name, int argc, s
       return 1;
     }
     if ((!strcmp(k->name, "Struct") && FX_IS("new")) || (!strcmp(k->name, "Data") && FX_IS("define"))) {
-      FxClass *c = fx_record_define(f, k->name[0] == 'D' ? FX_REC_DATA : FX_REC_STRUCT, argc, argv, blk);
+      FxClass *c = fx_record_define(f, k->name[0] == 'D' ? FX_REC_DATA : FX_REC_STRUCT, k, argc, argv, blk);
       *out = fx_class_box(c);
       return 1;
     }
     return 0;
   }
   const FxClass *rk = fx_record_of(k);
+  /* Opts.new(:a, :b) of a class Opts < Struct defines a record class
+     whose superclass is Opts */
+  if (!rk && FX_IS("new") && !k->is_module && fx_struct_sub_p(k)) {
+    FxClass *c = fx_record_define(f, FX_REC_STRUCT, k, argc, argv, blk);
+    *out = fx_class_box(c);
+    return 1;
+  }
   if (!rk) return 0;
   if (FX_IS("new") || FX_IS("[]")) { *out = fx_record_new(k, argc, argv, blk); return 1; }
   if (FX_IS("members") && argc == 0) {
@@ -350,6 +421,12 @@ static int fx_record_enum(const char *name) {
   for (int i = 0; names[i]; i++)
     if (!strcmp(names[i], name)) return 1;
   return 0;
+}
+
+/* The size of the Enumerator that each and each_pair answer: the members. */
+static sp_RbVal fx_record_size_step(void *ctx, int argc, sp_RbVal *argv) {
+  (void)argc; (void)argv;
+  return sp_box_int((sp_int)(intptr_t)ctx);
 }
 
 static int fx_record_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk,
@@ -462,6 +539,12 @@ static int fx_record_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
     return 1;
   }
   if (argc == 0 && (FX_IS("size") || FX_IS("length"))) { *out = sp_box_int(rk->nmembers); return 1; }
+  if (argc == 0 && !blk && (FX_IS("each") || FX_IS("each_pair"))) {
+    sp_RbVal meth = sp_box_sym(sp_sym_intern(name));
+    FxBlock size = { .cfn = fx_record_size_step, .ctx = (void *)(intptr_t)rk->nmembers };
+    *out = fx_to_enum_b(r, 1, &meth, &size);
+    return 1;
+  }
   if (argc == 0 && blk && (FX_IS("each") || FX_IS("each_pair"))) {
     for (int i = 0; i < rk->nmembers; i++) {
       v = fx_rec_get(r, rk, i);
@@ -470,6 +553,13 @@ static int fx_record_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
       FX_STOP();
     }
     *out = r;
+    return 1;
+  }
+  if (argc == 0 && !blk && (FX_IS("each") || FX_IS("each_pair"))) {
+    /* an Enumerator that reads the members when it runs, sized by them */
+    sp_RbVal meth = sp_box_sym(sp_sym_intern(name));
+    FxBlock size = { .cfn = fx_record_size_step, .ctx = (void *)(intptr_t)rk->nmembers };
+    *out = fx_to_enum_b(r, 1, &meth, &size);
     return 1;
   }
   if (FX_IS("values_at")) {
@@ -495,6 +585,36 @@ static int fx_record_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
     return 1;
   }
   return 0;
+}
+
+static int fx_data_enum_to_h(sp_RbVal r, const char *name) {
+  const FxClass *rk = fx_record_of(fx_class_of(r));
+  return rk && rk->record == FX_REC_DATA && !strcmp(name, "to_h") && fx_is_a(r, fx_builtin("Enumerable"));
+}
+
+/* fx_record_core for a call on self, bare or by super, in a method of a
+   class below a Struct or a Data: the names of Struct and Data themselves.
+   The names of Enumerable go through the program's own each when the
+   class has one, as CRuby's Enumerable does (select and filter are
+   Struct's own). */
+static int fx_record_own(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk, sp_RbVal *out) {
+  if (fx_record_enum(name) && strcmp(name, "select") && strcmp(name, "filter") &&
+      fx_find_method(fx_lookup_class(r), sp_sym_intern("each")))
+    return 0;
+  if (fx_data_enum_to_h(r, name)) return 0;
+  return fx_record_core(r, name, argc, argv, blk, out);
+}
+
+
+/* A Struct's or a Data's own method (to_a, to_h, select, filter, values_at,
+   dig, size, ...) reads the members, whatever each the program gives the
+   class. The names of Enumerable alone go through that each. */
+static int fx_record_first(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk, sp_RbVal *out) {
+  if (fx_record_enum(name) && strcmp(name, "select") && strcmp(name, "filter")) return 0;
+  /* a Data that includes Enumerable: Enumerable#to_h comes before Data#to_h
+     (a Struct includes Enumerable itself, below its own methods) */
+  if (fx_data_enum_to_h(r, name)) return 0;
+  return fx_record_core(r, name, argc, argv, blk, out);
 }
 
 /* Whether a record or a class answers name through this file or the class

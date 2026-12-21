@@ -11,7 +11,6 @@
 int  class_is_prim_reopen(Compiler *c, int k);
 const int *comp_prim_reopen_classes(Compiler *c, int *n);   /* the classes it answers for, per class table */
 const int *comp_exc_subclasses(Compiler *c, int *n);        /* ...and class_is_exc_subclass's */
-int  exc_arm_definer(Compiler *c, int k, const char *name);
 int  poly_arm_refuses_none(Compiler *c, int mi, char *exp, size_t n);
 void emit_poly_arity_raise(Buf *b, const char *msg);
 void emit_unbox_poly_ret(Compiler *c, TyKind slot, const char *expr, Buf *b);
@@ -59,8 +58,11 @@ typedef struct {
   const unsigned char *atmp_h;
   const PolyKw *kw;
   const struct PolyPlan_s *plan;   /* the dispatch's plan (cplan_poly_arms) */
+  const unsigned char *skip_cls;   /* classes (by id, 1 = skip) handled by another switch arm */
 } PolyUserArgs;
 void emit_poly_user_arms_n(Compiler *c, int id, const char *name, const PolyUserArgs *U, Buf *b);
+int poly_arm_default_allocates(Compiler *c, Scope *m, int a);
+TyKind emit_poly_arm_binding_type(Compiler *c, LocalVar *param, Buf *pre);
 void emit_poly_arm_args(Compiler *c, Scope *m, Scope *ms, const ArgLayout *L, const PolyArgs *A, const char *selfd, const char *lead, Buf *pre, Buf *cb);
 int poly_native_arm_call(Compiler *c, int k, const char *name, int n, const int *argv, const int *atmp, const TyKind *atmp_ty, const unsigned char *atmp_h, int tv, Buf *cb, TyKind *mret, int *mret_h);
 int emit_poly_native_arm_stmt(Compiler *c, const char *call, TyKind mret, int mret_h, TyKind ret, int so, int tr, int is_setter_val, Buf *b);
@@ -70,8 +72,6 @@ int  poly_kw_any_key(Compiler *c, int kwh);
 int  obj_class_unrelated(Compiler *c, int a, int b);
 int  poly_native_arm_fits(Compiler *c, int k, const char *name, int n, const int *argv,
                           const TyKind *atmp_ty, const unsigned char *atmp_h, TyKind *mret, int *mret_h);
-int  emit_poly_user_arm_n(Compiler *c, int id, int k, const char *call, TyKind mret, Scope *ms, TyKind ret,
-                          int tr, int so, int is_setter_val, Buf *b);
 /* The temp a String dispatch whose answer a pickup takes keeps a user arm's
    publication in, set while its user arms are written (0: none) */
 int  poly_pred_kind(const char *name, int argc);
@@ -129,7 +129,7 @@ void emit_poly_prearms_n_blk(Compiler *c, int id, const char *name, const PolySp
                              int *atmp, TyKind *atmp_ty, const PolyKw *kw, const int *htmp, int is_setter_val,
                              int splat_a, int splat_last, int stk, int blk_tmp2, Buf *b);
 void emit_kwh_sym_hash(Compiler *c, const PolyKw *kw, Scope *skip_kw, Buf *out);
-void emit_poly_fetch_absent(Compiler *c, int argc, const int *atmp, TyKind dty,
+void emit_poly_fetch_absent(Compiler *c, int argc, const int *atmp, TyKind dty, int dty_h,
                             int key_node, TyKind ret, TyKind trt, Buf *b);
 void emit_poly_cases_n(Compiler *c, int id, const char *name, const PolySpecialsN *ps, const PolyTemps *T,
                        const PolyKw *kw, int splat_a, int is_aref, int is_fetch, Buf *b);
@@ -140,7 +140,8 @@ int  poly_num_arm(const char *name, int argc);
 void emit_poly_last_default(Compiler *c, int id, int recv, const char *name, int argc, const int *argv,
                             const int *atmp, const TyKind *atmp_ty, const unsigned char *atmp_h, TyKind ret, int tv, int tr, int done,
                             Buf *b);
-int emit_poly_default_blk_arm(Compiler *c, int id, const char *name, int argc, const int *argv, const int *atmp, const TyKind *atmp_ty, const unsigned char *atmp_h, int tv, int tr, int blk_tmp2, Buf *b);
+int emit_poly_default_blk_arm(Compiler *c, int id, const char *name, const PolyTemps *T,
+                              const PolyKw *kw, int blk_tmp2, Buf *b);
 int emit_poly_aset_default(Compiler *c, const char *name, int argc, const int *atmp, const TyKind *atmp_ty, const unsigned char *atmp_h, TyKind ret, int tv, int tr, Buf *b);
 void emit_kwh_pos_hash(Compiler *c, const PolyKw *kw, int boxed, Buf *out);
 /* May an arm whose parameter of type `kpt` receives the collapsed keyword

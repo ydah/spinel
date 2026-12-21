@@ -45,7 +45,10 @@
 typedef enum {
   CT_VALUE = 0,  /* mv */
   CT_CONST,      /* the constant the node `node` reads (ConstantRead / ConstantPath) */
-  CT_CLASS       /* the class `cls` the evaluation made (CtEnv.cls) */
+  CT_CLASS,      /* the class `cls` the evaluation made (CtEnv.cls) */
+  CT_BLOCK       /* a macro's `&block` parameter: the block literal `node` the
+                    class body's call passes (stale: no evaluation reads it;
+                    a `&` argument of a statement left as written passes it) */
 } CtKind;
 
 /* A String value's object -- frozen or not, a literal's or the
@@ -56,7 +59,7 @@ typedef enum {
    (ct_stale_obj). shared: a macro call's argument held by the caller's
    local or self's instance variable too, which the call's statements
    cannot write anew as a literal (ct_param_holder) */
-typedef struct { CtKind k; Mv mv; int node; int cls; int stale, shared; } CtVal;
+typedef struct { CtKind k; Mv mv; int node; int cls; int stale, shared, inner; } CtVal;
 
 /* a class `Class.new(parent)` made: `parent` is the constant node; `name`
    is NULL until a const_set names it */
@@ -133,6 +136,10 @@ typedef struct {
      of MV_UNDEF is one not known. One not listed is unset (nil), or not
      known when ivar_open. */
   CtLocal *ivar; int nivar, civar, ivar_open;
+  /* ...and the values written over that may have held a String (itself,
+     or in an Array or Hash) no instance variable holds now (ivar_lost
+     set when more than CT_IVAR_LOST_MAX were) */
+  CtVal *lost; int nlost, clost, ivar_lost;
   /* a `return` ran in the frame running (returning), with this value */
   CtVal ret; int returning;
   /* how many loop blocks the run is inside: a local read that many scopes

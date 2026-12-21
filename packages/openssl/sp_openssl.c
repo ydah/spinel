@@ -22,6 +22,11 @@
 # define _GNU_SOURCE /* dirfd, struct stat st_mtim/st_ctim under strict -std=c11 */
 #endif
 #include "spinel/runtime.h"
+#include "sp_sched.h"
+#if defined(_WIN32) && !defined(_WINSOCKAPI_)
+# include <sys/time.h>
+# define _WINSOCKAPI_
+#endif
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
@@ -291,6 +296,105 @@ const char *sp_openssl_hmac(const char *name, const char *key, const char *data)
 #endif
 }
 
+/* The last OpenSSL error is local to the native worker that read it. */
+static SP_TLS char sp_ssl_errbuf[512];
+
+/* The reason of the last error OpenSSL queued, as CRuby words it: the
+   caller's name for the step, the reason, and the error's data. */
+static void sp_openssl_error_reason(const char *what) {
+  const char *data = NULL, *reason;
+  int flags = 0;
+  unsigned long e;
+#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30000000L
+  e = ERR_peek_last_error_all(NULL, NULL, NULL, &data, &flags);
+#else
+  e = ERR_peek_last_error_line_data(NULL, NULL, &data, &flags);
+#endif
+  reason = e ? ERR_reason_error_string(e) : NULL;
+  if (!(flags & ERR_TXT_STRING) || (data && !*data)) data = NULL;
+  if (!reason) snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "%s", what ? what : "unknown error");
+  else if (what && data) snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "%s: %s (%s)", what, reason, data);
+  else if (what) snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "%s: %s", what, reason);
+  else snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "%s", reason);
+  ERR_clear_error();
+}
+
+/* PBKDF2 (RFC 8018). Password and salt are byte strings; only the digest
+   name is NUL-terminated. libcrypto takes int lengths even on a 64-bit host. */
+const char *sp_openssl_pbkdf2(const char *pass, const char *salt, sp_int iterations,
+                              sp_int length, const char *name) {
+  SP_GC_ROOT_STR(pass);
+  SP_GC_ROOT_STR(salt);
+  SP_GC_ROOT_STR(name);
+  size_t pn = sp_str_byte_len(pass), sn = sp_str_byte_len(salt);
+  if (pn > INT_MAX || sn > INT_MAX || iterations > INT_MAX || iterations < INT_MIN ||
+      length > INT_MAX || length < INT_MIN)
+    sp_raise_cls("RangeError", "PBKDF2 argument outside int range");
+  if (memchr(name, 0, sp_str_byte_len(name)))
+    sp_raise_cls("ArgumentError", "string contains null byte");
+  int owned = 0;
+  const EVP_MD *md = sp_openssl_md_get(name, &owned);
+  if (length < 0) {
+    if (owned) SP_MD_FREE(md);
+    sp_raise_cls("ArgumentError", "negative string size (or size too big)");
+  }
+  if (iterations == 0) {
+    if (owned) SP_MD_FREE(md);
+    sp_raise_cls("OpenSSL::KDF::KDFError", "PKCS5_PBKDF2_HMAC: invalid iteration count");
+  }
+#if defined(LIBRESSL_VERSION_NUMBER) || OPENSSL_VERSION_NUMBER < 0x30000000L
+  if (iterations < 0) {
+    if (owned) SP_MD_FREE(md);
+    sp_raise_cls("OpenSSL::KDF::KDFError", "PKCS5_PBKDF2_HMAC: invalid iteration count");
+  }
+#endif
+  char *out = sp_str_alloc((size_t)length);
+  unsigned char *key = (unsigned char *)out;
+#ifdef SP_THREADS
+  /* A collection on another worker need not wait for the derivation.
+     While outside the world libcrypto must touch only native storage. */
+  SP_GC_ROOT_STR(out);
+  size_t n = pn + sn + (size_t)length;
+  if (n < pn + sn || n == SIZE_MAX) {
+    if (owned) SP_MD_FREE(md);
+    sp_raise_cls("RangeError", "PBKDF2 buffer too large");
+  }
+  unsigned char *buf = OPENSSL_malloc(n + 1);
+  if (!buf) {
+    if (owned) SP_MD_FREE(md);
+    sp_raise_cls("NoMemoryError", "PBKDF2 buffer allocation failed");
+  }
+  memcpy(buf, pass, pn);
+  memcpy(buf + pn, salt, sn);
+  key = buf + pn + sn;
+  const char *password = (const char *)buf;
+  const unsigned char *salt_bytes = buf + pn;
+#else
+  const char *password = pass;
+  const unsigned char *salt_bytes = (const unsigned char *)salt;
+#endif
+  ERR_clear_error();
+  sp_native_enter();
+  int ok = PKCS5_PBKDF2_HMAC(password, (int)pn, salt_bytes, (int)sn,
+                             (int)iterations, md, (int)length, key);
+  sp_native_leave();
+  if (ok != 1) sp_openssl_error_reason("PKCS5_PBKDF2_HMAC");
+  else if (iterations <= 0) {
+    ok = 0;
+    snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "PKCS5_PBKDF2_HMAC: invalid iteration count");
+  }
+#ifdef SP_THREADS
+  if (ok == 1) memcpy(out, key, (size_t)length);
+  OPENSSL_cleanse(buf, n);
+  OPENSSL_free(buf);
+#endif
+  if (owned) SP_MD_FREE(md);
+  if (ok != 1) sp_raise_cls("OpenSSL::KDF::KDFError", sp_ssl_errbuf);
+  out[length] = 0;
+  sp_str_set_len(out, (size_t)length);
+  return sp_str_as_binary(out);
+}
+
 sp_int sp_openssl_fixed_length_secure_compare(const char *a, const char *b) {
   /* Byte lengths include embedded NULs; libcrypto owns the constant-time loop. */
   size_t n = sp_str_byte_len(a);
@@ -337,19 +441,24 @@ sp_int sp_openssl_fixed_length_secure_compare(const char *a, const char *b) {
 #define SP_SSL_BUF 65536
 
 typedef struct {
-  SSL     *ssl;
-  SSL_CTX *ctx;
-  int      fd;
-  int      in_use;        /* 0 free, 2 claimed and being filled, 1 live */
-  int      nonblock;      /* O_NONBLOCK armed by the first non-blocking read */
+  SSL                 *ssl;
+  SSL_CTX             *ctx;
+  int                  fd;
+  int                  in_use;        /* 0 free, 2 claimed and being filled, 1 live */
+  int                  nonblock;      /* O_NONBLOCK armed by the first non-blocking read */
+  const unsigned char *alpn_in;       /* client ALPN wire list, live only inside callback */
+  unsigned int         alpn_in_len;
+  unsigned char        alpn_selected[256];
+  unsigned int         alpn_selected_len;
+  int                  alpn_status;   /* 0 selected, 1 fatal alert */
+  const char          *sni_name;      /* client SNI hostname, live only inside callback */
+  int                  sni_status;    /* 0 ok/switched, 1 fatal alert */
+  int                  in_handshake;  /* > 0 while SSL_do_handshake is active on this slot */
+  int                  close_deferred;/* 1 when close/discard was called during in_handshake */
+  sp_exc_guard_state   alpn_exit;     /* non-local exit captured across OpenSSL frames */
 } sp_ssl_conn;
 
 static sp_ssl_conn sp_ssl_tab[SP_SSL_MAX];
-/* Per-thread, like sp_ssl_want_state below: this is a "what happened on MY
-   last call" slot, and spinel runs native calls on parallel workers. As a
-   process-global it let one thread's success clear another's failure -- and
-   two threads doing TLS could already read each other's reasons. */
-static SP_TLS char sp_ssl_errbuf[512];
 /* Per-thread for the same reason: SSL_read decrypts into this before the
    bytes are copied out, and two threads reading two connections at once
    would decrypt into one buffer. */
@@ -370,6 +479,12 @@ static void sp_ssl_note(const char *what) {
 else {
     snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "%s", what);
   }
+}
+
+/* OpenSSL::OPENSSL_LIBRARY_VERSION: the library's own text ("OpenSSL 3.5.0
+   8 Apr 2025", "LibreSSL 4.1.0"). */
+const char *sp_openssl_library_version(void) {
+  return sp_str_dup_external(OpenSSL_version(OPENSSL_VERSION));
 }
 
 const char *sp_ssl_last_error(void) {
@@ -406,6 +521,15 @@ static void sp_ssl_vacate(sp_ssl_conn *c) {
   c->ctx = NULL;
   c->fd = -1;
   c->nonblock = 0;
+  c->alpn_in = NULL;
+  c->alpn_in_len = 0;
+  c->alpn_selected_len = 0;
+  c->alpn_status = 1;
+  c->sni_name = NULL;
+  c->sni_status = 1;
+  c->in_handshake = 0;
+  c->close_deferred = 0;
+  memset(&c->alpn_exit, 0, sizeof c->alpn_exit);
   SP_ATOMIC_STORE(&c->in_use, 0, __ATOMIC_RELEASE);
 }
 
@@ -703,6 +827,144 @@ static int sp_ssl_verify_chain(X509_STORE_CTX *sctx, void *arg) {
   return X509_verify_cert(sctx);
 }
 
+/* ---- SSLContext#verify_callback ----
+
+   OpenSSL calls the per-certificate verify callback for each certificate of
+   the chain with preverify_ok and the store context, and the answer it
+   gives is that certificate's result, whatever preverify_ok said. CRuby's
+   ossl_ssl_verify_callback does the same: a truthy answer accepts the
+   certificate, and a falsy one rejects it, with X509_V_ERR_CERT_REJECTED
+   where the certificate had passed. The Ruby side is reached through a
+   dispatcher given the token of the connection (a token of 0 is no
+   callback) and the address of a call record on this C stack. The record
+   holds the store context, preverify_ok and the answer, and the accessors
+   below read it by that address, so a callback that yields to another fiber
+   reads its own record. The record is valid only while its callback runs. */
+
+typedef struct {
+  X509_STORE_CTX *store;
+  int             ok;
+  int             result;
+} sp_ssl_vcall;
+
+static void (*sp_ssl_verify_dispatcher)(int64_t, int64_t);
+static int sp_ssl_verify_idx = -1;
+static SP_THREAD_LOCAL unsigned char *sp_ssl_vder;
+
+void sp_ssl_set_verify_dispatcher(void (*f)(int64_t, int64_t)) {
+  SP_ATOMIC_STORE(&sp_ssl_verify_dispatcher, f, __ATOMIC_RELEASE);
+}
+
+static int sp_ssl_verify_index(void) {
+  int idx = SP_ATOMIC_LOAD(&sp_ssl_verify_idx, __ATOMIC_ACQUIRE);
+  if (idx < 0) {
+    int fresh = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, NULL);
+    int none = -1;
+    if (SP_ATOMIC_CAS(&sp_ssl_verify_idx, &none, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) idx = fresh;
+    else idx = SP_ATOMIC_LOAD(&sp_ssl_verify_idx, __ATOMIC_ACQUIRE);
+  }
+  return idx;
+}
+
+typedef struct {
+  void    (*fn)(int64_t, int64_t);
+  int64_t   token;
+  int64_t   slot;
+} sp_ssl_verify_call;
+
+static void sp_ssl_verify_trampoline(void *p) {
+  sp_ssl_verify_call *a = (sp_ssl_verify_call *)p;
+  a->fn(a->token, a->slot);
+}
+
+static int sp_ssl_verify_cb(int ok, X509_STORE_CTX *sctx) {
+  SSL *ssl = X509_STORE_CTX_get_ex_data(sctx, SSL_get_ex_data_X509_STORE_CTX_idx());
+  SSL_CTX *ctx = ssl ? SSL_get_SSL_CTX(ssl) : NULL;
+  int64_t token = ctx ? (int64_t)(intptr_t)SSL_CTX_get_ex_data(ctx, sp_ssl_verify_index()) : 0;
+  if (token == 0) return ok;
+  void (*dispatcher)(int64_t, int64_t) = SP_ATOMIC_LOAD(&sp_ssl_verify_dispatcher, __ATOMIC_ACQUIRE);
+  if (!dispatcher) {
+    if (ok) X509_STORE_CTX_set_error(sctx, X509_V_ERR_CERT_REJECTED);
+    return 0;
+  }
+  sp_ssl_vcall st = { sctx, ok, 0 };
+  sp_ssl_verify_call call = { dispatcher, token, (int64_t)(intptr_t)&st };
+  sp_exc_guard_state exit_state;
+  memset(&exit_state, 0, sizeof exit_state);
+  int exited = sp_exc_call_guarded(sp_ssl_verify_trampoline, &call, &exit_state);
+  if (!exited && st.result) {
+    if (X509_STORE_CTX_get_error(sctx) != X509_V_OK) X509_STORE_CTX_set_error(sctx, X509_V_OK);
+    return 1;
+  }
+  if (ok) X509_STORE_CTX_set_error(sctx, X509_V_ERR_CERT_REJECTED);
+  return 0;
+}
+
+/* The call record at address s, or NULL for a record that is no longer live */
+static sp_ssl_vcall *sp_ssl_vcall_at(sp_int s) {
+  return s ? (sp_ssl_vcall *)(intptr_t)s : NULL;
+}
+
+sp_int sp_ssl_vstore_ok(sp_int s) {
+  sp_ssl_vcall *st = sp_ssl_vcall_at(s);
+  return st ? st->ok : 0;
+}
+
+sp_int sp_ssl_vstore_error(sp_int s) {
+  sp_ssl_vcall *st = sp_ssl_vcall_at(s);
+  return st ? X509_STORE_CTX_get_error(st->store) : 0;
+}
+
+void sp_ssl_vstore_set_error(sp_int s, sp_int e) {
+  sp_ssl_vcall *st = sp_ssl_vcall_at(s);
+  if (st) X509_STORE_CTX_set_error(st->store, (int)e);
+}
+
+const char *sp_ssl_vstore_error_string(sp_int s) {
+  sp_ssl_vcall *st = sp_ssl_vcall_at(s);
+  return X509_verify_cert_error_string(st ? X509_STORE_CTX_get_error(st->store) : 0);
+}
+
+sp_int sp_ssl_vstore_depth(sp_int s) {
+  sp_ssl_vcall *st = sp_ssl_vcall_at(s);
+  return st ? X509_STORE_CTX_get_error_depth(st->store) : 0;
+}
+
+static const char *sp_ssl_vstore_der_out(X509 *x) {
+  int n = x ? i2d_X509(x, NULL) : 0;
+  if (n <= 0) { sp_ffi_bin_len = 0; return ""; }
+  unsigned char *buf = realloc(sp_ssl_vder, (size_t)n);
+  if (!buf) { sp_ffi_bin_len = 0; return ""; }
+  sp_ssl_vder = buf;
+  unsigned char *q = buf;
+  if (i2d_X509(x, &q) != n) { sp_ffi_bin_len = 0; return ""; }
+  sp_ffi_bin_len = n;
+  return (const char *)buf;
+}
+
+const char *sp_ssl_vstore_cert_der(sp_int s) {
+  sp_ssl_vcall *st = sp_ssl_vcall_at(s);
+  return sp_ssl_vstore_der_out(st ? X509_STORE_CTX_get_current_cert(st->store) : NULL);
+}
+
+sp_int sp_ssl_vstore_chain_len(sp_int s) {
+  sp_ssl_vcall *st = sp_ssl_vcall_at(s);
+  STACK_OF(X509) *chain = st ? X509_STORE_CTX_get0_chain(st->store) : NULL;
+  return chain ? sk_X509_num(chain) : 0;
+}
+
+const char *sp_ssl_vstore_chain_der(sp_int s, sp_int i) {
+  sp_ssl_vcall *st = sp_ssl_vcall_at(s);
+  STACK_OF(X509) *chain = st ? X509_STORE_CTX_get0_chain(st->store) : NULL;
+  if (!chain || i < 0 || i >= sk_X509_num(chain)) { sp_ffi_bin_len = 0; return ""; }
+  return sp_ssl_vstore_der_out(sk_X509_value(chain, (int)i));
+}
+
+void sp_ssl_vstore_set_result(sp_int s, sp_int r) {
+  sp_ssl_vcall *st = sp_ssl_vcall_at(s);
+  if (st) st->result = r ? 1 : 0;
+}
+
 #if !defined(_WIN32)
 typedef struct {
   int     exists;
@@ -911,14 +1173,178 @@ static X509_STORE *sp_ssl_default_store(void) {
 static X509_STORE *sp_ssl_default_store(void) { return NULL; }
 #endif
 
+
+/* The context settings SSLSocket#connect and #accept hand over as one text,
+   a line each ("o" options, "t" session timeout and "m" session cache mode
+   in decimal; "c" cipher list, "f" and "p" ca_file and ca_path, "i" session
+   id context in hex, so a name holding a newline stays one value), so the
+   native calls keep one more argument as the settings grow. The ca_file and
+   ca_path come back in *file and *path (malloc'd), to be loaded by
+   sp_ssl_load_locations once the context's store is the one to load into. */
+static char *sp_ssl_unhex(const char *hex, size_t *outlen) {
+  size_t n = strlen(hex) / 2, k;
+  char *out = malloc(n + 1);
+  if (!out) return NULL;
+  for (k = 0; k < n; k++) {
+    unsigned int b = 0;
+    sscanf(hex + 2 * k, "%2x", &b);
+    out[k] = (char)b;
+  }
+  out[n] = 0;
+  if (outlen) *outlen = n;
+  return out;
+}
+
+static int sp_ssl_tune(SSL_CTX *ctx, const char *tuning, char **file, char **path) {
+  *file = NULL;
+  *path = NULL;
+  if (!tuning) return 1;
+  size_t n = sp_str_byte_len(tuning);
+  const char *p = tuning, *end = tuning + n;
+  int ok = 1;
+  while (ok && p < end) {
+    const char *e = memchr(p, '\n', (size_t)(end - p));
+    if (!e) e = end;
+    size_t len = (size_t)(e - p);
+    if (len >= 2 && p[1] == ':') {
+      char *val = malloc(len - 1);
+      if (!val) { sp_ssl_note("out of memory"); ok = 0; break; }
+      memcpy(val, p + 2, len - 2);
+      val[len - 2] = 0;
+      switch (p[0]) {
+        case 'c': {
+          char *list = sp_ssl_unhex(val, NULL);
+          if (!list || !SSL_CTX_set_cipher_list(ctx, list)) { sp_ssl_note("SSL_CTX_set_cipher_list"); ok = 0; }
+          free(list);
+          break;
+        }
+        case 'o':
+          SSL_CTX_clear_options(ctx, SSL_CTX_get_options(ctx));
+          SSL_CTX_set_options(ctx, (uint64_t)strtoull(val, NULL, 10));
+          break;
+        case 't': SSL_CTX_set_timeout(ctx, strtol(val, NULL, 10)); break;
+        case 'd': SSL_CTX_set_verify_depth(ctx, (int)strtol(val, NULL, 10)); break;
+        case 'v': SSL_CTX_set_ex_data(ctx, sp_ssl_verify_index(), (void *)(intptr_t)strtoll(val, NULL, 10)); break;
+        case 'm': SSL_CTX_set_session_cache_mode(ctx, strtol(val, NULL, 10)); break;
+        case 'f': free(*file); *file = sp_ssl_unhex(val, NULL); break;
+        case 'p': free(*path); *path = sp_ssl_unhex(val, NULL); break;
+        case 'i': {
+          size_t m = 0;
+          char *id = sp_ssl_unhex(val, &m);
+          if (!id || m > SSL_MAX_SID_CTX_LENGTH ||
+              !SSL_CTX_set_session_id_context(ctx, (const unsigned char *)id, (unsigned int)m)) {
+            sp_ssl_note("SSL_CTX_set_session_id_context");
+            ok = 0;
+          }
+          free(id);
+          break;
+        }
+      }
+      free(val);
+    }
+    p = e + 1;
+  }
+  if (!ok) { free(*file); free(*path); *file = NULL; *path = NULL; }
+  return ok;
+}
+
+static int sp_ssl_load_locations(SSL_CTX *ctx, char *file, char *path) {
+  int ok = 1;
+  if (file || path) {
+    if (!SSL_CTX_load_verify_locations(ctx, file && *file ? file : NULL, path && *path ? path : NULL)) {
+      sp_ssl_note("SSL_CTX_load_verify_locations");
+      ok = 0;
+    }
+  }
+  free(file);
+  free(path);
+  return ok;
+}
+
+/* ciphers=: the cipher list a text names, one cipher a line as
+   "name\tversion\tbits\talg_bits" in the order OpenSSL enables them, or ""
+   with the reason in last_error when the list matches no cipher. A NULL or
+   empty text answers the default list. */
+const char *sp_ssl_cipher_list(const char *spec) {
+  sp_ssl_errbuf[0] = 0;
+  SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+  if (!ctx) { sp_ssl_note("SSL_CTX_new"); return sp_str_dup_external(""); }
+  if (spec && sp_str_byte_len(spec) > 0 && !SSL_CTX_set_cipher_list(ctx, spec)) {
+    sp_ssl_note("SSL_CTX_set_cipher_list");
+    SSL_CTX_free(ctx);
+    return sp_str_dup_external("");
+  }
+  SSL *ssl = SSL_new(ctx);
+  STACK_OF(SSL_CIPHER) *list = ssl ? SSL_get_ciphers(ssl) : NULL;
+  size_t cap = 256, len = 0;
+  char *out = malloc(cap);
+  if (out) out[0] = 0;
+  for (int i = 0; out && list && i < sk_SSL_CIPHER_num(list); i++) {
+    const SSL_CIPHER *ci = sk_SSL_CIPHER_value(list, i);
+    int alg = 0, bits = SSL_CIPHER_get_bits(ci, &alg);
+    char line[200];
+    int w = snprintf(line, sizeof line, "%s\t%s\t%d\t%d\n", SSL_CIPHER_get_name(ci), SSL_CIPHER_get_version(ci), bits, alg);
+    if (len + (size_t)w + 1 > cap) { cap = (len + (size_t)w + 1) * 2; out = realloc(out, cap); if (!out) break; }
+    memcpy(out + len, line, (size_t)w + 1);
+    len += (size_t)w;
+  }
+  const char *r = sp_str_dup_external(out ? out : "");
+  free(out);
+  if (ssl) SSL_free(ssl);
+  SSL_CTX_free(ctx);
+  ERR_clear_error();
+  return r;
+}
+
+/* The values a context reads before the program sets them, and the option
+   constants, from the library it runs on: 0 the options of a new context, 1
+   the session cache mode of one, 2 SSL_OP_ALL, 3 OP_NO_COMPRESSION, 4
+   OP_NO_TICKET, 5 OP_NO_SSLv2, 6 OP_NO_SSLv3, 7 OP_NO_TLSv1, 8 OP_NO_TLSv1_1,
+   9 OP_NO_TLSv1_2, 10 OP_NO_TLSv1_3, 11 OP_CIPHER_SERVER_PREFERENCE, 12
+   OP_NO_RENEGOTIATION. */
+sp_int sp_ssl_ctx_value(sp_int what) {
+  sp_int r = 0;
+  SSL_CTX *ctx;
+  switch (what) {
+    case 0: ctx = SSL_CTX_new(TLS_method()); if (ctx) { r = (sp_int)SSL_CTX_get_options(ctx); SSL_CTX_free(ctx); } return r;
+    case 1: ctx = SSL_CTX_new(TLS_method()); if (ctx) { r = (sp_int)SSL_CTX_get_session_cache_mode(ctx); SSL_CTX_free(ctx); } return r;
+    case 2: return (sp_int)SSL_OP_ALL;
+    case 3: return (sp_int)SSL_OP_NO_COMPRESSION;
+    case 4: return (sp_int)SSL_OP_NO_TICKET;
+    case 5: return (sp_int)SSL_OP_NO_SSLv2;
+    case 6: return (sp_int)SSL_OP_NO_SSLv3;
+    case 7: return (sp_int)SSL_OP_NO_TLSv1;
+    case 8: return (sp_int)SSL_OP_NO_TLSv1_1;
+    case 9: return (sp_int)SSL_OP_NO_TLSv1_2;
+    case 10: return (sp_int)SSL_OP_NO_TLSv1_3;
+    case 11: return (sp_int)SSL_OP_CIPHER_SERVER_PREFERENCE;
+    case 12: return (sp_int)SSL_OP_NO_RENEGOTIATION;
+  }
+  return 0;
+}
+
 static int sp_ssl_setup(sp_int fd, const char *sni, const char *verify_host, sp_int verify, sp_int verify_hostname,
                         sp_RbVal cert_store, const char *chain, const char *curve, const char *priv,
-                        sp_int min, sp_int max) {
+                        sp_int min, sp_int max, const char *alpn_protos, const char *tuning) {
   sp_ssl_errbuf[0] = 0;
 
   SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
   if (!ctx) { sp_ssl_note("SSL_CTX_new"); return -1; }
   if (!sp_ssl_bounds(ctx, min, max)) { SSL_CTX_free(ctx); return -1; }
+  char *ca_file = NULL, *ca_path = NULL;
+  if (!sp_ssl_tune(ctx, tuning, &ca_file, &ca_path)) { SSL_CTX_free(ctx); return -1; }
+  int own_ca = ca_file || ca_path;
+  size_t alpn_len = alpn_protos ? sp_str_byte_len(alpn_protos) : 0;
+  if (alpn_len > 0) {
+    if (alpn_len > UINT_MAX ||
+        SSL_CTX_set_alpn_protos(ctx, (const unsigned char *)alpn_protos, (unsigned int)alpn_len) != 0) {
+      sp_ssl_note("SSL_CTX_set_alpn_protos");
+      free(ca_file);
+      free(ca_path);
+      SSL_CTX_free(ctx);
+      return -1;
+    }
+  }
   /* A write that had to wait is retried from Ruby with the same bytes, and
      nothing promises they are at the same address; OpenSSL refuses a retry
      from a moved buffer unless this is set. */
@@ -931,7 +1357,7 @@ static int sp_ssl_setup(sp_int fd, const char *sni, const char *verify_host, sp_
   }
 
   if (verify) {
-    if (!custom_store) {
+    if (!custom_store && !own_ca) {
       /* The trust anchors are the operating system's. Nothing is bundled here,
          so a CA the OS stops trusting stops being trusted with it. */
       X509_STORE *def = sp_ssl_default_store();
@@ -944,7 +1370,7 @@ static int sp_ssl_setup(sp_int fd, const char *sni, const char *verify_host, sp_
         return -1;
       }
     }
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, sp_ssl_verify_cb);
   } else {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
   }
@@ -956,6 +1382,9 @@ static int sp_ssl_setup(sp_int fd, const char *sni, const char *verify_host, sp_
      * remains reusable. */
     SSL_CTX_set1_cert_store(ctx, custom_store);
   }
+  /* ca_file and ca_path are loaded into the store the context ends up with,
+     a custom store included, as CRuby loads them */
+  if (!sp_ssl_load_locations(ctx, ca_file, ca_path)) { SSL_CTX_free(ctx); return -1; }
   if (!sp_ssl_use_chain(ctx, chain, curve, priv)) { SSL_CTX_free(ctx); return -1; }
 
   SSL *ssl = SSL_new(ctx);
@@ -1010,6 +1439,15 @@ static int sp_ssl_setup(sp_int fd, const char *sni, const char *verify_host, sp_
   sp_ssl_tab[i].ctx = ctx;
   sp_ssl_tab[i].fd  = (int)fd;
   sp_ssl_tab[i].nonblock = 0;
+  sp_ssl_tab[i].alpn_in = NULL;
+  sp_ssl_tab[i].alpn_in_len = 0;
+  sp_ssl_tab[i].alpn_selected_len = 0;
+  sp_ssl_tab[i].alpn_status = 1;
+  sp_ssl_tab[i].sni_name = NULL;
+  sp_ssl_tab[i].sni_status = 1;
+  sp_ssl_tab[i].in_handshake = 0;
+  sp_ssl_tab[i].close_deferred = 0;
+  memset(&sp_ssl_tab[i].alpn_exit, 0, sizeof sp_ssl_tab[i].alpn_exit);
   SP_ATOMIC_STORE(&sp_ssl_tab[i].in_use, 1, __ATOMIC_RELEASE);
   return i;
 }
@@ -1031,17 +1469,55 @@ sp_int sp_ssl_want(void) { return sp_ssl_want_state; }
    and a caller waiting on the wrong one waits forever. The same step drives
    a client's handshake and a server's: the connection was set up as one or
    the other. */
-static void sp_ssl_handshake_step(sp_ssl_conn *c) {
+/* Finish a callback-capable OpenSSL call (SSL_do_handshake, SSL_read,
+   SSL_write): reset sp_ssl_want_state (a callback may have made non-blocking
+   calls on another SSLSocket), replay any non-local Ruby exit captured across
+   OpenSSL frames, and complete any deferred close/discard. Returns 1 when the
+   slot was released via deferred close (caller must not touch c again), 0
+   otherwise. */
+static int sp_ssl_cb_leave(sp_ssl_conn *c) {
+  c->in_handshake--;
+  sp_ssl_want_state = 0;
+  if (c->alpn_exit.has_exit) {
+    sp_exc_guard_state ex = c->alpn_exit;
+    sp_ssl_release((int)(c - sp_ssl_tab));
+    ERR_clear_error();
+    sp_ssl_want_state = 4;
+    sp_ssl_note("TLS handshake aborted");
+    sp_exc_replay(&ex);
+  }
+  if (c->close_deferred) {
+    sp_ssl_release((int)(c - sp_ssl_tab));
+    ERR_clear_error();
+    sp_ssl_want_state = 4;
+    sp_ssl_note("closed TLS connection");
+    return 1;
+  }
+  return 0;
+}
+
+/* Returns 1 if the slot was released via a deferred close during the handshake
+   (caller must not reuse slot index i), 0 otherwise. */
+static int sp_ssl_handshake_step(sp_ssl_conn *c) {
+  if (c->in_handshake) {
+    sp_ssl_want_state = 4;
+    sp_ssl_note("re-entrant TLS handshake");
+    return 0;
+  }
   sp_ssl_errbuf[0] = 0;
   sp_ssl_want_state = 0;
+  c->alpn_exit.has_exit = 0;
+  c->in_handshake++;
   int r = SSL_do_handshake(c->ssl);
-  if (r == 1) return;
+  if (sp_ssl_cb_leave(c)) return 1;
+  if (r == 1) return 0;
   switch (SSL_get_error(c->ssl, r)) {
     case SSL_ERROR_WANT_READ:  sp_ssl_want_state = 1; break;
     case SSL_ERROR_WANT_WRITE: sp_ssl_want_state = 2; break;
     default:                   sp_ssl_want_state = 4;
                                sp_ssl_note("TLS handshake failed"); break;
   }
+  return 0;
 }
 
 /* Begin a client connection without waiting for the handshake to finish.
@@ -1075,12 +1551,12 @@ static void sp_ssl_io_want(sp_ssl_conn *c, int ret, const char *what) {
 
 sp_int sp_ssl_connect_nb(sp_int fd, const char *sni, const char *verify_host, sp_int verify, sp_int verify_hostname,
                          sp_RbVal cert_store, const char *chain, const char *curve, const char *priv,
-                         sp_int min, sp_int max) {
-  int i = sp_ssl_setup(fd, sni, verify_host, verify, verify_hostname, cert_store, chain, curve, priv, min, max);
+                         sp_int min, sp_int max, const char *alpn_protos, const char *tuning) {
+  int i = sp_ssl_setup(fd, sni, verify_host, verify, verify_hostname, cert_store, chain, curve, priv, min, max, alpn_protos, tuning);
   if (i < 0) { sp_ssl_want_state = 4; return -1; }
   sp_ssl_conn *c = &sp_ssl_tab[i];
   sp_ssl_arm_nonblock(c);
-  sp_ssl_handshake_step(c);
+  if (sp_ssl_handshake_step(c)) return -1;
   return i;
 }
 
@@ -1100,7 +1576,11 @@ sp_int sp_ssl_handshake_cont(sp_int h) {
 const char *sp_ssl_read_nb(sp_int h, sp_int maxlen) {
   sp_ssl_conn *c = sp_ssl_at(h);
   sp_ssl_want_state = 0;
-  if (!c) { sp_ssl_want_state = 4; sp_ssl_note("closed TLS connection"); return sp_str_dup_external(""); }
+  if (!c || c->in_handshake || c->close_deferred) {
+    sp_ssl_want_state = 4;
+    sp_ssl_note(c && c->in_handshake ? "TLS handshake in progress" : "closed TLS connection");
+    return sp_str_dup_external("");
+  }
   if (!sp_ssl_rdbuf && !(sp_ssl_rdbuf = (char *)malloc(SP_SSL_BUF))) {
     sp_ssl_want_state = 4;
     return sp_str_dup_external("");
@@ -1115,7 +1595,10 @@ const char *sp_ssl_read_nb(sp_int h, sp_int maxlen) {
   /* Bytes already decrypted answer immediately: the descriptor can be quiet
      while a whole record sits in the record layer, so asking the fd first
      would park a caller that already has data. */
+  c->alpn_exit.has_exit = 0;
+  c->in_handshake++;
   int n = SSL_read(c->ssl, sp_ssl_rdbuf, (int)maxlen);
+  if (sp_ssl_cb_leave(c)) return sp_str_dup_external("");
   if (n > 0) {
     char *out = sp_str_alloc((size_t)n);
     memcpy(out, sp_ssl_rdbuf, (size_t)n);
@@ -1136,13 +1619,21 @@ const char *sp_ssl_read_nb(sp_int h, sp_int maxlen) {
    renegotiation -- and a caller waiting on the wrong direction waits forever.
    Answers the byte count, or 0 with the reason set. */
 sp_int sp_ssl_write_nb(sp_int h, const char *data, sp_int n) {
+  SP_GC_ROOT_STR(data);
   sp_ssl_conn *c = sp_ssl_at(h);
   sp_ssl_want_state = 0;
-  if (!c) { sp_ssl_want_state = 4; sp_ssl_note("closed TLS connection"); return 0; }
+  if (!c || c->in_handshake || c->close_deferred) {
+    sp_ssl_want_state = 4;
+    sp_ssl_note(c && c->in_handshake ? "TLS handshake in progress" : "closed TLS connection");
+    return 0;
+  }
   if (n <= 0) return 0;
   sp_ssl_arm_nonblock(c);
   sp_ssl_errbuf[0] = 0;
+  c->alpn_exit.has_exit = 0;
+  c->in_handshake++;
   int w = SSL_write(c->ssl, data, (int)n);
+  if (sp_ssl_cb_leave(c)) return 0;
   if (w > 0) return w;
   sp_ssl_io_want(c, w, "SSL_write");
   return 0;
@@ -1235,16 +1726,23 @@ const char *sp_ssl_cipher(sp_int h) {
   return sp_str_dup_external(ci ? SSL_CIPHER_get_name(ci) : "");
 }
 
-/* Send close_notify and release the slot. The fd is NOT closed: Ruby's IO
-   owns it and will close it itself, and closing it here would pull the
-   descriptor out from under a still-live IO object. */
+/* Send close_notify and release the slot. An unfinished handshake has no
+   session to close, and SSL_shutdown on one queues an error that the next
+   read on this thread would report as its own. The fd is NOT closed:
+   Ruby's IO owns it and will close it itself, and closing it here would
+   pull the descriptor out from under a still-live IO object. */
 sp_int sp_ssl_close(sp_int h) {
   sp_ssl_conn *c = sp_ssl_at(h);
   if (!c) return -1;
-  SSL_shutdown(c->ssl);
+  if (c->in_handshake) {
+    c->close_deferred = 1;
+    return 0;
+  }
+  if (!SSL_in_init(c->ssl)) SSL_shutdown(c->ssl);
   SSL_free(c->ssl);
   SSL_CTX_free(c->ctx);
   sp_ssl_vacate(c);
+  ERR_clear_error();
   return 0;
 }
 
@@ -1253,7 +1751,12 @@ sp_int sp_ssl_close(sp_int h) {
    to close. The error queue goes with it, so the next call's reason is its
    own. */
 sp_int sp_ssl_discard(sp_int h) {
-  if (!sp_ssl_at(h)) return -1;
+  sp_ssl_conn *c = sp_ssl_at(h);
+  if (!c) return -1;
+  if (c->in_handshake) {
+    c->close_deferred = 1;
+    return 0;
+  }
   sp_ssl_release((int)h);
   ERR_clear_error();
   return 0;
@@ -1348,9 +1851,11 @@ static EC_POINT *sp_ec_peer(const EC_GROUP *g, const char *pub, int flen) {
 }
 
 const char *sp_ec_curve_name(const char *curve, sp_int aliases) {
-  int flen = 0;
-  /* EC keys accept OBJ_txt2nid spellings; Group.new accepts short names. */
-  EC_GROUP *group = aliases ? sp_ec_group(curve, &flen) : EC_GROUP_new_by_curve_name(OBJ_sn2nid(curve));
+  /* EC keys accept OBJ_txt2nid spellings; Group.new accepts short names.
+     Resolve the canonical short name directly without sp_ec_group's 66-byte
+     key-material buffer limit so wide curves like sect571r1 keep their name. */
+  int nid = aliases ? OBJ_txt2nid(curve) : OBJ_sn2nid(curve);
+  EC_GROUP *group = nid != NID_undef ? EC_GROUP_new_by_curve_name(nid) : NULL;
   const char *name = group ? OBJ_nid2sn(EC_GROUP_get_curve_name(group)) : NULL;
   if (!group) ERR_clear_error();
   EC_GROUP_free(group);
@@ -1401,6 +1906,35 @@ static const char *sp_openssl_integer_decimal(sp_RbVal value) {
     value.tag == SP_TAG_BIGINT ? sp_bigint_to_s((sp_Bigint *)value.v.p) : NULL;
   if (!decimal) sp_raise_cls("TypeError", "Cannot convert into OpenSSL::BN");
   return decimal;
+}
+
+/* NUM2INT semantics for numeric values; Ruby handles other objects' to_int. */
+sp_RbVal sp_openssl_int_arg(sp_RbVal value) {
+  SP_GC_ROOT_RBVAL(value);
+  long long number;
+  char message[128];
+  if (value.tag == SP_TAG_FLT) {
+    double f = value.v.f;
+    if (!isfinite(f)) sp_raise_cls("RangeError", isnan(f) ? "float NaN out of range of integer" :
+      f > 0 ? "float Inf out of range of integer" : "float -Inf out of range of integer");
+    if (f < (double)LLONG_MIN || f >= -(double)LLONG_MIN) {
+      snprintf(message, sizeof message, "float %.10g out of range of integer", f);
+      sp_raise_cls("RangeError", message);
+    }
+    number = (long long)f;
+  } else if (value.tag == SP_TAG_INT) number = (long long)value.v.i;
+  else if (value.tag == SP_TAG_BIGINT) {
+    const char *decimal = sp_openssl_integer_decimal(value);
+    errno = 0;
+    number = strtoll(decimal, NULL, 10);
+    if (errno == ERANGE) sp_raise_cls("RangeError", "bignum too big to convert into 'long'");
+  } else return sp_box_nil();
+  if (number < INT_MIN || number > INT_MAX) {
+    snprintf(message, sizeof message, "integer %lld too %s to convert to 'int'", number,
+             number < 0 ? "small" : "big");
+    sp_raise_cls("RangeError", message);
+  }
+  return sp_box_int((sp_int)number);
 }
 
 static sp_int sp_openssl_bn_cmp_bigint_int(sp_Bigint *b, sp_int i) {
@@ -1580,8 +2114,22 @@ const char *sp_openssl_bn_string(sp_RbVal value, sp_int base) {
   return sp_openssl_bn_out.p;
 }
 
-sp_RbVal sp_ec_group_order(const char *curve) {SP_GC_ROOT_STR(curve);
+sp_int sp_ec_group_degree(const char *curve) {
+  SP_GC_ROOT_STR(curve);
   EC_GROUP *group = curve ? EC_GROUP_new_by_curve_name(OBJ_txt2nid(curve)) : NULL;
+  if (!group) {
+    ERR_clear_error();
+    sp_raise_cls("OpenSSL::PKey::EC::Group::Error", "EC_GROUP_new_by_curve_name");
+  }
+  int degree = EC_GROUP_get_degree(group);
+  EC_GROUP_free(group);
+  ERR_clear_error();
+  return (sp_int)degree;
+}
+
+sp_RbVal sp_ec_group_order(const char *curve) {SP_GC_ROOT_STR(curve);
+  if (!curve) sp_raise_cls("OpenSSL::PKey::EC::Group::Error", "EC_GROUP is not initialized");
+  EC_GROUP *group = EC_GROUP_new_by_curve_name(OBJ_txt2nid(curve));
   BIGNUM *order = BN_new();
   int ok = group && order && EC_GROUP_get_order(group, order, NULL);
   EC_GROUP_free(group);
@@ -1594,6 +2142,37 @@ sp_RbVal sp_ec_group_order(const char *curve) {SP_GC_ROOT_STR(curve);
 }
 
 static SP_TLS sp_x509_out sp_ec_octets_out;
+static size_t sp_ec_write_point(const EC_GROUP *group, const EC_POINT *point, sp_int form) {
+  size_t length = EC_POINT_point2oct(group, point, (point_conversion_form_t)form, NULL, 0, NULL);
+  if (!length || length > INT_MAX || !sp_x509_room(&sp_ec_octets_out, length)) return 0;
+  return EC_POINT_point2oct(group, point, (point_conversion_form_t)form,
+                            (unsigned char *)sp_ec_octets_out.p, length, NULL);
+}
+
+/* Empty input selects the generator. The point at infinity is a single
+   zero byte, both as input and as the product of a zero scalar. */
+const char *sp_ec_point_mul(const char *curve, const char *bytes, const char *decimal) {
+  EC_GROUP *group = curve ? EC_GROUP_new_by_curve_name(OBJ_txt2nid(curve)) : NULL;
+  EC_POINT *point = group ? EC_POINT_new(group) : NULL;
+  BIGNUM *k = NULL;
+  size_t length = 0;
+  sp_ssl_errbuf[0] = 0;
+  if (point && bytes && decimal && BN_dec2bn(&k, decimal)) {
+    size_t n = sp_str_byte_len(bytes);
+    int ok = n ? EC_POINT_oct2point(group, point, (const unsigned char *)bytes, n, NULL) &&
+                 EC_POINT_is_on_curve(group, point, NULL) == 1 &&
+                 EC_POINT_mul(group, point, NULL, point, k, NULL)
+               : EC_POINT_mul(group, point, k, NULL, NULL, NULL);
+    if (ok) length = sp_ec_write_point(group, point, POINT_CONVERSION_UNCOMPRESSED);
+  }
+  BN_clear_free(k);
+  EC_POINT_free(point);
+  EC_GROUP_free(group);
+  if (!length) return sp_ec_fail("EC_POINT_mul");
+  sp_ffi_bin_len = (int)length;
+  return sp_ec_octets_out.p;
+}
+
 const char *sp_ec_point_octets(const char *curve, const char *bytes, sp_int form) {
   EC_GROUP *group = curve ? EC_GROUP_new_by_curve_name(OBJ_txt2nid(curve)) : NULL;
   EC_POINT *point = group ? EC_POINT_new(group) : NULL;
@@ -1602,11 +2181,7 @@ const char *sp_ec_point_octets(const char *curve, const char *bytes, sp_int form
   if (point && bytes && (form == 2 || form == 4 || form == 6) &&
       EC_POINT_oct2point(group, point, (const unsigned char *)bytes, sp_str_byte_len(bytes), NULL) &&
       EC_POINT_is_on_curve(group, point, NULL) == 1) {
-    length = EC_POINT_point2oct(group, point, (point_conversion_form_t)form, NULL, 0, NULL);
-    if (length && length <= INT_MAX && sp_x509_room(&sp_ec_octets_out, length))
-      length = EC_POINT_point2oct(group, point, (point_conversion_form_t)form,
-                                (unsigned char *)sp_ec_octets_out.p, length, NULL);
-    else length = 0;
+    length = sp_ec_write_point(group, point, form);
   }
   EC_POINT_free(point);
   EC_GROUP_free(group);
@@ -1934,8 +2509,9 @@ const char *sp_aes_gcm_decrypt(const char *name, const char *key, const char *iv
     sp_ssl_note("AES-GCM ciphertext too large");
     return sp_str_from_bytes("", 0);
   }
-  if (sp_str_byte_len(tag) != SP_GCM_TAG) {
-    sp_ssl_note("auth tag must be 16 bytes");
+  size_t tl = sp_str_byte_len(tag);   /* 1 to 16 bytes, as OpenSSL takes a short GCM tag */
+  if (tl < 1 || tl > SP_GCM_TAG) {
+    sp_ssl_note("auth tag must be 1 to 16 bytes");
     return sp_str_from_bytes("", 0);
   }
   if (!(ctx = sp_gcm_begin(name, key, iv, 0))) return sp_str_from_bytes("", 0);
@@ -1945,8 +2521,7 @@ const char *sp_aes_gcm_decrypt(const char *name, const char *key, const char *iv
   ok = sp_gcm_aad(ctx, aad) &&
        EVP_CipherUpdate(ctx, (unsigned char *)out + 1, &n1,
                         (const unsigned char *)ct, (int)cn) &&
-       EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, SP_GCM_TAG,
-                           (void *)tag);
+       EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, (int)tl, (void *)tag);
   if (ok) {
     ok = EVP_CipherFinal_ex(ctx, (unsigned char *)out + 1 + n1, &n2);
     auth_failed = !ok;
@@ -2767,6 +3342,72 @@ const char *sp_rsa_public_der(const char *n_bytes, const char *e_bytes) {
   return sp_rsa_pub_out.p;
 }
 
+/* RSA key generation: a private key of `bits` bits and public exponent
+   `exp` as the PKCS#1 DER sp_pkey_read answers for a private key, which
+   openssl/pkey.rb reads back. "" with the reason in last_error, worded as
+   CRuby's PKeyError messages are. */
+static SP_TLS sp_x509_out sp_rsa_gen_out;
+
+const char *sp_rsa_generate(sp_int bits, const char *exp) {
+  RSA *rsa = NULL;
+  BIGNUM *e = NULL;
+  const char *why = NULL;
+  int len = 0;
+  char msg[160];
+
+  sp_ssl_errbuf[0] = 0;
+  if (bits < 0) {
+    snprintf(msg, sizeof msg, "EVP_PKEY_CTX_ctrl_str(ctx, \"rsa_keygen_bits\", \"%lld\"): invalid negative value", (long long)bits);
+    return sp_ec_fail(msg);
+  }
+  if (bits < 512) {
+    snprintf(msg, sizeof msg, "EVP_PKEY_CTX_ctrl_str(ctx, \"rsa_keygen_bits\", \"%lld\"): key size too small", (long long)bits);
+    return sp_ec_fail(msg);
+  }
+  if (bits > 16384) {
+    snprintf(msg, sizeof msg, "EVP_PKEY_CTX_ctrl_str(ctx, \"rsa_keygen_bits\", \"%lld\"): key size too large", (long long)bits);
+    return sp_ec_fail(msg);
+  }
+  if (!BN_dec2bn(&e, exp) || e == NULL) {
+    BN_free(e);
+    return sp_ec_fail("EVP_PKEY_keygen: pub exponent out of range");
+  }
+  if (BN_is_negative(e)) {
+    snprintf(msg, sizeof msg, "EVP_PKEY_CTX_ctrl_str(ctx, \"rsa_keygen_pubexp\", \"%.60s\"): invalid negative value", exp);
+    BN_free(e);
+    return sp_ec_fail(msg);
+  }
+  if (BN_num_bits(e) < 2 || !BN_is_odd(e)) {
+    BN_free(e);
+    return sp_ec_fail("EVP_PKEY_keygen: pub exponent out of range");
+  }
+#if defined(__GNUC__) || defined(__clang__)
+# pragma GCC diagnostic push
+# pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+  /* RSA_generate_key_ex exists in OpenSSL 1.0 to 3.x and LibreSSL, copies
+     e, and spares the EVP_PKEY_CTX_set1_rsa_keygen_pubexp that OpenSSL
+     1.1.1 and LibreSSL lack */
+  if ((rsa = RSA_new()) &&
+      RSA_generate_key_ex(rsa, (int)bits, e, NULL) > 0) {
+    if ((len = i2d_RSAPrivateKey(rsa, NULL)) > 0 && sp_x509_room(&sp_rsa_gen_out, (size_t)len)) {
+      unsigned char *q = (unsigned char *)sp_rsa_gen_out.p;
+      if (i2d_RSAPrivateKey(rsa, &q) != len) len = 0;
+    }
+    else len = 0;
+  }
+  else why = "EVP_PKEY_keygen";
+  RSA_free(rsa);
+#if defined(__GNUC__) || defined(__clang__)
+# pragma GCC diagnostic pop
+#endif
+  BN_free(e);
+  ERR_clear_error();
+  if (len <= 0) return sp_ec_fail(why ? why : "i2d_RSAPrivateKey");
+  sp_ffi_bin_len = len;
+  return sp_rsa_gen_out.p;
+}
+
 /* ---------- The server half ----------
 
    A server's SSL_CTX is built per accept from the certificate and key bytes
@@ -2836,26 +3477,6 @@ static EVP_PKEY *sp_ec_evp_private(const char *curve, const char *priv) {
    as a build over that DER without a key: the old signature stays, as it
    does in CRuby, until the certificate is signed again. */
 
-/* The reason of the last error OpenSSL queued, as CRuby words it: the
-   caller's name for the step, the reason, and the error's data. */
-static void sp_x509_reason(const char *what) {
-  const char *data = NULL, *reason;
-  int flags = 0;
-  unsigned long e;
-#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30000000L
-  e = ERR_peek_last_error_all(NULL, NULL, NULL, &data, &flags);
-#else
-  e = ERR_peek_last_error_line_data(NULL, NULL, &data, &flags);
-#endif
-  reason = e ? ERR_reason_error_string(e) : NULL;
-  if (!(flags & ERR_TXT_STRING) || (data && !*data)) data = NULL;
-  if (!reason) snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "%s", what ? what : "unknown error");
-  else if (what && data) snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "%s: %s (%s)", what, reason, data);
-  else if (what) snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "%s: %s", what, reason);
-  else snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "%s", reason);
-  ERR_clear_error();
-}
-
 static SP_TLS sp_x509_out sp_x509_build_out, sp_x509_field_out, sp_x509_name_out;
 
 static X509_NAME *sp_x509_name_from_der(const char *der) {
@@ -2872,7 +3493,7 @@ static const char *sp_x509_name_answer(X509_NAME *name, const char *what) {
   unsigned char *p;
   if (n <= 0 || !sp_x509_room(&sp_x509_name_out, (size_t)n)) {
     X509_NAME_free(name);
-    sp_x509_reason(what);
+    sp_openssl_error_reason(what);
     sp_ffi_bin_len = 0;
     return "";
   }
@@ -2901,7 +3522,7 @@ const char *sp_x509_name_add(const char *der, const char *field, const char *val
   if (len > (size_t)INT_MAX ||
       !X509_NAME_add_entry_by_txt(name, field, (int)type, (const unsigned char *)value, (int)len, -1, 0)) {
     X509_NAME_free(name);
-    sp_x509_reason("X509_NAME_add_entry_by_txt");
+    sp_openssl_error_reason("X509_NAME_add_entry_by_txt");
     sp_ffi_bin_len = 0;
     return "";
   }
@@ -2918,7 +3539,7 @@ const char *sp_x509_name_oneline(const char *der) {
   sp_ssl_errbuf[0] = 0;
   if (!name || !(s = X509_NAME_oneline(name, NULL, 0))) {
     X509_NAME_free(name);
-    sp_x509_reason("X509_NAME_oneline");
+    sp_openssl_error_reason("X509_NAME_oneline");
     sp_ffi_bin_len = 0;
     return "";
   }
@@ -2953,7 +3574,7 @@ const char *sp_x509_name_entries(const char *der) {
   int count;
 
   sp_ssl_errbuf[0] = 0;
-  if (!name) { sp_x509_reason("d2i_X509_NAME"); sp_ffi_bin_len = 0; return ""; }
+  if (!name) { sp_openssl_error_reason("d2i_X509_NAME"); sp_ffi_bin_len = 0; return ""; }
   count = X509_NAME_entry_count(name);
   if (!sp_x509_room(&sp_x509_name_out, 1)) { X509_NAME_free(name); return sp_x509_fail("out of memory"); }
   for (int i = 0; i < count; i++) {
@@ -3000,6 +3621,17 @@ sp_int sp_x509_name_cmp(const char *a, const char *b) {
   }
   X509_NAME_free(x);
   X509_NAME_free(y);
+  ERR_clear_error();
+  return r;
+}
+
+/* Name#hash and Name#hash_old: X509_NAME_hash and X509_NAME_hash_old, which
+   are 32 bits; -1 if the DER does not parse. */
+sp_int sp_x509_name_hash(const char *der, sp_int old) {
+  X509_NAME *x = sp_x509_name_from_der(der);
+  sp_int r = -1;
+  if (x) r = (sp_int)(old ? X509_NAME_hash_old(x) : X509_NAME_hash(x));
+  X509_NAME_free(x);
   ERR_clear_error();
   return r;
 }
@@ -3129,7 +3761,7 @@ const char *sp_x509_build(const char *base, const char *fields, const char *curv
     if (!sp_x509_apply(x, code, f + at, n)) {
       X509_free(x);
       if (md_owned) SP_MD_FREE(md);
-      sp_x509_reason(NULL);
+      sp_openssl_error_reason(NULL);
       sp_ffi_bin_len = 0;
       return "";
     }
@@ -3140,7 +3772,7 @@ const char *sp_x509_build(const char *base, const char *fields, const char *curv
     int ok = k && X509_sign(x, k, md) > 0;
     if (md_owned) SP_MD_FREE(md);
     EVP_PKEY_free(k);
-    if (!ok) { X509_free(x); sp_x509_reason("X509_sign"); sp_ffi_bin_len = 0; return ""; }
+    if (!ok) { X509_free(x); sp_openssl_error_reason("X509_sign"); sp_ffi_bin_len = 0; return ""; }
   }
   /* A field changed on a certificate that was read, and not signed again:
      OpenSSL 3.0 keeps the TBS encoding it read and i2d_X509 writes that one
@@ -3149,7 +3781,7 @@ const char *sp_x509_build(const char *base, const char *fields, const char *curv
      version, as CRuby shows them. X509_sign does this itself. */
   else if (flen > 0 && sp_str_byte_len(base) > 0 && i2d_re_X509_tbs(x, NULL) <= 0) {
     X509_free(x);
-    sp_x509_reason("i2d_re_X509_tbs");
+    sp_openssl_error_reason("i2d_re_X509_tbs");
     sp_ffi_bin_len = 0;
     return "";
   }
@@ -3158,7 +3790,7 @@ const char *sp_x509_build(const char *base, const char *fields, const char *curv
     unsigned char *p;
     if (n <= 0 || !sp_x509_room(&sp_x509_build_out, (size_t)n)) {
       X509_free(x);
-      sp_x509_reason(NULL);
+      sp_openssl_error_reason(NULL);
       sp_ffi_bin_len = 0;
       return "";
     }
@@ -3168,6 +3800,118 @@ const char *sp_x509_build(const char *base, const char *fields, const char *curv
     sp_ffi_bin_len = n;
     return sp_x509_build_out.p;
   }
+}
+
+/* Certificate#extensions: a count, then each extension as a 4-byte length
+   and its DER, in the certificate's order. "" with the reason when the DER
+   does not parse. */
+static SP_TLS sp_x509_out sp_x509_exts_out, sp_x509_ext_out;
+
+const char *sp_x509_extensions(const char *der) {
+  X509 *x = sp_x509_from_der(der);
+  size_t at = 4;
+  int count, ok = 1;
+
+  sp_ssl_errbuf[0] = 0;
+  if (!x) return sp_x509_fail("d2i_X509");
+  count = X509_get_ext_count(x);
+  if (count < 0) count = 0;
+  ok = sp_x509_room(&sp_x509_exts_out, at) != NULL;
+  for (int i = 0; ok && i < count; i++) {
+    const X509_EXTENSION *ext = X509_get_ext(x, i);
+    int n = ext ? i2d_X509_EXTENSION((X509_EXTENSION *)ext, NULL) : -1;
+    unsigned char *p;
+    if (n <= 0 || (size_t)n > (size_t)INT_MAX - 4 - at || !sp_x509_room(&sp_x509_exts_out, at + 4 + (size_t)n)) { ok = 0; break; }
+    p = (unsigned char *)sp_x509_exts_out.p + at;
+    sp_put_be32(p, (uint32_t)n);
+    p += 4;
+    if (i2d_X509_EXTENSION((X509_EXTENSION *)ext, &p) != n) { ok = 0; break; }
+    at += 4 + (size_t)n;
+  }
+  X509_free(x);
+  if (!ok) return sp_x509_fail("i2d_X509_EXTENSION");
+  ERR_clear_error();
+  sp_put_be32((unsigned char *)sp_x509_exts_out.p, (uint32_t)count);
+  sp_ffi_bin_len = (int)at;
+  return sp_x509_exts_out.p;
+}
+
+/* One reading of the extension in `der`, behind a 0x01 byte: its name as
+   CRuby's oid answers it (the short name, or the dotted numbers), its value
+   as OpenSSL prints it, the DER of its value, or "1" for a critical one and
+   "0" for another. "" with the reason when the DER is no extension. */
+const char *sp_x509_ext_field(const char *der, sp_int code) {
+  const unsigned char *p = (const unsigned char *)der;
+  size_t size = sp_str_byte_len(der);
+  X509_EXTENSION *ext;
+  BIO *out = NULL;
+  const char *bytes = "";
+  unsigned char *enc = NULL;
+  long n = 0;
+
+  sp_ssl_errbuf[0] = 0;
+  if (size > (size_t)INT_MAX / 2) return sp_x509_fail("extension data too large");
+  ERR_clear_error();
+  ext = d2i_X509_EXTENSION(NULL, &p, (long)size);
+  if (!ext) return sp_x509_fail("d2i_X509_EXTENSION");
+  switch ((char)code) {
+  case 'o': {
+    const ASN1_OBJECT *obj = X509_EXTENSION_get_object(ext);
+    int nid = OBJ_obj2nid(obj);
+    if (nid != NID_undef) { bytes = OBJ_nid2sn(nid); n = (long)strlen(bytes); }
+    else if ((out = BIO_new(BIO_s_mem()))) {
+      int w = i2a_ASN1_OBJECT(out, obj);
+      n = BIO_get_mem_data(out, (char **)&bytes);
+      if (w <= 0 || n != w || ERR_peek_error()) n = -1;
+    }
+    else n = -1;
+    break;
+  }
+  case 'v':
+    if ((out = BIO_new(BIO_s_mem()))) {
+      int printed = X509V3_EXT_print(out, ext, 0, 0);
+      if (!printed && ERR_GET_REASON(ERR_peek_error()) != ERR_R_MALLOC_FAILURE) {
+        ERR_clear_error();
+        (void)BIO_reset(out);
+        printed = ASN1_STRING_print(out, X509_EXTENSION_get_data(ext));
+      }
+      n = (printed && !ERR_peek_error()) ? BIO_get_mem_data(out, (char **)&bytes) : -1;
+    }
+    else n = -1;
+    break;
+  case 'd': {
+    const ASN1_OCTET_STRING *data = X509_EXTENSION_get_data(ext);
+    bytes = (const char *)ASN1_STRING_get0_data(data);
+    n = ASN1_STRING_length(data);
+    break;
+  }
+  case 'c':
+    bytes = X509_EXTENSION_get_critical(ext) ? "1" : "0";
+    n = 1;
+    break;
+  case 'e':   /* (the extension encoded again: its DER, as CRuby's to_der gives it) */
+    n = i2d_X509_EXTENSION(ext, &enc);
+    if (n <= 0) n = -1;
+    bytes = (const char *)enc;
+    break;
+  default:
+    X509_EXTENSION_free(ext);
+    return sp_x509_fail("unknown extension field");
+  }
+  if (n < 0 || n > INT_MAX - 1 || !sp_x509_room(&sp_x509_ext_out, (size_t)n + 1)) {
+    BIO_free(out);
+    OPENSSL_free(enc);
+    X509_EXTENSION_free(ext);
+    return sp_x509_fail("out of memory");
+  }
+  sp_x509_ext_out.p[0] = 1;
+  if (n) memcpy(sp_x509_ext_out.p + 1, bytes, (size_t)n);
+  BIO_free(out);
+  OPENSSL_free(enc);
+  X509_EXTENSION_free(ext);
+  ERR_clear_error();
+  sp_ffi_bin_len = (int)n + 1;
+  return sp_x509_ext_out.p;
 }
 
 /* One field of the certificate in `der`, for the readers: version, serial,
@@ -3233,7 +3977,7 @@ const char *sp_x509_field(const char *der, sp_int code) {
     unsigned char *p;
     if (len <= 0 || !sp_x509_room(&sp_x509_field_out, (size_t)len)) {
       X509_free(x);
-      sp_x509_reason("X509_get_pubkey");
+      sp_openssl_error_reason("X509_get_pubkey");
       sp_ffi_bin_len = 0;
       return "";
     }
@@ -3288,17 +4032,17 @@ sp_int sp_x509_verify(const char *der, const char *spki) {
   int r;
 
   sp_ssl_errbuf[0] = 0;
-  if (!x) { sp_x509_reason("d2i_X509"); return -1; }
+  if (!x) { sp_openssl_error_reason("d2i_X509"); return -1; }
   if (sp_str_byte_len(spki) > (size_t)INT_MAX ||
       !(k = d2i_PUBKEY(NULL, &p, (long)sp_str_byte_len(spki)))) {
     X509_free(x);
-    sp_x509_reason("d2i_PUBKEY");
+    sp_openssl_error_reason("d2i_PUBKEY");
     return -1;
   }
   r = X509_verify(x, k);
   EVP_PKEY_free(k);
   X509_free(x);
-  if (r < 0) { sp_x509_reason(NULL); return -1; }
+  if (r < 0) { sp_openssl_error_reason(NULL); return -1; }
   ERR_clear_error();
   return r > 0 ? 1 : 0;
 }
@@ -3374,21 +4118,197 @@ static SSL_CTX *sp_ssl_server_ctx(const char *chain, const char *curve, const ch
    for a client certificate and validates one against `cert_store`, which
    is empty when the context has none, as CRuby's is. `min` and `max` are
    the context's protocol bounds, as for a client (sp_ssl_bounds). */
+/* ---- ALPN ---- */
+
+/* Single Ruby entry point installed lazily when SSLContext#alpn_select_cb= is
+   set. Called during SSL_do_handshake with (token, slot); Ruby reads the
+   client's offered wire list via sp_ssl_alpn_offered(slot) and writes back
+   the chosen name via sp_ssl_alpn_select(slot, name). Exceptions are caught
+   in Ruby and re-raised after SSL_do_handshake returns so longjmp never
+   unwinds OpenSSL frames. */
+static void (*sp_ssl_alpn_dispatcher)(int64_t, int64_t);
+
+void sp_ssl_set_alpn_dispatcher(void (*f)(int64_t, int64_t)) {
+  SP_ATOMIC_STORE(&sp_ssl_alpn_dispatcher, f, __ATOMIC_RELEASE);
+}
+
+typedef struct {
+  void (*fn)(int64_t, int64_t);
+  int64_t token;
+  int64_t slot;
+} sp_ssl_alpn_call_arg;
+
+static void sp_ssl_alpn_call_trampoline(void *p) {
+  sp_ssl_alpn_call_arg *a = (sp_ssl_alpn_call_arg *)p;
+  a->fn(a->token, a->slot);
+}
+
+static int sp_ssl_alpn_select_cb(SSL *ssl,
+                                 const unsigned char **out, unsigned char *outlen,
+                                 const unsigned char *in, unsigned int inlen,
+                                 void *arg) {
+  sp_ssl_conn *c = (sp_ssl_conn *)SSL_get_app_data(ssl);
+  int64_t token = (int64_t)(intptr_t)arg;
+  void (*dispatcher)(int64_t, int64_t) = SP_ATOMIC_LOAD(&sp_ssl_alpn_dispatcher, __ATOMIC_ACQUIRE);
+  if (!c || !dispatcher) return SSL_TLSEXT_ERR_ALERT_FATAL;
+  c->alpn_in = in;
+  c->alpn_in_len = inlen;
+  c->alpn_selected_len = 0;
+  c->alpn_status = 1;
+  sp_ssl_alpn_call_arg call = { dispatcher, token, (int64_t)(c - sp_ssl_tab) };
+  int exited = sp_exc_call_guarded(sp_ssl_alpn_call_trampoline, &call, &c->alpn_exit);
+  c->alpn_in = NULL;
+  c->alpn_in_len = 0;
+  if (exited || c->close_deferred) return SSL_TLSEXT_ERR_ALERT_FATAL;
+  if (c->alpn_status == 0 && c->alpn_selected_len > 0 && c->alpn_selected_len <= 255) {
+    *out = c->alpn_selected;
+    *outlen = (unsigned char)c->alpn_selected_len;
+    return SSL_TLSEXT_ERR_OK;
+  }
+  return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+const char *sp_ssl_alpn_offered(sp_int h) {
+  sp_ssl_conn *c = sp_ssl_at(h);
+  if (!c || !c->alpn_in || c->alpn_in_len == 0 || c->alpn_in_len > (unsigned int)INT_MAX) {
+    sp_ffi_bin_len = 0;
+    return "";
+  }
+  sp_ffi_bin_len = (int)c->alpn_in_len;
+  return (const char *)c->alpn_in;
+}
+
+sp_int sp_ssl_alpn_select(sp_int h, const char *proto) {
+  sp_ssl_conn *c = sp_ssl_at(h);
+  if (!c || c->close_deferred || !proto) return 0;
+  size_t n = sp_str_byte_len(proto);
+  if (n == 0 || n > 255) return 0;
+  memcpy(c->alpn_selected, proto, n);
+  c->alpn_selected_len = (unsigned int)n;
+  c->alpn_status = 0;
+  return 1;
+}
+
+const char *sp_ssl_alpn_protocol(sp_int h) {
+  sp_ssl_conn *c = sp_ssl_at(h);
+  const unsigned char *data = NULL;
+  unsigned int len = 0;
+  if (!c) { sp_ffi_bin_len = 0; return ""; }
+  SSL_get0_alpn_selected(c->ssl, &data, &len);
+  if (!data || len == 0 || len > (unsigned int)INT_MAX) {
+    sp_ffi_bin_len = 0;
+    return "";
+  }
+  sp_ffi_bin_len = (int)len;
+  return (const char *)data;
+}
+
+/* ---- SNI ---- */
+
+/* Single Ruby entry point installed lazily when SSLContext#servername_cb= is
+   set. Called during SSL_do_handshake with (token, slot); Ruby reads the
+   client's requested hostname via sp_ssl_sni_name(slot) and either keeps the
+   current context via sp_ssl_sni_keep(slot) or swaps to a replacement context
+   via sp_ssl_sni_switch(slot, ...). Exceptions and non-local exits are
+   captured just like ALPN so longjmp never unwinds OpenSSL frames. */
+static void (*sp_ssl_sni_dispatcher)(int64_t, int64_t);
+
+void sp_ssl_set_sni_dispatcher(void (*f)(int64_t, int64_t)) {
+  SP_ATOMIC_STORE(&sp_ssl_sni_dispatcher, f, __ATOMIC_RELEASE);
+}
+
+static int sp_ssl_sni_cb(SSL *ssl, int *ad, void *arg) {
+  (void)ad;
+  const char *name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+  if (!name) return SSL_TLSEXT_ERR_OK;
+  sp_ssl_conn *c = (sp_ssl_conn *)SSL_get_app_data(ssl);
+  int64_t token = (int64_t)(intptr_t)arg;
+  void (*dispatcher)(int64_t, int64_t) = SP_ATOMIC_LOAD(&sp_ssl_sni_dispatcher, __ATOMIC_ACQUIRE);
+  if (!c || !dispatcher) return SSL_TLSEXT_ERR_ALERT_FATAL;
+  c->sni_name = name;
+  c->sni_status = 1;
+  sp_ssl_alpn_call_arg call = { dispatcher, token, (int64_t)(c - sp_ssl_tab) };
+  int exited = sp_exc_call_guarded(sp_ssl_alpn_call_trampoline, &call, &c->alpn_exit);
+  c->sni_name = NULL;
+  if (exited || c->close_deferred) return SSL_TLSEXT_ERR_ALERT_FATAL;
+  return c->sni_status == 0 ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+const char *sp_ssl_sni_name(sp_int h) {
+  sp_ssl_conn *c = sp_ssl_at(h);
+  if (!c || !c->sni_name) {
+    sp_ffi_bin_len = 0;
+    return "";
+  }
+  size_t n = strlen(c->sni_name);
+  if (n > (size_t)INT_MAX) {
+    sp_ffi_bin_len = 0;
+    return "";
+  }
+  sp_ffi_bin_len = (int)n;
+  return c->sni_name;
+}
+
+sp_int sp_ssl_sni_keep(sp_int h) {
+  sp_ssl_conn *c = sp_ssl_at(h);
+  if (!c || c->close_deferred) return 0;
+  c->sni_status = 0;
+  return 1;
+}
+
+static SSL_CTX *sp_ssl_build_server_ctx(const char *chain, const char *curve, const char *priv,
+                                        sp_int verify, sp_RbVal cert_store, sp_int min, sp_int max,
+                                        sp_int alpn_token, sp_int sni_token, const char *tuning) {
+  SSL_CTX *ctx = sp_ssl_server_ctx(chain, curve, priv);
+  if (!ctx) return NULL;
+  if (!sp_ssl_bounds(ctx, min, max)) { SSL_CTX_free(ctx); return NULL; }
+  char *ca_file = NULL, *ca_path = NULL;
+  if (!sp_ssl_tune(ctx, tuning, &ca_file, &ca_path)) { SSL_CTX_free(ctx); return NULL; }
+  SSL_CTX_set_verify(ctx, (int)verify, sp_ssl_verify_cb);
+  if (cert_store.tag != SP_TAG_NIL) {
+    sp_X509_Store *store = (sp_X509_Store *)cert_store.v.p;
+    if (store && store->store) SSL_CTX_set1_cert_store(ctx, store->store);
+  }
+  if (!sp_ssl_load_locations(ctx, ca_file, ca_path)) { SSL_CTX_free(ctx); return NULL; }
+  if (alpn_token > 0) {
+    SSL_CTX_set_alpn_select_cb(ctx, sp_ssl_alpn_select_cb, (void *)(intptr_t)alpn_token);
+  }
+  if (sni_token > 0) {
+    SSL_CTX_set_tlsext_servername_callback(ctx, sp_ssl_sni_cb);
+    SSL_CTX_set_tlsext_servername_arg(ctx, (void *)(intptr_t)sni_token);
+  }
+  return ctx;
+}
+
+sp_int sp_ssl_sni_switch(sp_int h, const char *chain, const char *curve, const char *priv,
+                         sp_int verify, sp_RbVal cert_store, sp_int min, sp_int max, sp_int alpn_token,
+                         const char *tuning) {
+  sp_ssl_conn *c = sp_ssl_at(h);
+  if (!c || c->close_deferred) return 0;
+  sp_ssl_errbuf[0] = 0;
+  SSL_CTX *ctx = sp_ssl_build_server_ctx(chain, curve, priv, verify, cert_store, min, max, alpn_token, 0, tuning);
+  if (!ctx) return 0;
+  if (!SSL_set_SSL_CTX(c->ssl, ctx)) {
+    sp_ssl_note("SSL_set_SSL_CTX");
+    SSL_CTX_free(ctx);
+    return 0;
+  }
+  SSL_CTX_free(c->ctx);
+  c->ctx = ctx;
+  c->sni_status = 0;
+  return 1;
+}
+
 sp_int sp_ssl_accept_nb(sp_int fd, const char *chain, const char *curve, const char *priv,
-                        sp_int verify, sp_RbVal cert_store, sp_int min, sp_int max) {
+                        sp_int verify, sp_RbVal cert_store, sp_int min, sp_int max,
+                        sp_int alpn_token, sp_int sni_token, const char *tuning) {
   SSL_CTX *ctx;
   SSL *ssl;
   int i;
 
   sp_ssl_want_state = 4;
   sp_ssl_errbuf[0] = 0;
-  if (!(ctx = sp_ssl_server_ctx(chain, curve, priv))) return -1;
-  if (!sp_ssl_bounds(ctx, min, max)) { SSL_CTX_free(ctx); return -1; }
-  SSL_CTX_set_verify(ctx, (int)verify, NULL);
-  if (cert_store.tag != SP_TAG_NIL) {
-    sp_X509_Store *store = (sp_X509_Store *)cert_store.v.p;
-    if (store && store->store) SSL_CTX_set1_cert_store(ctx, store->store);
-  }
+  if (!(ctx = sp_ssl_build_server_ctx(chain, curve, priv, verify, cert_store, min, max, alpn_token, sni_token, tuning))) return -1;
   if (!(ssl = SSL_new(ctx))) { sp_ssl_note("SSL_new"); SSL_CTX_free(ctx); return -1; }
   SSL_set_accept_state(ssl);
   if (!SSL_set_fd(ssl, (int)fd)) {
@@ -3407,9 +4327,19 @@ sp_int sp_ssl_accept_nb(sp_int fd, const char *chain, const char *curve, const c
   c->ctx = ctx;
   c->fd  = (int)fd;
   c->nonblock = 0;
+  c->alpn_in = NULL;
+  c->alpn_in_len = 0;
+  c->alpn_selected_len = 0;
+  c->alpn_status = 1;
+  c->sni_name = NULL;
+  c->sni_status = 1;
+  c->in_handshake = 0;
+  c->close_deferred = 0;
+  memset(&c->alpn_exit, 0, sizeof c->alpn_exit);
+  SSL_set_app_data(ssl, c);
   sp_ssl_arm_nonblock(c);
   SP_ATOMIC_STORE(&c->in_use, 1, __ATOMIC_RELEASE);
-  sp_ssl_handshake_step(c);
+  if (sp_ssl_handshake_step(c)) return -1;
   return i;
 }
 

@@ -75,6 +75,11 @@ typedef struct {
    one row. Where a row must come before another, the order is in the
    stage's list (an_phase_desugar_register). */
 static const Lowering lowerings[LW__COUNT] = {
+  [LW_DEFINE_METHOD_ZSUPER] = { "desugar_define_method_zsuper", 0, { NK_ForwardingSuperNode },
+    desugar_define_method_zsuper_at, desugar_define_method_zsuper_left, "a bare `super` in a `define_method` block" },
+  [LW_CONST_PICKED_VALUE] = { "desugar_const_picked_value", 0, { NK_ConstantWriteNode, NK_ConstantPathWriteNode },
+    desugar_const_picked_value_at, desugar_const_picked_value_left,
+    "`X = [v, 1][0]`, `X = (1; v)`: a constant written an element picked by a literal" },
   [LW_SYM_PROC_BLOCK] = { "desugar_sym_proc_block", 0, { NK_BlockArgumentNode },
     desugar_sym_proc_block_at, desugar_sym_proc_block_left,
     "`&:name` block argument -> `{ |_spx| _spx.name }`" },
@@ -88,6 +93,10 @@ static const Lowering lowerings[LW__COUNT] = {
     desugar_nil_block_arg_at, desugar_nil_block_arg_left, "`m(&nil)`" },
   [LW_GUARDED_INCLUDE] = { "desugar_guarded_include", 0, { NK_UnlessNode },
     desugar_guarded_include_at, desugar_guarded_include_left, "`include M unless include?(M)`", desugar_guarded_include_gate },
+  [LW_UNDEF_RESCUED] = { "desugar_undef_rescued", 0, { NK_RescueModifierNode },
+    desugar_undef_rescued_at, desugar_undef_rescued_left, "`undef_method :method_missing rescue nil`", desugar_undef_rescued_gate },
+  [LW_CONST_LOCAL_MIXIN] = { "desugar_const_local_mixin", 0, { NK_CallNode },
+    desugar_const_local_mixin_at, desugar_const_local_mixin_left, "`m = M; include m`" },
   [LW_CONST_SET_WRITE] = { "desugar_const_set_write", 0, { NK_CallNode },
     desugar_const_set_write_at, desugar_const_set_write_left, "`M.const_set(:N, v)` with a literal name",
     desugar_const_set_write_gate },
@@ -102,7 +111,7 @@ static const Lowering lowerings[LW__COUNT] = {
   [LW_BACKTRACE_LOCATIONS] = { "desugar_backtrace_locations", 0, { NK_CallNode },
     desugar_backtrace_locations_at, desugar_backtrace_locations_left, "`e.backtrace_locations`", desugar_backtrace_locations_gate },
   [LW_IO_POPEN_BLOCK] = { "desugar_io_popen_block", 0, { NK_CallNode },
-    desugar_io_popen_block_at, desugar_io_popen_block_left, "`IO.popen(cmd) { }` in a read or write mode", desugar_io_popen_block_gate },
+    desugar_io_popen_block_at, desugar_io_popen_block_left, "`IO.popen(cmd)` with a literal mode", desugar_io_popen_block_gate },
   [LW_USER_BACKTICK] = { "desugar_user_backtick", 0, { NK_XStringNode, NK_InterpolatedXStringNode },
     desugar_user_backtick_at, NULL, "a backtick literal in a program that defines ` itself", desugar_user_backtick_gate },
   [LW_LITERAL_UNDEF_METHOD] = { "desugar_literal_undef_method", LF_STMT | LF_FRAMES, { NK_NONE },
@@ -116,14 +125,17 @@ static const Lowering lowerings[LW__COUNT] = {
   [LW_PAREN_BLOCK_ARG] = { "desugar_paren_block_arg", 0, { NK_BlockArgumentNode },
     desugar_paren_block_arg_at, desugar_paren_block_arg_left, "`&(e)`: a block argument in parentheses" },
   [LW_PAREN_OPERANDS] = { "desugar_paren_operands", 0,
-    { NK_CallNode, NK_LocalVariableWriteNode, NK_InstanceVariableWriteNode, NK_ClassVariableWriteNode, NK_ConstantWriteNode },
-    desugar_paren_operands_at, desugar_paren_operands_left, "`(e).m`, `x = (e)`: a receiver or value in parentheses",
+    { NK_CallNode, NK_SingletonClassNode, NK_LocalVariableWriteNode, NK_InstanceVariableWriteNode,
+      NK_ClassVariableWriteNode, NK_ConstantWriteNode },
+    desugar_paren_operands_at, desugar_paren_operands_left, "`(e).m`, `class << (e)`, `x = (e)`: a receiver or value in parentheses",
     NULL, 8 },
   [LW_SEND_CLASS_MAKERS] = { "desugar_send_class_makers", 0, { NK_CallNode },
     desugar_send_class_makers_at, desugar_send_class_makers_left, "`Struct.send(:new, ..)`, `Data.send(:define, ..)`" },
   [LW_CLASS_VALUE_RECORD_BUILDERS] = { "desugar_class_value_record_builders", 0, { NK_CallNode },
     desugar_class_value_record_builders_at, desugar_class_value_record_builders_left,
     "`v.define(:a)`, `v.new(:a)` on a value that may hold Data or Struct", desugar_class_value_record_builders_gate },
+  [LW_BODY_MIXIN_EACH] = { "desugar_body_mixin_each", 0, { NK_CallNode },
+    desugar_body_mixin_each_at, desugar_body_mixin_each_left, "`LIST.each { |m| include m }` in a class body: a list of modules the program writes once" },
   [LW_BODY_SEND_DECL] = { "desugar_body_send_decl", LF_STMT | LF_FRAMES, { NK_NONE },
     desugar_body_send_decl_at, desugar_body_send_decl_left, "`send(:attr_accessor, :v)`: a declaration sent by a literal name in a class body" },
   [LW_BODY_CLASS_EXEC_ARGS] = { "desugar_body_class_exec_args", LF_STMT | LF_FRAMES, { NK_NONE },
@@ -146,7 +158,7 @@ static const Lowering lowerings[LW__COUNT] = {
     desugar_bind_member_helpers_at, desugar_bind_member_helpers_left, "a Struct.new member an `instance_method(:x)` names", desugar_bind_attr_helpers_gate },
   [LW_MARK_SYM_PROC_BLOCKS] = { "mark_sym_proc_blocks", LF_MARKS, { NK_BlockNode },
     mark_sym_proc_blocks_at, NULL, NULL },
-  [LW_BUILDER_BLOCK_PARAM] = { "desugar_builder_block_param", 0, { NK_ConstantWriteNode, NK_ConstantPathWriteNode },
+  [LW_BUILDER_BLOCK_PARAM] = { "desugar_builder_block_param", 0, { NK_ConstantWriteNode, NK_ConstantPathWriteNode, NK_LocalVariableWriteNode },
     desugar_builder_block_param_at, desugar_builder_block_param_left, "a class builder's block parameter `|k|`" },
   [LW_BODY_LOCAL_SCOPES] = { "desugar_body_local_scopes", LF_SCOPE | LF_FRAMES, { NK_ClassNode, NK_ModuleNode, NK_SingletonClassNode },
     desugar_body_local_scopes_at, NULL, "a local of a class body" },
@@ -177,10 +189,6 @@ static const Lowering lowerings[LW__COUNT] = {
     desugar_body_singleton_class_meta_at, NULL, "`Foo.singleton_class.attr_accessor :a` / `singleton_class.alias_method :a, :b`" },
   [LW_CLASS_BODY_VALUES] = { "desugar_class_body_values", 0, { NK_ClassNode, NK_ModuleNode, NK_SingletonClassNode },
     desugar_class_body_values_at, desugar_class_body_values_left, "a class, module or singleton class body whose value is taken" },
-  [LW_ITSELF_RECEIVER] = { "desugar_itself_receiver", 0, { NK_CallNode },
-    desugar_itself_receiver_at, desugar_itself_receiver_left, "`x.itself` on a variable", desugar_itself_receiver_gate },
-  [LW_TAP_VALUE_WRITE] = { "desugar_tap_value_write", 0, { NK_LocalVariableWriteNode },
-    desugar_tap_value_write_at, NULL, "`x = e.tap { }`" },
   [LW_BODY_SELF_IVAR_ACCESS] = { "desugar_body_self_ivar_access", LF_STMT | LF_FRAMES, { NK_NONE },
     desugar_body_self_ivar_access_at, NULL, "`instance_variable_set(:@x, v)` on self in a class or module body" },
   [LW_CONST_IVAR_CALL] = { "desugar_const_ivar_call", 0, { NK_CallNode },
@@ -203,11 +211,13 @@ static const Lowering lowerings[LW__COUNT] = {
     desugar_singleton_class_define_method_at, desugar_singleton_class_define_method_left, "`singleton_class.define_method` in a body" },
   [LW_EMPTY_HASH_COMPARE_BY_IDENTITY] = { "desugar_empty_hash_compare_by_identity", 0, { NK_CallNode },
     desugar_empty_hash_compare_by_identity_at, desugar_empty_hash_compare_by_identity_left, "`{}.compare_by_identity`" },
-  [LW_DEFINE_METHOD_PROC_ARG] = { "desugar_define_method_proc_arg", LF_STMT | LF_FRAMES, { NK_SingletonClassNode },
+  [LW_DEFINE_METHOD_PROC_ARG] = { "desugar_define_method_proc_arg", LF_STMT | LF_FRAMES, { NK_SingletonClassNode, NK_ProgramNode },
     desugar_define_method_proc_arg_at, NULL, "`define_method(:m, proc)` in a body" },
+  [LW_DEFINE_METHOD_PROC_ARG_EVAL] = { "desugar_define_method_proc_arg_eval", 0, { NK_CallNode },
+    desugar_define_method_proc_arg_eval_at, NULL, "`define_method(:m, proc)` in a `K.class_eval` block" },
   [LW_DEFINE_METHOD_CAPTURES] = { "desugar_define_method_captures", LF_FRAMES, { NK_ProgramNode, NK_ClassNode, NK_ModuleNode, NK_SingletonClassNode },
     desugar_define_method_captures_at, NULL, "a body local a define_method block captures" },
-  [LW_DEFINE_METHOD_KEYWORDS] = { "desugar_define_method_keywords", LF_STMT | LF_FRAMES, { NK_SingletonClassNode },
+  [LW_DEFINE_METHOD_KEYWORDS] = { "desugar_define_method_keywords", LF_STMT | LF_FRAMES, { NK_SingletonClassNode, NK_ProgramNode },
     desugar_define_method_keywords_at, NULL, "a `define_method` block with keyword or rest parameters" },
   [LW_NAME_ANON_BLOCK_KWREST] = { "name_anon_block_kwrest", 0, { NK_BlockNode, NK_LambdaNode },
     name_anon_block_kwrest_at, name_anon_block_kwrest_left, "an anonymous `**` block parameter" },
@@ -234,6 +244,8 @@ static const Lowering lowerings[LW__COUNT] = {
   [LW_MULTI_VALUE_JUMP] = { "desugar_multi_value_jump", 0,
     { NK_ReturnNode, NK_BreakNode, NK_NextNode, NK_YieldNode, NK_CallNode },
     desugar_multi_value_jump_at, desugar_multi_value_jump_left, "`return *a, b`: a jump or call handing out several values" },
+  [LW_CMP_BLOCK_REST] = { "desugar_cmp_block_rest", 0, { NK_CallNode },
+    desugar_cmp_block_rest_at, desugar_cmp_block_rest_left, "`a.sort { |*b| }`: a comparator block's rest parameter" },
   [LW_BLOCK_DESTRUCTURE_PARAMS] = { "desugar_block_destructure_params", 0, { NK_BlockNode, NK_LambdaNode, NK_DefNode },
     desugar_block_destructure_params_at, desugar_block_destructure_params_left, "`|a, (b, c)|`: a destructuring parameter" },
   [LW_FOR_NONLOCAL_INDEX] = { "desugar_for_nonlocal_index", 0, { NK_ForNode },
@@ -243,7 +255,7 @@ static const Lowering lowerings[LW__COUNT] = {
   [LW_ENUMERATOR_PRODUCE] = { "desugar_enumerator_produce", 0, { NK_CallNode },
     desugar_enumerator_produce_at, desugar_enumerator_produce_left, "`Enumerator.produce(x) { }`" },
   [LW_PARAM_DEFAULT_ASSIGNS_LOCAL] = { "desugar_param_default_assigns_local", 0, { NK_DefNode },
-    desugar_param_default_assigns_local_at, NULL, "a parameter default that writes a local the body reads" },
+    desugar_param_default_assigns_local_at, NULL, "a parameter default that needs the method's local bindings" },
   [LW_RECURSIVE_PARAM_DEFAULTS] = { "desugar_recursive_param_defaults", LF_PROGRAM, { NK_NONE },
     desugar_recursive_param_defaults_at, NULL, "a default that calls its own method" },
 };
@@ -358,7 +370,8 @@ static int lower_site(Compiler *c, LowerCtx *lc, const Lowering *w, int id, int 
     return body >= 0 ? lower_scope(c, lc, w, id, id, &body, 1, ask, first) : 0;
   }
   if (w->flags & LF_STMT) {
-    int body = class_def_body(nt, id);
+    /* (the top level's statements, for a row that names the program among its kinds) */
+    int body = nt_kind(nt, id) == NK_ProgramNode ? nt_ref(nt, id, "statements") : class_def_body(nt, id);
     if (body < 0 || nt_kind(nt, body) != NK_StatementsNode) return 0;
     int sn = 0;
     const int *sv = nt_arr(nt, body, "body", &sn);

@@ -49,12 +49,13 @@ sp_bool sp_complex_eq(sp_Complex a, sp_Complex b);
 sp_Rational sp_rational_new(sp_int n, sp_int d);
 sp_Rational sp_rational_new_i64(int64_t n, int64_t d);   /* reduced before it is narrowed to sp_int: Time#to_r on a 32-bit sp_int */
 sp_Rational sp_str_to_r(const char *s);
+sp_Rational sp_str_to_r_ex(const char *s, char **big);
 sp_Rational sp_str_to_r_strict(const char *s);   /* Kernel#Rational(String) */
 sp_Rational sp_str_to_r_strict_ex(const char *s, int *ovf);
 /* Kernel's `exception: false`: while set, an unparseable string sets
    sp_convert_failed instead of raising (defined in lib/sp_cold.c). */
-extern sp_bool sp_convert_soft;
-extern sp_bool sp_convert_failed;
+extern SP_TLS sp_bool sp_convert_soft;
+extern SP_TLS sp_bool sp_convert_failed;
 sp_Rational sp_rational_add(sp_Rational a, sp_Rational b);
 sp_Rational sp_rational_sub(sp_Rational a, sp_Rational b);
 sp_Rational sp_rational_mul(sp_Rational a, sp_Rational b);
@@ -83,6 +84,7 @@ sp_float sp_rational_to_f(sp_Rational a);
 sp_Rational sp_float_to_rational(sp_float f);          /* Float#to_r (exact) */
 sp_Rational sp_float_rationalize(sp_float f, sp_float eps);  /* Float#rationalize(eps) */
 sp_Rational sp_float_rationalize0(sp_float f);         /* Float#rationalize (no arg) */
+sp_Rational sp_rational_rationalize(sp_Rational r, sp_float eps, int exact_eps);  /* Rational#rationalize(eps) */
 /* ---- more Complex ops relocated from spinel_rt.h (sp_box_int/float in
    sp_alloc.h, sp_complex_abs/abs2 already declared above). ---- */
 sp_RbVal sp_complex_comp_v(sp_float v, int is_f);

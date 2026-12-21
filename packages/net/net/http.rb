@@ -18,8 +18,11 @@
 #   both sides keep it alive (keep_alive_timeout, max_retries); a request
 #   with no session asks for `Connection: close`. There is no pipelining, no
 #   connection pool shared between sessions and no HTTP/2
-# * no proxy support, no cookie jar, no automatic redirect following
-#   (#get_response hands back the 3xx and its Location, as CRuby's does)
+# * a proxy is spoken to in plain http (Net::HTTP.Proxy, the p_addr
+#   arguments, or http_proxy and no_proxy in the environment); an https
+#   request goes through it in a CONNECT tunnel
+# * no cookie jar, no automatic redirect following (#get_response hands
+#   back the 3xx and its Location, as CRuby's does)
 # * a gzip or deflate body is inflated whole once it is read; not streamed
 require "socket"
 require "timeout"
@@ -87,14 +90,353 @@ module Net
     def message = "Net::OpenTimeout"
   end
 
+  # CRuby's Net::HTTPHeader, the header half of a request and a response:
+  # one Hash of the downcased name => the values in the order they were set,
+  # which every reader goes through, so a lookup is case-insensitive and a
+  # header cannot be held twice under two spellings. HTTPGenericRequest and
+  # HTTPResponse include it, and so may a program's own class, after
+  # `initialize_http_header`. The wire spelling is the capitalized name
+  # (each_capitalized), as CRuby's request writes it.
+  module HTTPHeader
+    MAX_KEY_LENGTH = 1024
+    MAX_FIELD_LENGTH = 65536
+
+    def initialize_http_header(initheader)
+      @header = {}
+      return unless initheader
+      initheader.each do |key, value|
+        next if value.nil?
+        value = value.strip
+        if key.to_s.bytesize > MAX_KEY_LENGTH
+          raise ArgumentError, "too long (#{key.bytesize} bytes) header: #{key[0, 30].inspect}..."
+        end
+        if value.to_s.bytesize > MAX_FIELD_LENGTH
+          raise ArgumentError, "header #{key} has too long field value: #{value.bytesize}"
+        end
+        if value.count("\r\n") > 0
+          raise ArgumentError, "header #{key} has field value #{value.inspect}, this cannot include CR/LF"
+        end
+        @header[key.downcase.to_s] = [value]
+      end
+    end
+
+    def size
+      @header.size
+    end
+
+    alias length size
+
+    # The values joined by ", ", or nil.
+    def [](key)
+      a = @header[key.downcase.to_s]
+      a.nil? ? nil : a.join(", ")
+    end
+
+    # Sets the header to the value (each element of an Enumerable one
+    # value); nil removes it.
+    def []=(key, val)
+      unless val
+        @header.delete(key.downcase.to_s)
+        return val
+      end
+      __set_field(key, val)
+    end
+
+    # Adds a value after the ones the header holds, or sets it.
+    def add_field(key, val)
+      k = key.downcase.to_s
+      if @header.key?(k)
+        __append_field_value(@header[k], val)
+      else
+        __set_field(key, val)
+      end
+    end
+
+    def __set_field(key, val)
+      if Enumerable === val
+        ary = []
+        __append_field_value(ary, val)
+        @header[key.downcase.to_s] = ary
+      else
+        val = val.to_s
+        raise ArgumentError, "header field value cannot include CR/LF" if val.b.count("\r\n") > 0
+        @header[key.downcase.to_s] = [val]
+      end
+    end
+
+    def __append_field_value(ary, val)
+      if Enumerable === val
+        val.each { |x| __append_field_value(ary, x) }
+      else
+        val = val.to_s
+        raise ArgumentError, "header field value cannot include CR/LF" if /[\r\n]/n.match?(val.b)
+        ary.push(val)
+      end
+    end
+
+    # Each value of the header, a new Array, or nil.
+    def get_fields(key)
+      a = @header[key.downcase.to_s]
+      a.nil? ? nil : a.dup
+    end
+
+    # The joined value; for an absent header the block's answer for the
+    # downcased name, else the default, else KeyError, as Hash#fetch.
+    def fetch(key, *args)
+      k = key.downcase.to_s
+      a = @header[k]
+      return a.join(", ") unless a.nil?
+      return yield(k) if block_given?
+      return args[0] unless args.empty?
+      raise KeyError, "key not found: #{k.inspect}"
+    end
+
+    # Without a block, each of the walks below answers an Enumerator.
+    def each_header
+      return enum_for(:each_header) unless block_given?
+      @header.each { |k, va| yield k, va.join(", ") }
+    end
+
+    alias each each_header
+
+    def each_name
+      return enum_for(:each_name) unless block_given?
+      @header.each_key { |k| yield k }
+    end
+
+    alias each_key each_name
+
+    def each_capitalized_name
+      return enum_for(:each_capitalized_name) unless block_given?
+      @header.each_key { |k| yield __capitalize(k) }
+    end
+
+    def each_value
+      return enum_for(:each_value) unless block_given?
+      @header.each_value { |va| yield va.join(", ") }
+    end
+
+    # Removes the header and answers the values it held.
+    def delete(key)
+      @header.delete(key.downcase.to_s)
+    end
+
+    def key?(key)
+      @header.key?(key.downcase.to_s)
+    end
+
+    def to_hash
+      @header.dup
+    end
+
+    def each_capitalized
+      return enum_for(:each_capitalized) unless block_given?
+      @header.each { |k, v| yield __capitalize(k), v.join(", ") }
+    end
+
+    alias canonical_each each_capitalized
+
+    def __capitalize(name)
+      name.to_s.split("-").map { |s| s.capitalize }.join("-")
+    end
+
+    # The byte ranges of a Range header, as Ranges (-1 for an open end).
+    def range
+      return nil unless @header["range"]
+      value = self["Range"]
+      m = /\Abytes=((?:,[ \t]*)*(?:\d+-\d*|-\d+)(?:[ \t]*,(?:[ \t]*\d+-\d*|-\d+)?)*)\z/.match(value)
+      raise HTTPHeaderSyntaxError, "invalid syntax for byte-ranges-specifier: '#{value}'" if m.nil?
+      result = m[1].split(/,/).map do |spec|
+        sm = /(\d+)?\s*-\s*(\d+)?/i.match(spec)
+        raise HTTPHeaderSyntaxError, "invalid byte-range-spec: '#{spec}'" if sm.nil?
+        d1 = sm[1].to_i
+        d2 = sm[2].to_i
+        if sm[1] && sm[2]
+          raise HTTPHeaderSyntaxError, "last-byte-pos MUST greater than or equal to first-byte-pos but '#{spec}'" if d1 > d2
+          d1..d2
+        elsif sm[1]
+          d1..-1
+        elsif sm[2]
+          -d2..-1
+        else
+          raise HTTPHeaderSyntaxError, "range is not specified"
+        end
+      end
+      if result.size == 1 && result[0].begin == 0 && result[0].end == -1
+        raise HTTPHeaderSyntaxError, "only one suffix-byte-range-spec with zero suffix-length"
+      end
+      result
+    end
+
+    # Sets the Range header from a Range, a length (a negative one counts
+    # from the end) or a start and a length; nil removes it.
+    def set_range(r, e = nil)
+      unless r
+        @header.delete("range")
+        return r
+      end
+      if r.is_a?(Range)
+        rangestr = __range_spec(r)
+      elsif r.is_a?(Numeric)
+        # a start and a length, or a length alone
+        if e
+          rr = (r...r + e)
+          @header["range"] = ["bytes=#{__range_spec(rr)}"]
+          return rr
+        end
+        n = r.to_i
+        rangestr = (n > 0 ? "0-#{n - 1}" : "-#{-n}")
+      else
+        raise TypeError, "Range/Integer is required"
+      end
+      @header["range"] = ["bytes=#{rangestr}"]
+      r
+    end
+
+    def __range_spec(r)
+      first = r.first
+      last = r.end
+      last -= 1 if r.exclude_end?
+      return (first > 0 ? "#{first}-" : "-#{-first}") if last == -1
+      raise HTTPHeaderSyntaxError, "range.first is negative" if first < 0
+      raise HTTPHeaderSyntaxError, "range.last is negative" if last < 0
+      raise HTTPHeaderSyntaxError, "must be .first < .last" if first > last
+      "#{first}-#{last}"
+    end
+
+    alias range= set_range
+
+    def content_length
+      return nil unless key?("Content-Length")
+      len = self["Content-Length"].slice(/\d+/)
+      raise HTTPHeaderSyntaxError, "wrong Content-Length format" if len.nil?
+      len.to_i
+    end
+
+    def content_length=(len)
+      unless len
+        @header.delete("content-length")
+        return nil
+      end
+      @header["content-length"] = [len.to_i.to_s]
+    end
+
+    # Whether Transfer-Encoding names chunked.
+    def chunked?
+      return false unless @header["transfer-encoding"]
+      /(?:\A|[^\-\w])chunked(?![\-\w])/i.match?(self["Transfer-Encoding"])
+    end
+
+    def content_range
+      return nil unless @header["content-range"]
+      m = %r<\A\s*(\w+)\s+(\d+)-(\d+)/(\d+|\*)>.match(self["Content-Range"])
+      raise HTTPHeaderSyntaxError, "wrong Content-Range format" if m.nil?
+      return nil unless m[1] == "bytes"
+      m[2].to_i..m[3].to_i
+    end
+
+    def range_length
+      r = content_range
+      r.nil? ? nil : r.end - r.begin + 1
+    end
+
+    # The media type alone: `text/html; charset=utf-8` reads `text/html`.
+    def content_type
+      main = main_type
+      return nil unless main
+      sub = sub_type
+      sub ? "#{main}/#{sub}" : main
+    end
+
+    def main_type
+      return nil unless @header["content-type"]
+      self["Content-Type"].split(";").first.to_s.split("/")[0].to_s.strip
+    end
+
+    def sub_type
+      return nil unless @header["content-type"]
+      sub = self["Content-Type"].split(";").first.to_s.split("/")[1]
+      sub.nil? ? nil : sub.strip
+    end
+
+    # The parameters after the media type, by name.
+    def type_params
+      result = {}
+      list = self["Content-Type"].to_s.split(";")
+      list.shift
+      list.each do |param|
+        k, v = param.split("=", 2)
+        result[k.strip] = v.strip
+      end
+      result
+    end
+
+    # nil removes the header, as `self["Content-Type"] = nil` does (CRuby's
+    # raises NoMethodError on the nil)
+    def set_content_type(type, params = {})
+      if type.nil?
+        @header.delete("content-type")
+        return nil
+      end
+      # through the checked setter: a CR or LF in the type or a parameter
+      # would end the header on the wire and start another
+      __set_field("Content-Type", type + params.map { |k, v| "; #{k}=#{v}" }.join(""))
+    end
+
+    alias content_type= set_content_type
+
+    # The body as an application/x-www-form-urlencoded form of the params.
+    def set_form_data(params, sep = "&")
+      query = URI.encode_www_form(params)
+      query = query.gsub("&", sep) if sep != "&"
+      self.body = query
+      self.content_type = "application/x-www-form-urlencoded"
+    end
+
+    alias form_data= set_form_data
+
+    def basic_auth(account, password)
+      @header["authorization"] = [__basic_encode(account, password)]
+    end
+
+    def proxy_basic_auth(account, password)
+      @header["proxy-authorization"] = [__basic_encode(account, password)]
+    end
+
+    def __basic_encode(account, password)
+      "Basic " + ["#{account}:#{password}"].pack("m0")
+    end
+
+    # Whether Connection (or Proxy-Connection) names close.
+    def connection_close?
+      __connection_token?(/(?:\A|,)\s*close\s*(?:\z|,)/i)
+    end
+
+    # Whether Connection (or Proxy-Connection) names keep-alive.
+    def connection_keep_alive?
+      __connection_token?(/(?:\A|,)\s*keep-alive\s*(?:\z|,)/i)
+    end
+
+    def __connection_token?(token)
+      ["connection", "proxy-connection"].each do |name|
+        values = @header[name]
+        next if values.nil?
+        values.each { |v| return true if token.match?(v) }
+      end
+      false
+    end
+  end
+
   # The response. `code` is a String, as CRuby has it ("200", not 200), and
-  # header lookup through #[] is case-insensitive.
+  # its headers are Net::HTTPHeader's.
   #
   # A header the server sent more than once (Set-Cookie is the usual one)
   # reads through #[] as its values joined with ", ", as CRuby's does, and
   # through #get_fields as the separate values. `fields` holds those; a
   # response built without it has one value per header.
   class HTTPResponse
+    include HTTPHeader
+
     attr_reader :http_version, :code, :message
 
     def self.read_new(sock)
@@ -205,38 +547,16 @@ module Net
       @http_version = http_version
       @code = code
       @message = message
-      @headers = headers || {}    # downcased name => value
       @body = body
       @body_reader = nil
       @decode_content = false
       @read = false
       @body_unavailable = headers.nil?
-      @fields = {}
+      @header = {}
       if fields.nil?
-        @headers.each { |k, v| @fields[k] = [v] }
+        headers.each { |k, v| @header[k.to_s.downcase] = [v] } unless headers.nil?
       else
-        fields.each { |k, v| @fields[k] = v }
-      end
-    end
-
-    def add_field(key, value)
-      name = key.downcase.to_s
-      values = @fields[name] || []
-      begin
-        append_response_field(values, value)
-        @fields[name] = values
-      ensure
-        @headers[name] = values.join(", ") if @fields.key?(name)
-      end
-    end
-
-    def append_response_field(values, value)
-      if Enumerable === value
-        value.each { |part| append_response_field(values, part) }
-      else
-        text = value.to_s
-        raise ArgumentError, "header field value cannot include CR/LF" if /[\r\n]/n.match?(text.b)
-        values << text
+        fields.each { |k, v| @header[k] = v }
       end
     end
 
@@ -262,7 +582,7 @@ module Net
         if @body_reader.nil?
           out << @body
         else
-          @body_reader.read_entity_body(@headers, @fields, out, @decode_content)
+          @body_reader.read_entity_body(self, out, @decode_content)
         end
         @body = out
       end
@@ -271,108 +591,9 @@ module Net
       @body
     end
 
-    def [](name)
-      values = @fields[name.to_s.downcase]
-      values.nil? ? nil : values.join(", ")
-    end
-
-    # Each value of the header, in the order they came, or nil when it is
-    # absent. A copy, as CRuby's is.
-    def get_fields(name)
-      values = @fields[name.to_s.downcase]
-      values.nil? ? nil : values.map { |v| v.dup }
-    end
-
-    def key?(name)
-      @headers.key?(name.to_s.downcase)
-    end
-
-    def each_header
-      @fields.each { |k, values| yield k, values.join(", ") }
-      nil
-    end
-
-    def each
-      @fields.each { |k, values| yield k, values.join(", ") }
-      nil
-    end
-
-    def each_name
-      @fields.each_key { |k| yield k }
-      nil
-    end
-
-    def each_key
-      @fields.each_key { |k| yield k }
-      nil
-    end
-
-    def each_value
-      @fields.each_value { |values| yield values.join(", ") }
-      nil
-    end
-
-    # Each header's values under its downcased name.
-    def to_hash
-      @fields.dup
-    end
-
-    # The header's value; for an absent one the block's answer for the
-    # downcased name, else the default given, else a KeyError.
-    def fetch(name, *default)
-      k = name.to_s.downcase
-      values = @fields[k]
-      return values.join(", ") unless values.nil?
-      return yield(k) if block_given?
-      return default[0] unless default.empty?
-      raise KeyError, "key not found: #{k.inspect}"
-    end
-
-    def content_length
-      return nil unless key?("content-length")
-      len = self["content-length"].slice(/\d+/)
-      raise HTTPHeaderSyntaxError, "wrong Content-Length format" if len.nil?
-      len.to_i
-    end
-
-    # The media type alone, as CRuby answers it: `text/html; charset=utf-8`
-    # reads `text/html`. The whole header made a type check written against
-    # CRuby (`res.content_type == "text/html"`) fail for nearly every real
-    # server, which sends the charset. Case is kept, as CRuby keeps it, and
-    # so is CRuby's main_type/sub_type split: a third `/` part is dropped and
-    # an empty subtype leaves the main type alone (`text/` reads `text`).
-    def content_type
-      main = main_type
-      return nil if main.nil?
-      sub = sub_type
-      sub.nil? ? main : main + "/" + sub
-    end
-
-    def main_type
-      v = self["content-type"]
-      return nil if v.nil?
-      v.split(";", 2)[0].to_s.split("/")[0].to_s.strip
-    end
-
-    def sub_type
-      v = self["content-type"]
-      return nil if v.nil?
-      sub = v.split(";", 2)[0].to_s.split("/")[1]
-      sub.nil? ? nil : sub.strip
-    end
-
-    # The parameters after the media type, by name: `text/html;
-    # charset=utf-8` reads `{"charset" => "utf-8"}`.
-    def type_params
-      result = {}
-      list = self["content-type"].to_s.split(";")
-      list.shift
-      list.each do |param|
-        k, v = param.split("=", 2)
-        result[k.strip] = v.strip
-      end
-      result
-    end
+    # The response itself, kept for compatibility as CRuby keeps it.
+    def response = self
+    def header = self
 
     # Raises unless the response is a 2xx, as CRuby's does. The message is the
     # code and the quoted reason (`404 "Not Found"`), the class comes from the
@@ -389,28 +610,44 @@ module Net
 
     # CRuby's EXCEPTION_TYPE of the family: a 3xx is retriable, a 4xx the
     # client's error, a 5xx fatal, and anything else a plain HTTPError.
-    def error_type
-      HTTPError
-    end
+    def error_type = self.class.exception_type
+
+    # CRuby's: the class of the family's code (HTTPSuccess for a 2xx).
+    def code_type = self.class
+
+    HAS_BODY = true
+    EXCEPTION_TYPE = HTTPError
+
+    # Whether a response of this class may carry a body (HAS_BODY), and
+    # the error #value raises for it (EXCEPTION_TYPE), as CRuby's.
+    def self.body_permitted? = true
+    def self.exception_type = HTTPError
   end
 
   # The response family. CRuby's success test is `res.is_a?(Net::HTTPSuccess)`
   # rather than a predicate on the code. Each status named by CRuby has its
   # own class; unlisted codes use their family or HTTPUnknownResponse.
-  class HTTPInformation < HTTPResponse; end
+  class HTTPInformation < HTTPResponse
+    HAS_BODY = false
+    def self.body_permitted? = false
+  end
+
   class HTTPUnknownResponse < HTTPResponse; end
   class HTTPSuccess < HTTPResponse; end
 
   class HTTPRedirection < HTTPResponse
-    def error_type = HTTPRetriableError
+    EXCEPTION_TYPE = HTTPRetriableError
+    def self.exception_type = HTTPRetriableError
   end
 
   class HTTPClientError < HTTPResponse
-    def error_type = HTTPClientException
+    EXCEPTION_TYPE = HTTPClientException
+    def self.exception_type = HTTPClientException
   end
 
   class HTTPServerError < HTTPResponse
-    def error_type = HTTPFatalError
+    EXCEPTION_TYPE = HTTPFatalError
+    def self.exception_type = HTTPFatalError
   end
 
   class HTTPContinue < HTTPInformation; end
@@ -421,8 +658,14 @@ module Net
   class HTTPCreated < HTTPSuccess; end
   class HTTPAccepted < HTTPSuccess; end
   class HTTPNonAuthoritativeInformation < HTTPSuccess; end
-  class HTTPNoContent < HTTPSuccess; end
-  class HTTPResetContent < HTTPSuccess; end
+  class HTTPNoContent < HTTPSuccess
+    HAS_BODY = false
+    def self.body_permitted? = false
+  end
+  class HTTPResetContent < HTTPSuccess
+    HAS_BODY = false
+    def self.body_permitted? = false
+  end
   class HTTPPartialContent < HTTPSuccess; end
   class HTTPMultiStatus < HTTPSuccess; end
   class HTTPAlreadyReported < HTTPSuccess; end
@@ -431,7 +674,10 @@ module Net
   class HTTPMovedPermanently < HTTPRedirection; end
   class HTTPFound < HTTPRedirection; end
   class HTTPSeeOther < HTTPRedirection; end
-  class HTTPNotModified < HTTPRedirection; end
+  class HTTPNotModified < HTTPRedirection
+    HAS_BODY = false
+    def self.body_permitted? = false
+  end
   class HTTPUseProxy < HTTPRedirection; end
   class HTTPTemporaryRedirect < HTTPRedirection; end
   class HTTPPermanentRedirect < HTTPRedirection; end
@@ -479,6 +725,8 @@ module Net
   # forwards a request of any method builds directly (#11347). The two flags
   # say whether the method's request and response carry a body.
   class HTTPGenericRequest
+    include HTTPHeader
+
     attr_reader :method, :path, :decode_content, :body
 
     # An IO the body is read from as it goes out, in place of `body`, as
@@ -507,6 +755,61 @@ module Net
     def request_body_permitted? = @request_has_body
     def response_body_permitted? = @response_has_body
 
+    # CRuby's old name for response_body_permitted?.
+    def body_exist?
+      warn "Net::HTTPRequest#body_exist? is obsolete; use response_body_permitted?" if $VERBOSE
+      response_body_permitted?
+    end
+
+    # CRuby's: the body Net::HTTP#request was handed, which may not join one
+    # the request already holds; a request that permits a body and has none
+    # gets an empty one.
+    def set_body_internal(str)
+      if !str.nil? && (!@body.empty? || !@body_stream.nil?)
+        raise ArgumentError, "both of body argument and HTTPRequest#body set"
+      end
+      self.body = str unless str.nil?
+      nil
+    end
+
+    # CRuby's: writes the request to sock (a Net::BufferedIO) with path
+    # and HTTP version `ver` on its request line -- the body with its
+    # Content-Length, or body_stream whole, chunked when Transfer-Encoding
+    # says so, which needs one of the two.
+    def exec(sock, ver, path)
+      stream = @body_stream
+      unless stream.nil?
+        unless key?("content-length") || chunked?
+          raise ArgumentError, "Content-Length not given and Transfer-Encoding is not `chunked'"
+        end
+        sock.write(__exec_header(ver, path))
+        while (piece = __exec_piece(stream))
+          next if piece.empty?
+          sock.write(chunked? ? "#{piece.bytesize.to_s(16)}\r\n#{piece}\r\n" : piece)
+        end
+        sock.write("0\r\n\r\n") if chunked?
+        return nil
+      end
+      # An unset body is "" here (nil in CRuby), and goes out without one.
+      self["content-length"] = @body.bytesize.to_s unless @body.empty?
+      sock.write(__exec_header(ver, path) + @body)
+      nil
+    end
+
+    def __exec_header(ver, path)
+      out = String.new
+      out << "#{@method} #{path} HTTP/#{ver}\r\n"
+      each_capitalized { |k, v| out << "#{k}: #{v}\r\n" }
+      out << "\r\n"
+      out
+    end
+
+    def __exec_piece(io)
+      io.readpartial(16384)
+    rescue EOFError
+      nil
+    end
+
     # `path` is a request path, or a URI -- CRuby takes either, and
     # `Net::HTTP::Post.new(uri, "Content-Type" => "application/json")` is the
     # spelling a caller reaches for when it already parsed the URL. A URI
@@ -519,27 +822,19 @@ module Net
       else
         (path.nil? || path.to_s.empty?) ? "/" : path.to_s
       end
-      # Downcased name => value, with the caller's spelling kept beside it for
-      # the wire. One key per header name makes a duplicate impossible to
-      # construct, which is what "keep the spelling, scan for case variants on
-      # every write" was doing by hand. The response half of this file has
-      # stored them downcased all along.
-      @headers = {}
-      @header_names = {}
-      @fields = {}
+      @header = {}
       @body = ""
       @body_stream = nil
       @decode_content = false
-      # CRuby's initheader half strips the value before it looks at it, and
-      # so raises NoMethodError for anything without `strip`; this package
-      # strips a String and lets the other shapes through to `#[]=`, as it
-      # already did. So a trailing newline here is whitespace, and the
-      # message names the header where `#[]=`'s does not. Both are kept, so a
-      # caller rescuing on the message sees the one CRuby raises.
+      # CRuby's initialize_http_header strips each value and so raises
+      # NoMethodError for one without `strip`; this package strips a String
+      # and lets the other shapes (an Array of values) through to `#[]=`.
+      # A break in a String value raises with the header's name, as CRuby's.
       unless initheader.nil?
         initheader.each do |k, v|
+          next if v.nil?
           v = v.strip if v.is_a?(String)
-          if v.is_a?(String) && crlf?(v)
+          if v.is_a?(String) && v.count("\r\n") > 0
             raise ArgumentError, "header #{k} has field value #{v.inspect}, this cannot include CR/LF"
           end
           self[k] = v
@@ -561,147 +856,22 @@ module Net
       self["User-Agent"] = "Ruby" unless key?("user-agent")
     end
 
-    # Header names are case-insensitive on the wire, and CRuby's
-    # Net::HTTPHeader is case-insensitive on both halves -- as the response
-    # half here already is. What is kept, rather than downcased the way the
-    # response stores them, is the caller's spelling: for a request that is
-    # what goes out on the wire.
-    # Header names are case-insensitive on the wire, and CRuby's
-    # Net::HTTPHeader is case-insensitive on both halves. Storing under the
-    # downcased name makes that a lookup rather than a scan, and makes it
-    # impossible to hold one header twice under two spellings -- which is what
-    # `Post.new(uri, "content-type" => …)` followed by `req.content_type = …`
-    # used to do, sending both and leaving the server to pick.
+    # An Accept-Encoding set or added later leaves the body to the caller
+    # too.
     def []=(name, value)
-      k = name.to_s.downcase
-      # An Accept-Encoding set later also leaves the body to the caller.
-      @decode_content = false if k == "accept-encoding"
-      # nil removes the header, as CRuby's Net::HTTPHeader#[]= does: a Host
-      # set to nil lets the default one go out again instead of an empty one.
-      if value.nil?
-        @headers.delete(k)
-        @header_names.delete(k)
-        @fields.delete(k)
-        return nil
-      end
-      # An Array joins with ", ", the way CRuby serves a multi-valued header:
-      # `req["Accept"] = %w[a b]` reads back "a, b" and goes out as one line.
-      # `to_s` on an Array is its INSPECT form, so without this the wire got
-      # `Accept: ["a", "b"]`.
-      #
-      # CRuby only reaches that path through `#[]=`; its initheader half calls
-      # `value.strip` per value and so raises NoMethodError for an Array. This
-      # package routes initheader through `#[]=` and therefore accepts one whose
-      # elements are clean -- a deliberate divergence, in the permissive
-      # direction, and one rule for one value shape rather than two. An element
-      # carrying a break is refused below, like any other value.
-      text = value.is_a?(Array) ? value.map { |v| v.to_s }.join(", ") : value.to_s
-      # The joined text carries every element's bytes, so one check covers a
-      # break in any element as well as in a scalar.
-      raise ArgumentError, "header field value cannot include CR/LF" if crlf?(text)
-      @headers[k] = text
-      @header_names[k] = name.to_s
-      @fields[k] = value.is_a?(Array) ? value.map { |v| v.to_s } : [text]
-      value
+      @decode_content = false if name.to_s.downcase == "accept-encoding"
+      super
     end
 
-    # Adds a value to the header, after the ones it holds, or sets it.
     def add_field(name, value)
-      k = name.to_s.downcase
-      values = @fields[k]
-      return self[name] = value if values.nil?
-      added = value.is_a?(Array) ? value.map { |v| v.to_s } : [value.to_s]
-      self[@header_names[k]] = values + added
+      @decode_content = false if name.to_s.downcase == "accept-encoding"
+      super
     end
 
-    # Each value of the header, in the order they were set, or nil when it
-    # is absent. A copy.
-    def get_fields(name)
-      values = @fields[name.to_s.downcase]
-      values.nil? ? nil : values.map { |v| v.dup }
-    end
-
-    # The header's value; for an absent one the block's answer for the
-    # downcased name, else the default given, else a KeyError.
-    def fetch(name, *default)
-      k = name.to_s.downcase
-      values = @fields[k]
-      return values.join(", ") unless values.nil?
-      return yield(k) if block_given?
-      return default[0] unless default.empty?
-      raise KeyError, "key not found: #{k.inspect}"
-    end
-
-    # Removes the header and answers the values it held.
-    def delete(name)
-      k = name.to_s.downcase
-      @headers.delete(k)
-      @header_names.delete(k)
-      @fields.delete(k)
-    end
-
-    # Each header's values under its downcased name.
-    def to_hash
-      @fields.dup
-    end
-
-    # A copy, as CRuby's `@header[key].join(", ")` is a new String: appending
-    # to what `[]` answers leaves the stored value alone (and the stored one
-    # may be a frozen literal).
-    def [](name)
-      v = @headers[name.to_s.downcase]
-      v ? v.dup : nil
-    end
-
-    def key?(name)
-      @headers.key?(name.to_s.downcase)
-    end
-
-    # Yields the spelling the caller wrote, not the downcased key: for a
-    # request that is what goes out on the wire.
-    def each_header
-      @headers.each do |k, v|
-        name = @header_names[k]
-        yield (name.nil? ? k : name), v
-      end
-      nil
-    end
-
-    # Whether Transfer-Encoding names chunked, as CRuby's chunked?.
-    def chunked?
-      field = self["Transfer-Encoding"]
-      !field.nil? && /(?:\A|[^\-\w])chunked(?![\-\w])/i.match?(field)
-    end
-
-    def content_type=(v)
-      self["Content-Type"] = v
-    end
-
-    def set_form_data(hash)
+    # The form sets the body, which drops a body_stream.
+    def set_form_data(params, sep = "&")
       @body_stream = nil
-      @body = URI.encode_www_form(hash)
-      self["Content-Type"] = "application/x-www-form-urlencoded"
-      @body
-    end
-
-    def basic_auth(account, password)
-      self["Authorization"] = basic_encode(account, password)
-    end
-
-    def proxy_basic_auth(account, password)
-      self["Proxy-Authorization"] = basic_encode(account, password)
-    end
-
-    private
-
-    def basic_encode(account, password)
-      "Basic " + ["#{account}:#{password}"].pack("m0")
-    end
-
-    # A carriage return or a line feed in a header value would end the
-    # header on the wire and make whatever follows it a header of its own.
-    def crlf?(text)
-      text.include?("\r") || text.include?("\n")
+      super
     end
   end
 
@@ -709,8 +879,11 @@ module Net
   # the same shape is here so the same code compiles. (Here it also takes
   # the method name first, the form post_form and the helpers build.)
   class HTTPRequest < HTTPGenericRequest
-    def initialize(method, path, initheader = nil)
-      super(method, method == "POST" || method == "PUT" || method == "PATCH", method != "HEAD", path, initheader)
+    # The WebDAV methods give whether theirs carries a body; the others go
+    # by the method's name.
+    def initialize(method, path, initheader = nil, request_has_body = nil)
+      has_body = request_has_body.nil? ? (method == "POST" || method == "PUT" || method == "PATCH") : request_has_body
+      super(method, has_body, method != "HEAD", path, initheader)
     end
   end
 
@@ -718,52 +891,223 @@ module Net
     # CRuby builds requests as Net::HTTP::Get.new(path) and friends. Same
     # spelling here, so the same code compiles.
     class Get < HTTPRequest
+      METHOD = "GET"
+      REQUEST_HAS_BODY = false
+      RESPONSE_HAS_BODY = true
+
       def initialize(path, initheader = nil)
-        super("GET", path, initheader)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
       end
     end
 
     class Post < HTTPRequest
+      METHOD = "POST"
+      REQUEST_HAS_BODY = true
+      RESPONSE_HAS_BODY = true
+
       def initialize(path, initheader = nil)
-        super("POST", path, initheader)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
       end
     end
 
     class Put < HTTPRequest
+      METHOD = "PUT"
+      REQUEST_HAS_BODY = true
+      RESPONSE_HAS_BODY = true
+
       def initialize(path, initheader = nil)
-        super("PUT", path, initheader)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
       end
     end
 
     class Patch < HTTPRequest
+      METHOD = "PATCH"
+      REQUEST_HAS_BODY = true
+      RESPONSE_HAS_BODY = true
+
       def initialize(path, initheader = nil)
-        super("PATCH", path, initheader)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
       end
     end
 
     class Delete < HTTPRequest
+      METHOD = "DELETE"
+      REQUEST_HAS_BODY = false
+      RESPONSE_HAS_BODY = true
+
       def initialize(path, initheader = nil)
-        super("DELETE", path, initheader)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
       end
     end
 
     class Head < HTTPRequest
+      METHOD = "HEAD"
+      REQUEST_HAS_BODY = false
+      RESPONSE_HAS_BODY = false
+
       def initialize(path, initheader = nil)
-        super("HEAD", path, initheader)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
       end
     end
 
     class Options < HTTPRequest
+      METHOD = "OPTIONS"
+      REQUEST_HAS_BODY = false
+      RESPONSE_HAS_BODY = true
+
       def initialize(path, initheader = nil)
-        super("OPTIONS", path, initheader)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
       end
     end
 
     class Trace < HTTPRequest
+      METHOD = "TRACE"
+      REQUEST_HAS_BODY = false
+      RESPONSE_HAS_BODY = true
+
       def initialize(path, initheader = nil)
-        super("TRACE", path, initheader)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
       end
     end
+
+    # The WebDAV methods (RFC 4918), as CRuby's requests.rb has them.
+    class Propfind < HTTPRequest
+      METHOD = "PROPFIND"
+      REQUEST_HAS_BODY = true
+      RESPONSE_HAS_BODY = true
+
+      def initialize(path, initheader = nil)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
+      end
+    end
+
+    class Proppatch < HTTPRequest
+      METHOD = "PROPPATCH"
+      REQUEST_HAS_BODY = true
+      RESPONSE_HAS_BODY = true
+
+      def initialize(path, initheader = nil)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
+      end
+    end
+
+    class Mkcol < HTTPRequest
+      METHOD = "MKCOL"
+      REQUEST_HAS_BODY = true
+      RESPONSE_HAS_BODY = true
+
+      def initialize(path, initheader = nil)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
+      end
+    end
+
+    class Copy < HTTPRequest
+      METHOD = "COPY"
+      REQUEST_HAS_BODY = false
+      RESPONSE_HAS_BODY = true
+
+      def initialize(path, initheader = nil)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
+      end
+    end
+
+    class Move < HTTPRequest
+      METHOD = "MOVE"
+      REQUEST_HAS_BODY = false
+      RESPONSE_HAS_BODY = true
+
+      def initialize(path, initheader = nil)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
+      end
+    end
+
+    class Lock < HTTPRequest
+      METHOD = "LOCK"
+      REQUEST_HAS_BODY = true
+      RESPONSE_HAS_BODY = true
+
+      def initialize(path, initheader = nil)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
+      end
+    end
+
+    class Unlock < HTTPRequest
+      METHOD = "UNLOCK"
+      REQUEST_HAS_BODY = true
+      RESPONSE_HAS_BODY = true
+
+      def initialize(path, initheader = nil)
+        super(METHOD, path, initheader, REQUEST_HAS_BODY)
+      end
+    end
+
+    # Kept for compatibility, as CRuby keeps them: this is net/http 1.2.
+    def self.version_1_2 = true
+    def self.version_1_2? = true
+    def self.version_1_1? = false
+    def self.is_version_1_2? = true
+    def self.is_version_1_1? = false
+
+    def self.default_port = 80
+    def self.http_default_port = 80
+    def self.https_default_port = 443
+    def self.socket_type = BufferedIO
+
+    # An alias of new, as CRuby's.
+    def self.newobj(address, port = 80, p_addr = :ENV, p_port = nil, p_user = nil, p_pass = nil, p_no_proxy = nil, p_use_ssl = nil)
+      new(address, port, p_addr, p_port, p_user, p_pass, p_no_proxy, p_use_ssl)
+    end
+
+    # What a class made by Net::HTTP.Proxy connects through. `from_env`
+    # reads the proxy from the environment (http_proxy, no_proxy) when a
+    # connection is made, as CRuby's `Proxy(:ENV)` does.
+    class ProxySettings
+      attr_reader :from_env, :address, :port, :user, :pass, :use_ssl
+
+      def initialize(from_env, address, port, user, pass, use_ssl)
+        @from_env = from_env
+        @address = address
+        @port = port
+        @user = user
+        @pass = pass
+        @use_ssl = use_ssl
+      end
+    end
+
+    # The settings of each class Net::HTTP.Proxy made, keyed by that class.
+    # CRuby keeps them in the class's own instance variables; Spinel keeps a
+    # class-level instance variable of a class made at run time in one slot
+    # for all the classes one `Class.new` makes, so two proxy classes would
+    # share their settings there.
+    PROXY_CLASSES = {}
+
+    # CRuby's Net::HTTP.Proxy: a subclass of Net::HTTP whose connections go
+    # through the proxy at p_addr (Net::HTTP itself when p_addr is nil):
+    #
+    #     Net::HTTP::Proxy("proxy.example", 8080).start("example.com") { |http| ... }
+    #
+    # The class is always a subclass of Net::HTTP, even when the receiver is
+    # a subclass of it: Spinel's Class.new takes only a constant superclass.
+    def self.Proxy(p_addr = :ENV, p_port = nil, p_user = nil, p_pass = nil, p_use_ssl = nil)
+      return self if p_addr.nil?
+      klass = Class.new(HTTP)
+      PROXY_CLASSES[klass] = if p_addr == :ENV
+        ProxySettings.new(true, nil, nil, p_user, p_pass, p_use_ssl)
+      else
+        ProxySettings.new(false, p_addr.to_s, p_port || default_port, p_user, p_pass, p_use_ssl)
+      end
+      klass
+    end
+
+    # The proxy settings of a class Net::HTTP.Proxy made, nil for any other.
+    def self.__proxy_settings = PROXY_CLASSES[self]
+
+    def self.proxy_class? = !PROXY_CLASSES[self].nil?
+    def self.proxy_address = PROXY_CLASSES[self]&.address
+    def self.proxy_port = PROXY_CLASSES[self]&.port
+    def self.proxy_user = PROXY_CLASSES[self]&.user
+    def self.proxy_pass = PROXY_CLASSES[self]&.pass
+    def self.proxy_use_ssl = PROXY_CLASSES[self]&.use_ssl
 
     attr_reader :address, :port
     attr_accessor :use_ssl, :open_timeout, :read_timeout, :write_timeout
@@ -806,17 +1150,41 @@ module Net
     attr_accessor :ipaddr
 
     # CRuby's positional proxy arguments, `Net::HTTP.new(host, port, p_addr,
-    # p_port, p_user, p_pass)`. This client has no proxy support, so the
-    # one value it can honour is the one that asks for none: `nil`, which a
-    # program passes to make a connection direct -- the spelling a Rails app
-    # uses to keep an egress proxy from re-resolving an address it pinned
-    # (see `ipaddr` above). A named proxy raises rather than connecting
-    # straight past it. CRuby's default, `:ENV`, reads the proxy from the
-    # environment; the default here is nil, which is what this client has
-    # always done with the environment.
-    def initialize(address, port = 80, p_addr = nil, p_port = nil, p_user = nil, p_pass = nil)
-      unless p_addr.nil?
-        raise NotImplementedError, "net/http: proxies are not supported (Net::HTTP.new given proxy #{p_addr})"
+    # p_port, p_user, p_pass, p_no_proxy)`. The default, `:ENV`, reads the
+    # proxy from the environment when the connection is made (http_proxy,
+    # https_proxy, no_proxy; URI::Generic#find_proxy). `nil` makes the
+    # connection direct -- the spelling a Rails app uses to keep an egress
+    # proxy from re-resolving an address it pinned (see `ipaddr` above). A
+    # class made by Net::HTTP.Proxy hands its own settings to each instance,
+    # and the arguments are not read.
+    def initialize(address, port = 80, p_addr = :ENV, p_port = nil, p_user = nil, p_pass = nil, p_no_proxy = nil, p_use_ssl = nil)
+      settings = self.class.__proxy_settings
+      @proxy_from_env = false
+      @proxy_address = nil
+      @proxy_port = nil
+      @proxy_user = nil
+      @proxy_pass = nil
+      @proxy_use_ssl = nil
+      @proxy_uri = nil
+      @proxy_uri_found = false
+      if !settings.nil?
+        @proxy_from_env = settings.from_env
+        @proxy_address = settings.address
+        @proxy_port = settings.port
+        @proxy_user = settings.user
+        @proxy_pass = settings.pass
+        @proxy_use_ssl = settings.use_ssl
+      elsif p_addr == :ENV
+        @proxy_from_env = true
+      elsif !p_addr.nil?
+        # CRuby's p_no_proxy: the hosts the proxy is not used for, as no_proxy.
+        unless !p_no_proxy.nil? && !URI::Generic.use_proxy?(address, address, port, p_no_proxy)
+          @proxy_address = p_addr.to_s
+          @proxy_port = p_port || HTTP.default_port
+          @proxy_user = p_user
+          @proxy_pass = p_pass
+          @proxy_use_ssl = p_use_ssl
+        end
       end
       @address = address
       @port = port
@@ -865,9 +1233,12 @@ module Net
     # Net::HTTP.start(host, port, use_ssl: true) { |http| ... }
     # `ipaddr:` is the connect target; `Host:` and the TLS hostname stay
     # `address`. `nil` reads as unset, which is what CRuby's default is.
-    def self.start(address, port = 80, use_ssl: false, ipaddr: nil,
+    # The positional proxy arguments are new's (p_addr :ENV reads the
+    # environment); a class made by Net::HTTP.Proxy connects through its own.
+    def self.start(address, port = 80, p_addr = :ENV, p_port = nil, p_user = nil, p_pass = nil,
+                   use_ssl: false, ipaddr: nil,
                    open_timeout: 60, read_timeout: 60, write_timeout: 60)
-      http = HTTP.new(address, port)
+      http = new(address, port, p_addr, p_port, p_user, p_pass)
       http.use_ssl = use_ssl
       http.ipaddr = ipaddr.to_s
       http.open_timeout = open_timeout
@@ -885,21 +1256,21 @@ module Net
     def self.get_response(uri, headers = nil)
       u = URI(uri)
       https = u.scheme == "https"
-      http = HTTP.new(u.host, u.port)
+      http = new(u.host, u.port)
       http.use_ssl = https
       http.start { |h| h.request(HTTPRequest.new("GET", u.request_uri, headers)) }
     end
 
     def self.post(uri, body, headers = nil)
       u = URI(uri)
-      http = HTTP.new(u.host, u.port)
+      http = new(u.host, u.port)
       http.use_ssl = (u.scheme == "https")
       http.start { |h| h.post(u.request_uri, body, headers) }
     end
 
     def self.put(uri, body, headers = nil)
       u = URI(uri)
-      http = HTTP.new(u.host, u.port)
+      http = new(u.host, u.port)
       http.use_ssl = (u.scheme == "https")
       http.start { |h| h.put(u.request_uri, body, headers) }
     end
@@ -908,7 +1279,7 @@ module Net
       u = URI(uri)
       req = HTTPRequest.new("POST", u.request_uri)
       req.set_form_data(params)
-      http = HTTP.new(u.host, u.port)
+      http = new(u.host, u.port)
       http.use_ssl = (u.scheme == "https")
       http.start { |h| h.request(req) }
     end
@@ -950,10 +1321,17 @@ module Net
     # through its stages; a pool does, to tell a dead idle connection (a
     # failure before the write) from a request the server may have.
     def connect
-      debug "opening connection to #{conn_address}:#{@port}..."
-      @socket = connect_with_timeout
+      via_proxy = proxy?
+      if via_proxy && @proxy_use_ssl
+        raise NotImplementedError, "net/http: a proxy spoken to over TLS (p_use_ssl) is not supported"
+      end
+      conn_addr = via_proxy ? proxy_address.to_s : conn_address
+      conn_port = via_proxy ? proxy_port.to_i : @port
+      debug "opening connection to #{conn_addr}:#{conn_port}..."
+      @socket = connect_with_timeout(conn_addr, conn_port)
       debug "opened"
       if @use_ssl
+        proxy_tunnel if via_proxy
         begin
           context = OpenSSL::SSL::SSLContext.new
           context.verify_mode = @verify_mode unless @verify_mode.nil?
@@ -1016,13 +1394,46 @@ module Net
     # deadline, as CRuby's connect uses, which reads a refused connection
     # from the socket's error. A timeout of 0 or less means "no limit",
     # which is how CRuby reads nil there.
-    def connect_with_timeout
+    def connect_with_timeout(host = conn_address, port = @port)
       limit = @open_timeout.nil? ? 0 : @open_timeout
-      return TCPSocket.new(conn_address, @port) if limit <= 0
-      TCPSocket.new(conn_address, @port, connect_timeout: limit)
+      return TCPSocket.new(host, port) if limit <= 0
+      TCPSocket.new(host, port, connect_timeout: limit)
     rescue IO::TimeoutError
       raise OpenTimeout
     end
+
+    # An https connection through a proxy: CONNECT asks the proxy for a
+    # tunnel to address:port, and TLS is spoken through it. A proxy that
+    # refuses (407 for credentials it wants) raises its answer's error, as
+    # CRuby's HTTPResponse#value does.
+    def proxy_tunnel
+      @wire_buffer = String.new
+      @wire_socket = @socket
+      buf = "CONNECT #{conn_address}:#{@port} HTTP/1.1\r\nHost: #{@address}:#{@port}\r\n"
+      user = proxy_user
+      unless user.nil?
+        buf << "Proxy-Authorization: Basic #{["#{user}:#{proxy_pass}"].pack("m0")}\r\n"
+      end
+      buf << "\r\n"
+      debug "<- #{buf.dump}"
+      wire_write(buf)
+      status = wire_gets
+      raise EOFError, "end of file reached" if status.nil?
+      debug "-> #{status.dump}"
+      line = status.chomp
+      m = /\AHTTP(?:\/(\d+\.\d+))?\s+(\d\d\d)(?:\s+(.*))?\z/.match(line)
+      raise HTTPBadResponse, "wrong status line: #{line.dump}" if m.nil?
+      res = HTTPResponse.response_class(m[2].to_s).new(m[1].to_s, m[2].to_s, m[3].to_s.strip)
+      while (line = wire_gets)
+        debug "-> #{line.dump}"
+        break if line.strip.empty?
+      end
+      res.value
+      # What the proxy sent past its answer belongs to the TLS session.
+      raise HTTPBadResponse, "net/http: the proxy sent data after its CONNECT answer" unless @wire_buffer.empty?
+      nil
+    end
+    private :proxy_tunnel
 
     # CRuby's private hook for the address the socket connects to: the pinned
     # `ipaddr` when one is set, otherwise `address`. A reopening of Net::HTTP
@@ -1120,6 +1531,93 @@ module Net
       request(Trace.new(path, headers))
     end
 
+    def propfind(path, body = nil, initheader = { "Depth" => "0" })
+      __request_with_body(Propfind.new(path, initheader), body)
+    end
+
+    def proppatch(path, body, initheader = nil)
+      __request_with_body(Proppatch.new(path, initheader), body)
+    end
+
+    def mkcol(path, body = nil, initheader = nil)
+      __request_with_body(Mkcol.new(path, initheader), body)
+    end
+
+    def copy(path, initheader = nil)
+      request(Copy.new(path, initheader))
+    end
+
+    def move(path, initheader = nil)
+      request(Move.new(path, initheader))
+    end
+
+    def lock(path, body, initheader = nil)
+      __request_with_body(Lock.new(path, initheader), body)
+    end
+
+    def unlock(path, body, initheader = nil)
+      __request_with_body(Unlock.new(path, initheader), body)
+    end
+
+    def __request_with_body(req, body)
+      req.body = body unless body.nil?
+      request(req)
+    end
+
+    # Whether the connection goes through a proxy: the one given to new or
+    # Net::HTTP.Proxy, or under :ENV the one the environment names for this
+    # host (proxy_uri).
+    def proxy?
+      @proxy_from_env ? !proxy_uri.nil? : !@proxy_address.nil?
+    end
+
+    def proxy_from_env? = @proxy_from_env
+
+    # The proxy the environment names for http://address:port, nil for none;
+    # looked up once, as CRuby's.
+    def proxy_uri
+      return nil unless @proxy_from_env
+      unless @proxy_uri_found
+        @proxy_uri = URI::HTTP.new("http", nil, address, port, "", nil, nil).find_proxy
+        @proxy_uri_found = true
+      end
+      @proxy_uri
+    end
+
+    def proxy_address
+      @proxy_from_env ? proxy_uri&.hostname : @proxy_address
+    end
+
+    def proxy_port
+      @proxy_from_env ? proxy_uri&.port : @proxy_port
+    end
+
+    # Under :ENV the proxy URI's userinfo, unescaped, as CRuby reads it on a
+    # system whose environment is private to its user.
+    def proxy_user
+      return @proxy_user unless @proxy_from_env
+      user = proxy_uri&.user
+      user.nil? ? nil : URI.decode_uri_component(user)
+    end
+
+    def proxy_pass
+      return @proxy_pass unless @proxy_from_env
+      pass = proxy_uri&.password
+      pass.nil? ? nil : URI.decode_uri_component(pass)
+    end
+
+    alias proxyaddr proxy_address
+    alias proxyport proxy_port
+
+    # CRuby's writers, read when the next connection is made.
+    attr_writer :proxy_address, :proxy_port, :proxy_user, :proxy_pass
+
+    def proxy_from_env=(value)
+      @proxy_from_env = value
+      @proxy_uri = nil
+      @proxy_uri_found = false
+    end
+
     def send_request(name, path, body = nil, headers = nil)
       req = HTTPGenericRequest.new(name, !body.nil?, name != "HEAD", path, headers)
       req.body = body unless body.nil?
@@ -1134,6 +1632,10 @@ module Net
       if !req.body_stream.nil? && !req.key?("content-length") && !req.chunked?
         raise ArgumentError, "Content-Length not given and Transfer-Encoding is not `chunked'"
       end
+      # Plain http through a proxy carries its credentials on each request;
+      # https gave them to the proxy once, on CONNECT (proxy_tunnel).
+      user = proxy_user
+      req.proxy_basic_auth(user, proxy_pass) unless user.nil? || @use_ssl
       started = @started
       start unless started
       @one_shot = !started
@@ -1288,20 +1790,31 @@ module Net
       body
     end
 
+    # CRuby's: the host the request is addressed to, with the port unless it
+    # is the scheme's default, which is what a virtual host on a
+    # non-standard port depends on. An IPv6 address goes in brackets.
+    def addr_port
+      addr = @address.include?(":") ? "[#{@address}]" : @address
+      @port == (@use_ssl ? 443 : 80) ? addr : "#{addr}:#{@port}"
+    end
+
+    # The request target: a proxy asked for plain http wants the absolute
+    # URI; https goes through a CONNECT tunnel and keeps the path.
+    def edit_path(path)
+      return path if @use_ssl || path.start_with?("ftp://") || !proxy?
+      "http://#{addr_port}#{path}"
+    end
+    private :addr_port, :edit_path
+
     def write_request(req)
       out = String.new
-      out << "#{req.method} #{req.path} HTTP/1.1\r\n"
+      out << "#{req.method} #{edit_path(req.path)} HTTP/1.1\r\n"
       # The default Host goes out only when the request carries none, as
-      # CRuby's `req['host'] ||= addr_port`. The port belongs in it unless it
-      # is the scheme's default, which is what a virtual host on a
-      # non-standard port depends on.
-      unless req.key?("host")
-        default = @use_ssl ? 443 : 80
-        out << (@port == default ? "Host: #{@address}\r\n" : "Host: #{@address}:#{@port}\r\n")
-      end
+      # CRuby's `req['host'] ||= addr_port`.
+      out << "Host: #{addr_port}\r\n" unless req.key?("host")
       have_len = false
-      req.each_header do |k, v|
-        have_len = true if k.downcase == "content-length"
+      req.each_capitalized do |k, v|
+        have_len = true if k == "Content-Length"
         out << "#{k}: #{v}\r\n"
       end
       stream = req.body_stream
@@ -1409,37 +1922,31 @@ module Net
       res
     end
 
-    def read_entity_body(headers, fields, dest, decode_content)
-      length_before = headers["content-length"]
-      encoded = decode_content && !headers.key?("content-range") &&
-        ["gzip", "x-gzip", "deflate"].include?(headers["content-encoding"].to_s.downcase)
+    # `res` is the response whose body this is: its headers say how the body
+    # is framed and encoded, and decoding drops Content-Encoding and restates
+    # Content-Length there, as CRuby's inflater does.
+    def read_entity_body(res, dest, decode_content)
+      encoded = decode_content && !res.key?("content-range") &&
+        ["gzip", "x-gzip", "deflate"].include?(res["content-encoding"].to_s.downcase)
       if encoded
         body = String.new
-        read_framed_body(headers, body)
-        dest << decode_body(headers, body)
+        read_framed_body(res, body)
+        dest << decode_body(res, body)
       else
-        read_framed_body(headers, dest)
-        if decode_content && !headers.key?("content-range") &&
-            ["identity", "none"].include?(headers["content-encoding"].to_s.downcase)
-          headers.delete("content-encoding")
-        end
-      end
-      if decode_content
-        # decode_body may drop Content-Encoding and restate Content-Length;
-        # the separate values follow only what it changed.
-        fields.delete("content-encoding") unless headers.key?("content-encoding")
-        if headers.key?("content-length") && headers["content-length"] != length_before
-          fields["content-length"] = [headers["content-length"]]
+        read_framed_body(res, dest)
+        if decode_content && !res.key?("content-range") &&
+            ["identity", "none"].include?(res["content-encoding"].to_s.downcase)
+          res.delete("content-encoding")
         end
       end
       dest
     end
 
-    def read_framed_body(headers, dest)
-      if headers["transfer-encoding"].to_s.downcase.split(",").last.to_s.strip == "chunked"
+    def read_framed_body(res, dest)
+      if res["transfer-encoding"].to_s.downcase.split(",").last.to_s.strip == "chunked"
         read_chunked(dest)
-      elsif headers.key?("content-length")
-        read_length(headers["content-length"].to_i, dest)
+      elsif res.key?("content-length")
+        read_length(res["content-length"].to_i, dest)
       else
         while (chunk = wire_read(16384))
           break if chunk.empty?
@@ -1459,16 +1966,16 @@ module Net
 
     # Inflates a gzip or deflate body once it is read whole. A Content-Range
     # answer is a slice of the encoded body, so it stays as it came.
-    def decode_body(headers, body)
-      return body if headers.key?("content-range")
-      encoding = headers["content-encoding"].to_s.downcase
+    def decode_body(res, body)
+      return body if res.key?("content-range")
+      encoding = res["content-encoding"].to_s.downcase
       case encoding
       when "gzip", "x-gzip", "deflate"
         body = Zlib.raw_inflate(body, 32 + Zlib::MAX_WBITS) unless body.empty?
-        headers.delete("content-encoding")
-        headers["content-length"] = body.bytesize.to_s if headers.key?("content-length")
+        res.delete("content-encoding")
+        res["content-length"] = body.bytesize.to_s if res.key?("content-length")
       when "identity", "none"
-        headers.delete("content-encoding")
+        res.delete("content-encoding")
       end
       body
     end

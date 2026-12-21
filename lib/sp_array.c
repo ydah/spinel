@@ -354,7 +354,7 @@ static inline void sp_PolyArray_write_src(sp_RbVal *dst, int src_kind, sp_RbVal 
     default: dst[0] = src; break;
   }
 }
-void sp_PolyArray_splice(sp_PolyArray*a,sp_int start,sp_int len,sp_RbVal src){
+void sp_PolyArray_splice(sp_PolyArray*a,sp_int start,sp_int len,sp_RbVal src){ src = sp_arr_res(src);
   if (SP_UNLIKELY(!a)) sp_nil_recv("[]=");
   if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_POLY_ARRAY);return;}
   sp_int alen=a->len,s=start;
@@ -997,7 +997,7 @@ void sp_FloatArray_unshift_nil(sp_FloatArray*a){SP_GC_ROOT(a);if (SP_UNLIKELY(!a
 sp_float sp_float_step_size(sp_float beg,sp_float end,sp_float unit,sp_int excl){
   if(isinf(unit))return unit>0?beg<=end:beg>=end;
   sp_float n=(end-beg)/unit;
-  sp_float err=(fabs(beg)+fabs(end)+fabs(end-beg))/fabs(unit)*DBL_EPSILON;
+  sp_float err=(fabs(beg)+fabs(end)+fabs(end-beg))/fabs(unit)*SP_FLT_EPSILON;
   if(err>0.5)err=0.5;
   if(excl){
     if(n<=0)return 0;
@@ -1144,7 +1144,7 @@ typedef struct { uint64_t *k; unsigned char *used; size_t mask; int has_nil; } s
 static inline uint64_t sp_fset_key(sp_float v) {
   if (v == 0.0) return 0ULL;
   uint64_t u;
-  memcpy(&u, &v, sizeof(u));
+  SP_FLT_BITS(u, v);
   return u;
 }
 static void sp_fset_init(sp_fset *t, sp_int n) {
@@ -1378,6 +1378,25 @@ void sp_PtrArray_rotate_bang(sp_PtrArray*a,sp_int n){
     memcpy(d,t,sizeof(void*)*(size_t)rest);
   }
   if(t!=stackbuf)sp_pl_free(t);
+}
+void sp_PtrArray_insert_n(sp_PtrArray *a, const char *name, sp_int i, void *const *v, sp_int n) {
+  if (SP_UNLIKELY(!a)) sp_nil_recv(name);
+  if (a->frozen) { sp_raise_frozen_array_at(a, SP_BUILTIN_PTR_ARRAY); return; }
+  sp_int pos = i;
+  if (pos < 0) {
+    pos += a->len + 1;
+    if (pos < 0)
+      sp_raise_cls("IndexError", sp_sprintf("index %lld too small for array; minimum: %lld",
+                                            (long long)i, (long long)(-(a->len + 1))));
+  }
+  if (n <= 0) return;
+  if (pos > SP_ARY_MAX_SIZE - n) sp_ary_size_too_big();
+  sp_gc_wb((void *)a);
+  /* the gap first, as pushes of nil; then room for the n values */
+  while (a->len < pos) sp_PtrArray_push(a, NULL);
+  for (sp_int k = 0; k < n; k++) sp_PtrArray_push(a, NULL);
+  memmove(a->data + pos + n, a->data + pos, sizeof(void *) * (size_t)(a->len - n - pos));
+  for (sp_int k = 0; k < n; k++) a->data[pos + k] = v[k];
 }
 sp_PtrArray*sp_PtrArray_dup(sp_PtrArray*a){if(!a)return NULL;SP_GC_ROOT(a);sp_PtrArray*b=a->len>0?sp_PtrArray_new_scan_cap(a->scan_elem,a->len):sp_PtrArray_new_scan(a->scan_elem);if(a->len>0){memcpy(b->data,a->data,sizeof(void*)*(size_t)a->len);b->len=a->len;}return b;}
 sp_PtrArray*sp_PtrArray_slice(sp_PtrArray*a,sp_int start,sp_int len){SP_GC_ROOT(a);if(start<0)start+=a->len;if(start<0)start=0;if(start>=a->len||len<=0)return sp_PtrArray_new_scan(a->scan_elem);if(len>a->len-start)len=a->len-start;sp_PtrArray*b=sp_PtrArray_new_scan_cap(a->scan_elem,len);memcpy(b->data,a->data+start,sizeof(void*)*(size_t)len);b->len=len;return b;}
@@ -1819,10 +1838,10 @@ sp_bool sp_FloatArray_eq(sp_FloatArray*a,sp_FloatArray*b){
   if(n!=b->len)return FALSE;
   const sp_float *da=a->data,*db=b->data;
   if(SP_LIKELY(!a->nilbits&&!b->nilbits)){
-    for(sp_int i=0;i<n;i++)if(da[i]!=db[i])return FALSE;
+    for(sp_int i=0;i<n;i++)if(!fa_feq(da[i],db[i]))return FALSE;
     return TRUE;
   }
-  for(sp_int i=0;i<n;i++){int an=sp_FloatArray_elem_nil(a,i),bn=sp_FloatArray_elem_nil(b,i);if(an!=bn)return FALSE;if(!an&&da[i]!=db[i])return FALSE;}
+  for(sp_int i=0;i<n;i++){int an=sp_FloatArray_elem_nil(a,i),bn=sp_FloatArray_elem_nil(b,i);if(an!=bn)return FALSE;if(!an&&!fa_feq(da[i],db[i]))return FALSE;}
   return TRUE;
 }
 const char*sp_StrArray_inspect(sp_StrArray*a){SP_GC_ROOT(a);return a?sp_inspect_container(sp_box_obj(a,SP_BUILTIN_STR_ARRAY)):"nil";}
@@ -1891,7 +1910,15 @@ const int64_t *sp_IntArray_ffi_data(sp_IntArray *a) {
   for (sp_int i = 0; i < a->len; i++) buf[i] = (int64_t)a->data[a->start + i];
   return buf;
 }
-const double  *sp_FloatArray_ffi_data(sp_FloatArray *a) { return a ? (const double *)a->data : (const double *)0; }
+const double  *sp_FloatArray_ffi_data(sp_FloatArray *a) {
+  if (!a) return (const double *)0;
+  if (sizeof(sp_float) == sizeof(double)) return (const double *)a->data;
+  if (a->len <= 0) return (const double *)0;   /* SP_USE_FLOAT32: :float_array is still a const double * */
+  SP_GC_ROOT(a);
+  double *buf = (double *)sp_gc_alloc_nogc((size_t)a->len * sizeof(double), NULL, NULL);
+  for (sp_int i = 0; i < a->len; i++) buf[i] = (double)a->data[i];
+  return buf;
+}
 sp_IntArray *sp_IntArray_concat(sp_IntArray *a, sp_IntArray *b) {
   SP_GC_ROOT(a); SP_GC_ROOT(b);
   if (SP_UNLIKELY(!a)) sp_nil_recv("+");
@@ -2158,8 +2185,10 @@ SP_NOINLINE SP_COLD uint32_t sp_nil_lo_next(const uint64_t *b, uint32_t lo, sp_i
   return p < 0 ? SP_NIL_LO_NONE : (uint64_t)p >= SP_NIL_LO_NONE ? SP_NIL_LO_NONE - 1 : (uint32_t)p;
 }
 
+static void sp_typed_fwd_drop(void *p);
 void sp_IntArray_fin(void *p) {
   sp_IntArray *a = (sp_IntArray *)p;
+  sp_typed_fwd_drop(p);
   sp_pl_free(a->data);
   sp_pl_free(a->nilbits);
 }
@@ -2300,6 +2329,7 @@ SP_NOINLINE SP_COLD void sp_IntArray_set_nil(sp_IntArray *a, sp_int i) {
 
 void sp_FloatArray_fin(void *p) {
   sp_FloatArray *a = (sp_FloatArray *)p;
+  sp_typed_fwd_drop(p);
   sp_gc_hdr *h = (sp_gc_hdr *)((char *)a - sizeof(sp_gc_hdr));
   sp_gc_bytes_sub(sizeof(sp_float) * SP_ARR_BUF_CAP(a));
   h->size -= sizeof(sp_float) * SP_ARR_BUF_CAP(a);
@@ -2386,12 +2416,97 @@ SP_NOINLINE SP_COLD void sp_FloatArray_set_nil(sp_FloatArray *a, sp_int i) {
 
 void sp_PtrArray_fin(void *p) {
   sp_PtrArray *a = (sp_PtrArray *)p;
+  sp_typed_fwd_drop(p);
   sp_gc_hdr *h = (sp_gc_hdr *)((char *)a - sizeof(sp_gc_hdr));
   sp_gc_bytes_sub(sizeof(void *) * SP_ARR_BUF_CAP(a));
   h->size -= sizeof(void *) * SP_ARR_BUF_CAP(a);
   sp_pl_free(SP_ARR_BUF(a));
 }
 
+/* The general Array a typed array forwards to, by the typed array's address,
+   and the scanner the typed array had: an open-addressed table, an entry
+   from sp_arr_forward until the typed array's finalizer. (An entry whose
+   array went without one is dead: an array made at that address has another
+   scanner, and one that forwards takes the entry over.) Few arrays ever get
+   here, and only their boxed readers look. */
+#ifdef SP_THREADS
+#include <pthread.h>
+static pthread_mutex_t sp_fwd_lock = PTHREAD_MUTEX_INITIALIZER;
+#define SP_FWD_LOCK()   pthread_mutex_lock(&sp_fwd_lock)
+#define SP_FWD_UNLOCK() pthread_mutex_unlock(&sp_fwd_lock)
+#else
+#define SP_FWD_LOCK()   ((void)0)
+#define SP_FWD_UNLOCK() ((void)0)
+#endif
+typedef struct { void *key, *val; void (*scan)(void *); } sp_fwd_ent;
+static sp_fwd_ent *sp_fwd_tab;
+static size_t sp_fwd_cap, sp_fwd_used;   /* used counts the dead keys too */
+#define SP_FWD_DEAD ((void *)(uintptr_t)1)
+static size_t sp_fwd_slot(void *p, size_t cap) { return (size_t)(((uintptr_t)p >> 4) * (uintptr_t)0x9E3779B97F4A7C15ull) & (cap - 1); }
+static sp_fwd_ent sp_fwd_find(void *p) {
+  sp_fwd_ent r = { NULL, NULL, NULL };
+  SP_FWD_LOCK();
+  if (sp_fwd_cap) {
+    for (size_t i = sp_fwd_slot(p, sp_fwd_cap); sp_fwd_tab[i].key; i = (i + 1) & (sp_fwd_cap - 1))
+      if (sp_fwd_tab[i].key == p) { r = sp_fwd_tab[i]; break; }
+  }
+  SP_FWD_UNLOCK();
+  return r;
+}
+void *sp_typed_fwd_get(void *p) { return sp_fwd_find(p).val; }
+/* (the class ids of the typed arrays are SP_BUILTIN_SYM_ARRAY .. -1: one
+   compare turns away every other value) */
+SP_NOINLINE sp_RbVal sp_arr_res_slow(sp_RbVal v) {
+  if (v.tag == SP_TAG_OBJ && (unsigned)(v.cls_id - SP_BUILTIN_SYM_ARRAY) < (unsigned)-SP_BUILTIN_SYM_ARRAY &&
+      v.v.p && sp_typed_fwds(v.v.p)) {
+    v.v.p = sp_typed_fwd_get(v.v.p); v.cls_id = SP_BUILTIN_POLY_ARRAY;
+  }
+  return v;
+}
+/* The typed array p forwards to pa from now on: the entry goes in before
+   the scanner that looks it up, and the scanner before the caller's write
+   barrier, which skips an object without one. */
+int sp_arr_fwd_any;
+void sp_typed_fwd_put(void *p, void *pa) {
+  sp_arr_fwd_any = 1;
+  sp_gc_hdr *h = (sp_gc_hdr *)((char *)p - sizeof(sp_gc_hdr));
+  SP_FWD_LOCK();
+  if ((sp_fwd_used + 1) * 2 > sp_fwd_cap) {
+    size_t nc = sp_fwd_cap ? sp_fwd_cap * 2 : 16, live = 0;
+    sp_fwd_ent *nt = (sp_fwd_ent *)calloc(nc, sizeof *nt);
+    if (!nt) sp_oom_die();
+    for (size_t j = 0; j < sp_fwd_cap; j++) {
+      if (!sp_fwd_tab[j].key || sp_fwd_tab[j].key == SP_FWD_DEAD) continue;
+      size_t i = sp_fwd_slot(sp_fwd_tab[j].key, nc);
+      while (nt[i].key) i = (i + 1) & (nc - 1);
+      nt[i] = sp_fwd_tab[j];
+      live++;
+    }
+    free(sp_fwd_tab);
+    sp_fwd_tab = nt; sp_fwd_cap = nc; sp_fwd_used = live;
+  }
+  size_t i = sp_fwd_slot(p, sp_fwd_cap);
+  while (sp_fwd_tab[i].key && sp_fwd_tab[i].key != p) i = (i + 1) & (sp_fwd_cap - 1);
+  if (!sp_fwd_tab[i].key) sp_fwd_used++;
+  sp_fwd_tab[i].key = p; sp_fwd_tab[i].val = pa; sp_fwd_tab[i].scan = h->scan;
+  SP_FWD_UNLOCK();
+  h->scan = sp_typed_fwd_scan;
+}
+/* (from the typed array's finalizer) */
+static void sp_typed_fwd_drop(void *p) {
+  if (!sp_typed_fwds(p)) return;
+  SP_FWD_LOCK();
+  if (sp_fwd_cap) {
+    for (size_t i = sp_fwd_slot(p, sp_fwd_cap); sp_fwd_tab[i].key; i = (i + 1) & (sp_fwd_cap - 1))
+      if (sp_fwd_tab[i].key == p) { sp_fwd_tab[i].key = SP_FWD_DEAD; sp_fwd_tab[i].val = NULL; break; }
+  }
+  SP_FWD_UNLOCK();
+}
+void sp_typed_fwd_scan(void *p) {
+  sp_fwd_ent e = sp_fwd_find(p);
+  sp_gc_mark(e.val);
+  if (e.scan) e.scan(p);   /* the typed holder's elements */
+}
 void sp_PtrArray_gc_scan(void *p) {
   sp_PtrArray *a = (sp_PtrArray *)p;
   if (!a->scan_elem) return;
@@ -2419,6 +2534,7 @@ SP_NOINLINE void sp_PtrArray_push_grow(sp_PtrArray *a) {
 
 void sp_StrArray_fin(void *p) {
   sp_StrArray *a = (sp_StrArray *)p;
+  sp_typed_fwd_drop(p);
   if (SP_ARR_BUF(a) != a->inline_data) {
     sp_gc_hdr *h = (sp_gc_hdr *)((char *)a - sizeof(sp_gc_hdr));
     sp_gc_bytes_sub(sizeof(sp_strelem) * SP_ARR_BUF_CAP(a));

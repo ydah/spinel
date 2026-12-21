@@ -123,11 +123,13 @@ typedef enum {
 
 void vo_memo_init_collect(VoMemo *m);
 void vo_memo_init_pred(VoMemo *m, int max_depth, int absorb, int capped_val, int cycle_val);
-void vo_memo_reset(VoMemo *m);
 void vo_memo_free(VoMemo *m);
 
 /* Collect/mark-all mode: returns 1 if dominated (SKIP), 0 if newly recorded (EXPLORE). */
 int vo_seen_2d(VoMemo *m, VoKey key, int depth, int levels);
+/* A key's hash and equality (the names compared as strings), for a table keyed by visits */
+unsigned vo_key_hash(VoKey k);
+int vo_key_eq(VoKey a, VoKey b);
 static inline int vo_seen(VoMemo *m, VoKey key, int depth) {
   return vo_seen_2d(m, key, depth, 0);
 }
@@ -178,7 +180,6 @@ typedef struct {
 
 int     vo_walk_run(Compiler *c, const VoConfig *cfg, int root, void *ud);
 int     vo_walk_node(VoWalk *w, int node, int depth);
-int     vo_walk_node_sub(VoWalk *w, int node, int sub, int depth);
 int     vo_walk_local(VoWalk *w, Scope *sc, const char *name, int depth);
 VoMemo *vo_walk_memo(VoWalk *w);
 

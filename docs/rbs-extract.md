@@ -74,12 +74,26 @@ spinel: main.rb:6: --rbs seed contradicted: @v is declared Integer but this assi
   Fix the signature or the assignment.
 ```
 
+A parameter's declared type binds the method's body too: the parameter
+keeps the declared C type, so a value the body assigns to it is judged as a
+return's is (a String parameter assigned an Integer or an object of the
+program is refused, naming the assignment; a typed Array assigned to an
+`Array[untyped]` parameter is converted):
+
+```
+spinel: main.rb:3: inline RBS annotation contradicted: parameter s is declared String at main.rb:1 but this assigns Integer
+```
+
 The rule is deliberately narrow. It fires only when both the seed and the
 value are concretely typed and one is a **flat scalar** (`Integer`,
 `Float`, `bool`, `Symbol`) while the other is a **heap pointer**
 (`String`, an Array, a Hash, an object, a Proc). No conversion exists
 between those and none is emitted, so the result would be a pointer read
-as an integer.
+as an integer. Within the pointer family, an Array, a Hash and a String
+are three layouts, and so is each Array kind in an instance variable: an
+`Array[Float]` stored into an `Array[untyped]` ivar is refused too, unless
+it is a new Array nothing else holds (`Array.new(2, 0.0)`, a literal, a
+builtin's answer), which the store converts as it does with no seed.
 
 Everything else is left alone on purpose:
 
@@ -211,8 +225,8 @@ the field layouts coincide by construction.
 | `NilClass`, `nil`                      | `nil`                                 |
 | `bool`                                 | `bool`                                |
 | `void` (return only)                   | `-` (no pin: unused, not typed)       |
-| `Foo`, `Foo::Bar` (nominal)            | `obj_Foo`, `obj_Foo_Bar`              |
-| `Time`, `Thread`, `Fiber`, `Random`, `File`, `IO`, a socket class, `Class` | `obj_Time`, ... (the builtin's own kind) |
+| `Foo`, `Foo::Bar` (nominal)            | `obj_Foo`, `obj_Foo::Bar`             |
+| `Time`, `Thread`, `Fiber`, `Random`, `File`, `IO`, a socket class, `Class`, `Mutex`, `Queue`, `SizedQueue`, `ConditionVariable` (also under `Thread::`) | `obj_Time`, ... (the builtin's own kind) |
 | `Range`, an exception class (`StandardError`, `Errno::ENOENT`) | `obj_Range`, ... (applies; the slot stays inferred) |
 | `IO::Buffer` (a native class)          | `obj_IO_Buffer`                       |
 | `self`, `instance` (a class's instance method or attribute) | `obj_<the class>`; in `class Object` `poly`, as `Object` is; in a top-level builtin with a kind of its own, that kind (`-> self` in `class String` is `-> String`, `string`) |
@@ -230,6 +244,7 @@ the field layouts coincide by construction.
 | `Hash[String, String]`                 | `str_str_hash`                        |
 | `Hash[String, <other>]`                | `str_poly_hash`                       |
 | `Hash[Symbol, <any>]`                  | `sym_poly_hash`                       |
+| `Hash[untyped, untyped]`               | `poly_poly_hash`                      |
 | `T?`                                   | `<T>?`  (recursive)                   |
 | `T \| nil` / `nil \| T`                | `<T>?`                                |
 | `name` of a `type name = T`            | what `T` maps to                      |
@@ -313,6 +328,23 @@ A row of the **other** kind (an `Array.new(0, 0)` row under an
 `Array[Array[Float]]` seed) is a contradiction, and is refused at compile
 time the way a contradicted flat seed is: a seed is trusted, so the emitted
 table would otherwise hand a row of one layout to a reader of the other.
+This holds for every store: `<<`/`push`, `unshift`/`prepend`, `insert` and
+`[]=`. A row the compiler cannot see is of the table's kind counts as one
+of the other kind and is refused as well: a boxed value, or an Array built
+from a row (`t[0].map { ... }`, `t[0].dup`) or taken out of the table
+(`t.pop`).
+
+A row of the table itself is of the table's own kind, so it can be moved
+within the table: read from it (`t[i]`, `first`, `last`) and put back with
+any of those stores, directly or through a local that only ever holds such
+a row. A table of rows has no typed `pop`, `shift` or `delete_at`: a table
+that uses them stays boxed and warns.
+
+```ruby
+r = @columns[i]
+@columns.insert(j, r)
+@columns[0], @columns[1] = @columns[1], @columns[0]
+```
 
 Every other nesting stays `poly_array`: there is no table of string arrays,
 symbol arrays, object arrays, or of tables.
@@ -321,7 +353,7 @@ symbol arrays, object arrays, or of tables.
 
 `obj_Foo_ptr_array` is a request, not a pin. The unboxed object array
 (`sp_PtrArray`) has emitters for only a few operations -- `[]`, `[]=`,
-`push`/`<<`, `pop`, `shift`, `delete_at`, `clear`, `delete`, `include?`,
+`push`/`<<`, `unshift`/`prepend`, `insert`, `pop`, `shift`, `delete_at`, `clear`, `delete`, `include?`,
 `index`, `count`, `length`/`size`, `empty?`, `first`/`last`, and the no-block `min`/`max`/`sort` when `Foo` has `<=>` --
 so the compiler narrows an ivar to it only when every use is one of those,
 from the class's own instance methods or through its `attr_reader` on a
@@ -342,7 +374,7 @@ so the boxed fallback is never silent.
 ### Unqualified type resolution
 
 Inside `module Foo; class Bar`, an unqualified reference like
-`def record: () -> Base` is resolved to `obj_Foo_Base` (single-level
+`def record: () -> Base` is resolved to `obj_Foo::Base` (single-level
 parent fallback). A wrong guess is a no-op because the analyzer
 silently drops seeds for unknown types -- no symbol table is required.
 Covers the common sibling-in-module pattern; full lexical lookup is
@@ -479,7 +511,7 @@ the seed file and pins the named params / returns / ivars before the
 inference fixpoint):
 
 ```
-class <QualifiedName>           # enter class scope; nested names use `_`
+class <QualifiedName>           # enter class scope; nested names use `::`
 meth <name> <ret> <ptypes>      # `-` means "leave alone"; ptypes is
 cmeth <name> <ret> <ptypes>     # comma-separated, or `-` for nullary;
                                 # a keyword's field is `name:type`
@@ -487,7 +519,24 @@ ivar <name> <type>
 src <file>:<line>               # --positions only: the .rbs line the next
                                 # seed is from (named when an inline RBS
                                 # annotation disagrees with it)
+decl file <path>                # --decls only: the .rbs file the next
+                                # decl lines are from
+decl <kind> <name>              # --decls only: a member the file declares,
+                                # whatever its type: meth / cmeth (a def,
+                                # an attr's `x` / `x=`, an alias), ivar
+                                # (`@x: T`), civar (`self.@x: T`)
 ```
+
+`spinel --rbs DIR --emit-rbs` runs the extractor with `--decls` and leaves
+every member a file in DIR declares out of the RBS it writes, so a
+hand-written `sig/hand.rbs` and `spinel app.rb --rbs sig --emit-rbs -o
+sig/generated.rbs` can sit in one directory: RBS refuses a member declared
+twice (`DuplicatedMethodDefinitionError`), and so does `--rbs` when the two
+signatures differ. An `attr_accessor` with one side declared is written as
+the other side's `attr_reader` / `attr_writer`. The file `--emit-rbs`
+writes is not counted, nor is any other file an `--emit-rbs` run wrote
+(one whose first line is `# Generated by spinel --emit-rbs`), so a run
+that reads the one an earlier run wrote writes the same members again.
 
 Lines whose first token isn't a keyword are treated as comments.
 

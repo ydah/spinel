@@ -145,10 +145,18 @@ static int fx_sock_class(const FxClass *k, const char *name, int argc, sp_RbVal 
        (Errno::ECONNREFUSED "Connection refused - connect(2) for ..."), and
        an unresolved host its SocketError */
     FX_UNLOCKED_ROOT(f = sp_sock_tcp_server(host, port), SP_GC_ROOT(f));
-  } else if (is_new && !strcmp(cn, "TCPSocket") && argc == 2) {
+  } else if (is_new && !strcmp(cn, "TCPSocket") &&
+             (argc == 2 || (argc == 3 && fx_is_kwhash(argv[2])))) {
     const char *host = sp_poly_arg_str_chk(argv[0]);
     sp_int port = sp_poly_arg_int_chk(argv[1]);
-    FX_UNLOCKED_ROOT(f = sp_sock_tcp_client(host, port), SP_GC_ROOT(f));
+    if (argc == 3) {
+      sp_PolyPolyHash *h = sp_poly_as_poly_poly_hash(argv[2]);
+      sp_RbVal tv = sp_PolyPolyHash_get(h, sp_box_sym(sp_sym_intern("connect_timeout")));
+      sp_float secs = tv.tag == SP_TAG_NIL ? -SP_FLT(1.0) : sp_io_wait_interval(tv);
+      FX_UNLOCKED_ROOT(f = sp_sock_tcp_connect_timeout(host, port, secs), SP_GC_ROOT(f));
+    } else {
+      FX_UNLOCKED_ROOT(f = sp_sock_tcp_client(host, port), SP_GC_ROOT(f));
+    }
   } else if (is_new && !strcmp(cn, "UNIXServer") && argc == 1) {
     f = sp_sock_unix_server(sp_poly_arg_str_chk(argv[0]));
   } else if (is_new && !strcmp(cn, "UNIXSocket") && argc == 1) {
@@ -184,10 +192,11 @@ static int fx_sock_class(const FxClass *k, const char *name, int argc, sp_RbVal 
 /* The methods of a socket handle, from fx_io_core. */
 static int fx_sock_core(sp_File *f, const char *name, int argc, sp_RbVal *argv, sp_RbVal *out) {
   int kw = argc > 0 && fx_is_kwargs(argv[argc - 1]);
+  /* (a Socket's accept answers [Socket, Addrinfo]: sp_sock_accept_answer) */
   if (FX_IS("accept") && argc == 0) {
     sp_File *c;
     FX_UNLOCKED_ROOT(c = sp_sock_accept(f), SP_GC_ROOT(c));
-    *out = sp_box_obj(c, SP_BUILTIN_IO);
+    *out = sp_sock_accept_answer(f, c);
     return 1;
   }
   /* accept_nonblock(exception: false) answers :wait_readable when no
@@ -195,7 +204,7 @@ static int fx_sock_core(sp_File *f, const char *name, int argc, sp_RbVal *argv, 
   if (FX_IS("accept_nonblock") && argc == kw) {
     int exc = kw ? fx_kw_exception(argv[0]) : 1;
     sp_File *c = sp_sock_accept_nb(f, exc);
-    *out = c ? sp_box_obj(c, SP_BUILTIN_IO) : sp_box_sym(sp_sym_intern("wait_readable"));
+    *out = c ? sp_sock_accept_answer(f, c) : sp_box_sym(sp_sym_intern("wait_readable"));
     return 1;
   }
   if ((FX_IS("addr") || FX_IS("peeraddr")) && argc <= 1 && !kw) {

@@ -48,10 +48,8 @@ int emit_op_hash_pattern(Compiler *c, const BopCtx *x, Buf *b) {
   const int *argv = call_args(c->nt, x->id, &argc);
   int th = ++g_tmp, tv = ++g_tmp, tn = ++g_tmp, tc2 = ++g_tmp, ti = ++g_tmp, tp = ++g_tmp;
   buf_puts(b, "({ "); th = hold_operand(c, recv, TY_POLY, 1, th, 1, " ", b);
-  buf_printf(b, "sp_RbVal _t%d = ", tv);
-  emit_boxed(c, argv[0], b);
-  buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_int _t%d = sp_poly_length(_t%d); sp_int _t%d = 0;",
-             tv, tn, th, tc2);
+  emit_root_boxed_node(c, argv[0], tv, " ", b);
+  buf_printf(b, "sp_int _t%d = sp_poly_length(_t%d); sp_int _t%d = 0;", tn, th, tc2);
   /* a CLASS pattern is a kind-of test, not equality: `h.any?(Array)`
      compared each pair to the class value and answered false (#3565).
      #count is the exception: it counts elements EQUAL to its argument
@@ -97,32 +95,11 @@ int emit_op_hash_pattern_all(Compiler *c, const BopCtx *x, Buf *b) {
   return 1;
 }
 
-/* The dproc that default_proc= installs on a hash of variant hrt, named
-   _sp_hash_dproc_set_<variant>: it calls the Proc held in dproc_self with
-   the hash and the boxed key. There is one per variant, so
-   Hash#default_proc matches a Proc given to default_proc= by the dproc
-   pointer and returns that Proc. */
-void ensure_hash_dproc_set_tramp(TyKind hrt) {
-  const char *hn = ty_hash_cname(hrt);
-  char key[96];
-  snprintf(key, sizeof key, " _sp_hash_dproc_set_%s(", hn);
-  if (g_procs.p && strstr(g_procs.p, key)) return;
-  TyKind kt = ty_hash_key(hrt);
-  const char *keyct = kt == TY_SYMBOL ? "sp_sym" : kt == TY_STRING ? "const char *" : "sp_RbVal";
-  const char *kbox = kt == TY_SYMBOL ? "sp_box_sym(_key)"
-                   : kt == TY_STRING ? "sp_box_str_new(_key)" : "_key";
-  buf_printf(&g_proc_protos,
-    "static sp_RbVal _sp_hash_dproc_set_%s(sp_%sHash *_self_h, %s _key, void *_dproc_self);\n",
-    hn, hn, keyct);
-  buf_printf(&g_procs,
-    "static sp_RbVal _sp_hash_dproc_set_%s(sp_%sHash *_self_h, %s _key, void *_dproc_self) {\n"
-    "  SP_GC_ROOT(_self_h);\n"
-    "  SP_GC_ROOT(_dproc_self);\n"
-    "  sp_RbVal _boxed_key = %s;\n"
-    "  SP_GC_ROOT_RBVAL(_boxed_key);\n"
-    "  return sp_penum_call2((sp_Proc *)_dproc_self,"
-    " sp_box_nullable_obj((void *)_self_h, %s), _boxed_key);\n}\n",
-    hn, hn, keyct, kbox, hash_box_cls(hrt));
+/* Shared with the setter so a copied Proc is returned as given. */
+const char *hash_proc_callback(TyKind rt) {
+  if (rt == TY_SYM_POLY_HASH) return "sp_dyn_sym_hash_dproc";
+  if (rt == TY_STR_POLY_HASH) return "sp_dyn_str_hash_dproc";
+  return "sp_dyn_hash_dproc";
 }
 
 typedef enum {
@@ -130,7 +107,6 @@ typedef enum {
   HVM_DEFAULT,
   HVM_DEFAULT_SET,
   HVM_DEFAULT_PROC,
-  HVM_DEFAULT_PROC_SET,
   HVM_VALUES_AT,
   HVM_AREF,
 } HashValMethod;
@@ -145,7 +121,6 @@ static HashValMethod hash_val_method(const char *m) {
     { "default",       HVM_DEFAULT },
     { "default=",      HVM_DEFAULT_SET },
     { "default_proc",  HVM_DEFAULT_PROC },
-    { "default_proc=", HVM_DEFAULT_PROC_SET },
     { "values_at",     HVM_VALUES_AT },
     { "[]",            HVM_AREF },
   };
@@ -153,19 +128,6 @@ static HashValMethod hash_val_method(const char *m) {
   for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++)
     if (sp_streq(rows[i].m, m)) return rows[i].kind;
   return HVM_NONE;
-}
-
-/* Does the program call default_proc= anywhere? Only then can a hash's
-   dproc be _sp_hash_dproc_set_<variant>. */
-static int prog_calls_default_proc_set(Compiler *c) {
-  static const Compiler *memo_c; static int memo;
-  if (memo_c == c) return memo;
-  memo_c = c; memo = 0;
-  NT_FOREACH_KIND(c->nt, NK_CallNode, id) {
-    const char *nm = nt_str(c->nt, id, "name");
-    if (hash_val_method(nm) == HVM_DEFAULT_PROC_SET) { memo = 1; break; }
-  }
-  return memo;
 }
 
 /* Hash#default_proc: wrap the stored Hash.new{} dproc (a raw C fn +
@@ -198,20 +160,13 @@ int emit_op_hash_default_proc(Compiler *c, const BopCtx *x, Buf *b) {
   }
   char key[64];
   snprintf(key, sizeof key, " _hdp_tramp_%s(", hnn);
-  if (!g_procs.p || !strstr(g_procs.p, key)) {
-    int set = prog_calls_default_proc_set(c);
-    char set_check[128] = "";
-    if (set) {
-      ensure_hash_dproc_set_tramp(rt);
-      snprintf(set_check, sizeof set_check,
-               "  if (h->dproc == _sp_hash_dproc_set_%s) return (sp_Proc *)h->dproc_self;\n", hnn);
-    }
-    if (!g_needs_proc_poly_argslot) {
-      g_needs_proc_poly_argslot = 1;
-      buf_puts(&g_proc_protos, "extern SP_TLS sp_RbVal _sp_proc_poly_args[SP_PROC_ARG_SLOTS];\n");
+  if (!g_pbuf.procs.p || !strstr(g_pbuf.procs.p, key)) {
+    if (!g_cgp.needs_proc_poly_argslot) {
+      g_cgp.needs_proc_poly_argslot = 1;
+      buf_puts(&g_pbuf.proc_protos, "extern SP_TLS sp_RbVal _sp_proc_poly_args[SP_PROC_ARG_SLOTS];\n");
     }
     const char *kexpr = hdp_v == 0 ? "(sp_sym)sp_poly_to_i(_sp_proc_poly_args[1])" : "_sp_proc_poly_args[1]";
-    buf_printf(&g_procs,
+    buf_printf(&g_pbuf.procs,
       "static sp_int _hdp_tramp_%s(void *cap, sp_int argc, sp_int *args) {\n"
       "  sp_%sHash *src = (sp_%sHash *)cap; (void)args;\n"
       "  sp_%sHash *h = (argc >= 1 && _sp_proc_poly_args[0].tag == SP_TAG_OBJ)"
@@ -224,12 +179,12 @@ int emit_op_hash_default_proc(Compiler *c, const BopCtx *x, Buf *b) {
          change a Proc already returned */
       "static sp_Proc *_hdp_%s(sp_%sHash *h) {\n"
       "  if (!h || !h->dproc) return NULL;\n"
-      "%s"
+      "  if (h->dproc == %s) return (sp_Proc *)h->dproc_self;\n"
       "  SP_GC_ROOT(h);\n"
       "  sp_%sHash *snap = sp_%sHash_new(); SP_GC_ROOT(snap);\n"
       "  snap->dproc = h->dproc; snap->dproc_self = h->dproc_self;\n"
       "  return sp_proc_new_meta((void *)_hdp_tramp_%s, snap, sp_bm_cap_scan, 2, FALSE, 0, NULL, NULL);\n}\n",
-      hnn, hnn, hnn, hnn, hnn, kexpr, hnn, hnn, set_check, hnn, hnn, hnn);
+      hnn, hnn, hnn, hnn, hnn, kexpr, hnn, hnn, hash_proc_callback(rt), hnn, hnn, hnn);
   }
   buf_printf(b, "_hdp_%s(", hnn);
   emit_expr(c, recv, b);
@@ -259,33 +214,33 @@ int emit_op_hash_to_proc(Compiler *c, const BopCtx *x, Buf *b) {
   const char *foreign_key = (kt == TY_SYMBOL) ? "_k.tag != SP_TAG_SYM"
                           : (kt == TY_STRING) ? "!sp_rbval_is_string(_k)"
                           : (kt == TY_INT) ? "_k.tag != SP_TAG_INT" : NULL;
-  g_needs_proc_poly_argslot = 1;
-  buf_printf(&g_proc_protos, "static sp_int _hashproc_%s(void *cap, sp_int argc, sp_int *args);\n", pn);
-  buf_printf(&g_procs, "static sp_int _hashproc_%s(void *cap, sp_int argc, sp_int *args) {\n", pn);
+  g_cgp.needs_proc_poly_argslot = 1;
+  buf_printf(&g_pbuf.proc_protos, "static sp_int _hashproc_%s(void *cap, sp_int argc, sp_int *args);\n", pn);
+  buf_printf(&g_pbuf.procs, "static sp_int _hashproc_%s(void *cap, sp_int argc, sp_int *args) {\n", pn);
   /* the hash proc is a lambda: exactly one key, as CRuby's raises --
      the old `argc < 1 -> return 0` left the return slot holding the
      previous call's value */
-  buf_printf(&g_procs, "  if (argc != 1) sp_raise_cls(\"ArgumentError\","
+  buf_printf(&g_pbuf.procs, "  if (argc != 1) sp_raise_cls(\"ArgumentError\","
              " sp_sprintf(\"wrong number of arguments (given %%lld, expected 1)\", (long long)argc));\n");
-  buf_printf(&g_procs, "  sp_%sHash *_h = (sp_%sHash *)cap; (void)args;\n", hn, hn);
-  buf_puts(&g_procs, "  sp_RbVal _k = _sp_proc_poly_args[0];\n");
+  buf_printf(&g_pbuf.procs, "  sp_%sHash *_h = (sp_%sHash *)cap; (void)args;\n", hn, hn);
+  buf_puts(&g_pbuf.procs, "  sp_RbVal _k = _sp_proc_poly_args[0];\n");
   if (foreign_key) {
-    buf_printf(&g_procs, "  if (%s) { _sp_proc_poly_ret = sp_poly_hash_foreign_miss(", foreign_key);
-    emit_boxed_text(c, rt, "_h", &g_procs);
-    buf_puts(&g_procs, ", _k); return 0; }\n");
+    buf_printf(&g_pbuf.procs, "  if (%s) { _sp_proc_poly_ret = sp_poly_hash_foreign_miss(", foreign_key);
+    emit_boxed_text(c, rt, "_h", &g_pbuf.procs);
+    buf_puts(&g_pbuf.procs, ", _k); return 0; }\n");
   }
   /* Universal return ABI: publish the boxed value into _sp_proc_poly_ret
      for every value type; the .call site reads the slot back. */
-  buf_puts(&g_procs, "  _sp_proc_poly_ret = ");
+  buf_puts(&g_pbuf.procs, "  _sp_proc_poly_ret = ");
   { char _ge[256];
     /* an Integer-valued hash answers a miss as its default or nil (oget) */
-    if (vt == TY_INT) buf_printf(&g_procs, "sp_box_oint(sp_%sHash_oget(_h, %s))", hn, keyexpr);
+    if (vt == TY_INT) buf_printf(&g_pbuf.procs, "sp_box_oint(sp_%sHash_oget(_h, %s))", hn, keyexpr);
     else {
       /* (a String value boxed as the Hash holds it, the handle's own box) */
       snprintf(_ge, sizeof _ge, "sp_%sHash_get%s(_h, %s)", hn, typed_elem_store_sfx(rt), keyexpr);
-      emit_held_boxed_text(c, typed_elem_held(rt), _ge, &g_procs);
+      emit_held_boxed_text(c, typed_elem_held(rt), _ge, &g_pbuf.procs);
     } }
-  buf_puts(&g_procs, ";\n  return 0;\n}\n");
+  buf_puts(&g_pbuf.procs, ";\n  return 0;\n}\n");
   buf_printf(b, "sp_proc_new_meta((void *)_hashproc_%s, (void *)(", pn);
   emit_expr(c, recv, b);
   /* CRuby's Hash#to_proc is a lambda: lambda? answers true and a
@@ -302,6 +257,10 @@ int emit_op_hash_aref(Compiler *c, const BopCtx *x, Buf *b) {
   const char *hn = ty_hash_cname(rt);
   int argc;
   const int *argv = call_args(c->nt, x->id, &argc);
+  /* A single-key dig normally shares the getter. A block pass still
+     runs after the key, as it does for longer paths. */
+  if (sp_streq(x->name, "dig") && nt_kind(c->nt, nt_ref(c->nt, x->id, "block")) == NK_BlockArgumentNode)
+    return emit_op_hash_dig(c, x, b);
   Repr arg_ktr = repr_of(c, argv[0]);
   TyKind arg_kt = arg_ktr.as_ty;
   TyKind hash_kt = ty_hash_key(rt);
@@ -311,9 +270,12 @@ int emit_op_hash_aref(Compiler *c, const BopCtx *x, Buf *b) {
      coerced to its name; that was an older Hash.new{} model (#4531). */
   if (!ty_is_untyped(hash_kt) &&
       arg_ktr.kind != RK_BOXED && arg_kt != TY_UNKNOWN && arg_kt != hash_kt &&
+      !(hash_kt == TY_STRING && ty_is_object(arg_kt) && comp_ary_is_str(c, ty_object_class(arg_kt))) &&
       !hash_bigint_key(c, argv[0], hash_kt) &&
       !hash_nil_key_stored(c, argv[0], hash_kt)) {
     TyKind vt = ty_hash_val(rt);
+    /* A foreign key misses, but a Ruby default proc still gets the key. */
+    if (vt == TY_POLY) return emit_op_hash_default(c, x, b);
     int t = ++g_tmp;
     /* (a String value is the default as the Hash holds it, the handle) */
     int rd = typed_elem_read_open(rt, x->id, b);
@@ -512,7 +474,7 @@ int emit_op_hash_fetch(Compiler *c, const BopCtx *x, Buf *b) {
   if (repr_of(c, argv[0]).kind == RK_BOXED && kt != TY_POLY && (kt == TY_STRING || kt == TY_SYMBOL)) {
     tb = ++g_tmp;
     buf_printf(b, "; sp_RbVal _t%d = ", tb); emit_boxed(c, argv[0], b);
-    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); %s _t%d = ({ sp_RbVal _hk = _t%d; ", tb, c_type_name(kt), tk, tb);
+    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); %s _t%d = ({ sp_RbVal _hk = _t%d; ", tb, c_bytes_type_name(kt), tk, tb);
     if (kt == TY_STRING) buf_puts(b, "sp_rbval_string_bytes(_hk); })");
     else buf_puts(b, "_hk.tag == SP_TAG_SYM ? (sp_sym)_hk.v.i : (sp_sym)-1; })");
   }
@@ -531,11 +493,14 @@ int emit_op_hash_fetch(Compiler *c, const BopCtx *x, Buf *b) {
     buf_printf(b, "; %s _t%d = ", hash_key_ctype(c, argv[0], kt), tk); emit_hash_key_o(c, argv[0], kt, b);
   }
   const char *ks = hash_okey_sfx(c, argv[0], kt);
-  if (vo && ks[0])
-    buf_printf(b, "; sp_%sHash_has_key_okey(_t%d, _t%d) ? sp_%sHash_vget(_t%d, _t%d.v) : (", hn, th, tk, hn, th, tk);
-  else
-    buf_printf(b, "; sp_%sHash_has_key%s(_t%d, _t%d) ? sp_%sHash_%s%s%s(_t%d, _t%d) : (",
-               hn, ks, th, tk, hn, vo ? "vget" : "get", vo ? "" : ks, typed_elem_store_sfx(rt), th, tk);
+  /* one probe: try_get answers FALSE on a miss, where has_key + get probed
+     twice (and hashed a String key twice) */
+  int tv = ++g_tmp;
+  const char *tryop = vo ? "try_vget" : "try_get";
+  const char *trysfx = vt == TY_STRING ? (ks[0] ? "_okey_e" : typed_elem_store_sfx(rt)) : ks;
+  const char *outty = vo ? "sp_oint" : vt == TY_INT ? "sp_int" : vt == TY_POLY ? "sp_RbVal" : "sp_String *";
+  buf_printf(b, "; %s _t%d = %s; sp_%sHash_%s%s(_t%d, _t%d, &_t%d) ? _t%d : (",
+             outty, tv, miss_v, hn, tryop, trysfx, th, tk, tv, tv);
   buf_puts(b, "sp_exc_stage_recv(");
   emit_boxed_text(c, rt, htmp, b);
   buf_puts(b, "), "); emit_key_not_found_open(c, x->id, b);
@@ -550,7 +515,11 @@ int emit_op_hash_fetch(Compiler *c, const BopCtx *x, Buf *b) {
 /* Hash#to_s: the inspect text, or "" for a receiver that may be nil */
 int emit_op_hash_to_s(Compiler *c, const BopCtx *x, Buf *b) {
   char fn[64]; snprintf(fn, sizeof fn, "sp_%sHash_inspect", ty_hash_cname(x->rt));
+  /* (a call asked for as a String handle, as the argument of a method that takes one: the text goes in as its bytes) */
+  int hdl = x->id >= 0 && native_handle_wanted(c, x->id);
+  if (hdl) buf_puts(b, "sp_strface_h_bytes(");
   emit_null_guarded_call(c, x->recv, x->rt, fn, "sp_str_empty", b);
+  if (hdl) buf_puts(b, ")");
   return 1;
 }
 
@@ -575,15 +544,21 @@ static void emit_hash_recv_named(Compiler *c, const BopCtx *x, Buf *b) {
 static int hash_typed_val_may_nil(Compiler *c, int recv, TyKind rt) {
   return typed_elem_is_handle(rt) || hash_int_vals_nil(c, recv, rt);
 }
-/* The loop body copying each pair of such a Hash _t<th> (kind rt) whose
-   value is not nil into _t<tf>, at the walk's index _t<ti> */
-static void emit_hash_compact_pair(Compiler *c, int recv, TyKind rt, int th, int tf, int ti, Buf *b) {
+/* Read the stored nil bit or handle, without consulting the Hash default. */
+static void emit_hash_compact_present(Compiler *c, int recv, TyKind rt, int th, int tk, Buf *b) {
   const char *hn = ty_hash_cname(rt);
-  int vn = hash_int_vals_nil(c, recv, rt), tk = ++g_tmp;
-  buf_printf(b, " %s _t%d = _t%d->order[_t%d]; if (", c_type_name(ty_hash_key(rt)), tk, th, ti);
-  if (vn) buf_printf(b, "!sp_%sHash_vget(_t%d, _t%d).nil", hn, th, tk);
+  if (ty_hash_val(rt) == TY_POLY)
+    buf_printf(b, "!sp_poly_nil_p(sp_%sHash_get(_t%d, _t%d))", hn, th, tk);
+  else if (hash_int_vals_nil(c, recv, rt))
+    buf_printf(b, "!sp_%sHash_vget(_t%d, _t%d).nil", hn, th, tk);
   else buf_printf(b, "sp_%sHash_get%s(_t%d, _t%d)", hn, typed_elem_store_sfx(rt), th, tk);
-  buf_puts(b, ") "); emit_hash_entry_copy(rt, vn, tf, th, tk, b); buf_puts(b, " }");
+}
+
+static void emit_hash_compact_pair(Compiler *c, int recv, TyKind rt, int th, int tf, int ti, Buf *b) {
+  int tk = ++g_tmp;
+  buf_printf(b, " %s _t%d = _t%d->order[_t%d]; if (", c_bytes_type_name(ty_hash_key(rt)), tk, th, ti);
+  emit_hash_compact_present(c, recv, rt, th, tk, b);
+  buf_puts(b, ") "); emit_hash_entry_copy(rt, hash_int_vals_nil(c, recv, rt), tf, th, tk, b); buf_puts(b, " }");
 }
 /* compact!: drop nil-valued pairs in place; self when changed, nil when a
    no-op. A typed Hash whose values cannot be nil is the no-op, after the
@@ -593,34 +568,26 @@ int emit_op_hash_compact_bang(Compiler *c, const BopCtx *x, Buf *b) {
   TyKind rt = x->rt;
   const char *hnc = ty_hash_cname(rt);
   if (!hnc) return 0;
-  int th = ++g_tmp, tf = ++g_tmp, ti = ++g_tmp, tv = ++g_tmp, tc2 = ++g_tmp;
+  if (rt == TY_POLY_POLY_HASH) {
+    buf_puts(b, "sp_PolyPolyHash_compact_bang(");
+    emit_hash_recv_named(c, x, b);
+    buf_puts(b, ")");
+    return 1;
+  }
+  int th = ++g_tmp;
   buf_printf(b, "({ sp_%sHash *_t%d = ", hnc, th); emit_hash_recv_named(c, x, b);
   buf_printf(b, "; SP_GC_ROOT(_t%d); if (_t%d && sp_gc_is_frozen(_t%d)) sp_raise_frozen_hash_at(_t%d, %s);",
              th, th, th, th, hash_box_cls(rt));
-  int poly = ty_hash_val(rt) == TY_POLY;
-  if (!poly && !hash_typed_val_may_nil(c, recv, rt)) { buf_puts(b, " sp_box_nil(); })"); return 1; }
-  /* PolyPoly's order[] holds slot indexes, not keys; the other variants
-     store the key itself in order[] (#2430) */
-  int ppk = rt == TY_POLY_POLY_HASH;
-  buf_printf(b, " sp_%sHash *_t%d = sp_%sHash_new(); SP_GC_ROOT(_t%d);"
-                " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) {",
-             hnc, tf, hnc, tf, ti, ti, th, ti);
-  if (!poly) emit_hash_compact_pair(c, recv, rt, th, tf, ti, b);
-  else if (ppk)
-    buf_printf(b, " sp_RbVal _k9 = _t%d->keys[_t%d->order[_t%d]];"
-                  " sp_RbVal _t%d = sp_%sHash_get(_t%d, _k9);"
-                  " if (!sp_poly_nil_p(_t%d)) sp_%sHash_set(_t%d, _k9, _t%d); }",
-               th, th, ti, tv, hnc, th, tv, hnc, tf, tv);
-  else
-    buf_printf(b, " sp_RbVal _t%d = sp_%sHash_get(_t%d, _t%d->order[_t%d]);"
-                  " if (!sp_poly_nil_p(_t%d)) sp_%sHash_set(_t%d, _t%d->order[_t%d], _t%d); }",
-               tv, hnc, th, th, ti, tv, hnc, tf, th, ti, tv);
-  buf_printf(b, " int _t%d = _t%d->len != _t%d->len;"
-                " if (_t%d) sp_%sHash_replace(_t%d, _t%d);"
-                " _t%d ? sp_box_obj(_t%d, %s) : sp_box_nil(); })",
-             tc2, tf, th,
-             tc2, hnc, th, tf,
-             tc2, th, hash_box_cls(rt));
+  if (ty_hash_val(rt) != TY_POLY && !hash_typed_val_may_nil(c, recv, rt)) { buf_puts(b, " sp_box_nil(); })"); return 1; }
+  /* Replacing the whole table would insert keys while an iterator may be
+     suspended. Walk backward so deleting an entry preserves the next index. */
+  int before = ++g_tmp, ti = ++g_tmp, tk = ++g_tmp;
+  buf_printf(b, " sp_int _t%d = SP_HLEN(_t%d); for (sp_int _t%d = _t%d; _t%d > 0; _t%d--) {",
+             before, th, ti, before, ti, ti);
+  buf_printf(b, " %s _t%d = _t%d->order[_t%d-1]; if (!(", c_bytes_type_name(ty_hash_key(rt)), tk, th, ti);
+  emit_hash_compact_present(c, recv, rt, th, tk, b);
+  buf_printf(b, ")) sp_%sHash_delete(_t%d, _t%d); } _t%d == _t%d->len ? sp_box_nil() : sp_box_obj(_t%d, %s); })",
+             hnc, th, tk, before, th, th, hash_box_cls(rt));
   return 1;
 }
 
@@ -639,7 +606,7 @@ int emit_op_hash_rehash(Compiler *c, const BopCtx *x, Buf *b) {
   }
   int t = ++g_tmp;
   buf_printf(b, "({ %s _t%d = ", c_type_name(rt), t); emit_expr(c, recv, b);
-  buf_printf(b, "; if (sp_gc_is_frozen(_t%d)) sp_raise_frozen_hash_at(_t%d, %s); _t%d; })", t, t, hash_box_cls(rt), t);
+  buf_printf(b, "; if (sp_gc_is_frozen(_t%d)) sp_raise_frozen_hash_at(_t%d, %s); sp_hash_iter_check_change(_t%d, \"rehash during iteration\"); _t%d; })", t, t, hash_box_cls(rt), t, t);
   return 1;
 }
 
@@ -656,9 +623,12 @@ int emit_op_hash_replace(Compiler *c, const BopCtx *x, Buf *b) {
   int recv = x->recv;
   TyKind rt = x->rt;
   const char *hn = ty_hash_cname(rt);
-  int keep_default = nt_str(c->nt, x->id, "bang_splice") != NULL;
+  const char *transform = nt_str(c->nt, x->id, "bang_splice");
+  int keep_default = transform != NULL;
   int argc;
   const int *argv = call_args(c->nt, x->id, &argc);
+  int keys = keep_default && sp_streq(transform, "transform_keys");
+  const char *op = keep_default ? "sp_poly_hash_transform_splice" : "sp_poly_hash_replace";
   /* an empty `{}` has no variant of its own: it is read as the receiver's */
   Buf eb; memset(&eb, 0, sizeof eb);
   /* an object answering #to_hash converts through it, at the call's turn
@@ -683,7 +653,14 @@ int emit_op_hash_replace(Compiler *c, const BopCtx *x, Buf *b) {
     buf_printf(b, " SP_GC_ROOT(_t%d); %s _t%d = ", trp, c_type_name(rt), to);
     if (empty) buf_puts(b, eb.p); else if (cvk != TY_UNKNOWN) buf_puts(b, cv.p ? cv.p : "NULL"); else emit_expr(c, argv[0], b);
     free(eb.p); free(cv.p);
-    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_%sHash_replace(_t%d, _t%d);", to, hn, trp, to);
+    buf_printf(b, "; SP_GC_ROOT(_t%d);", to);
+    if (keep_default) {
+      buf_printf(b, " if (sp_hash_iter_active(_t%d))"
+                    " sp_poly_hash_transform_splice(sp_box_obj(_t%d, %s), sp_box_obj(_t%d, %s), %d); else ",
+                 trp, trp, hash_box_cls(rt), to, hash_box_cls(rt), keys);
+    }
+    else buf_printf(b, " sp_hash_iter_check_replace(_t%d, _t%d);", trp, to);
+    buf_printf(b, " sp_%sHash_replace(_t%d, _t%d);", hn, trp, to);
     if (!keep_default) {
       buf_printf(b, " if (_t%d && _t%d) { sp_gc_wb((void *)_t%d); _t%d->default_v = _t%d->default_v;",
                  trp, to, trp, trp, to);
@@ -701,12 +678,12 @@ int emit_op_hash_replace(Compiler *c, const BopCtx *x, Buf *b) {
   TyKind ot = repr_as_ty(c, argv[0]);
   if (rt == TY_POLY_POLY_HASH && (cvk != TY_UNKNOWN || dyn || ty_is_hash(ot) || ot == TY_POLY)) {
     int th = ++g_tmp;
-    buf_printf(b, "({ sp_PolyPolyHash *_t%d = ", th); emit_expr(c, recv, b);
-    buf_printf(b, "; SP_GC_ROOT(_t%d); (void)sp_poly_hash_replace(sp_box_obj(_t%d, SP_BUILTIN_POLY_POLY_HASH), ", th, th);
+    buf_puts(b, "({ "); emit_root_ptr_node(c, "sp_PolyPolyHash", recv, th, " ", b);
+    buf_printf(b, "(void)%s(sp_box_obj(_t%d, SP_BUILTIN_POLY_POLY_HASH), ", op, th);
     if (cvk != TY_UNKNOWN) emit_boxed_text(c, cvk, cv.p ? cv.p : "NULL", b);
     else if (dyn) { buf_puts(b, "sp_kw_splat_conv("); emit_boxed(c, argv[0], b); buf_puts(b, ", 0)"); }
     else emit_boxed(c, argv[0], b);
-    buf_printf(b, ", %d); _t%d; })", keep_default, th);
+    buf_printf(b, ", %d); _t%d; })", keys, th);
     free(cv.p);
     return 1;
   }
@@ -718,9 +695,9 @@ int emit_op_hash_replace(Compiler *c, const BopCtx *x, Buf *b) {
       repr_as_ty(c, x->id) == rt) {
     int th = ++g_tmp;
     buf_printf(b, "({ %s _t%d = ", c_type_name(rt), th); emit_expr(c, recv, b);
-    buf_printf(b, "; SP_GC_ROOT(_t%d); (void)sp_poly_hash_replace(sp_box_obj(_t%d, %s), ", th, th, hash_box_cls(rt));
+    buf_printf(b, "; SP_GC_ROOT(_t%d); (void)%s(sp_box_obj(_t%d, %s), ", th, op, th, hash_box_cls(rt));
     emit_boxed(c, argv[0], b);
-    buf_printf(b, ", %d); _t%d; })", keep_default, th);
+    buf_printf(b, ", %d); _t%d; })", keys, th);
     free(cv.p);
     return 1;
   }
@@ -807,7 +784,7 @@ int emit_op_hash_set_default(Compiler *c, const BopCtx *x, Buf *b) {
     else {
       buf_printf(b, " if (_t%d) { _t%d->default_nil = 0; _t%d->default_v = ", t, t, t);
       if (held && at == TY_POLY) buf_printf(b, "sp_poly_hval_i(%s)", av);
-      else if (str_default) emit_coerce_text_h(c, argv[0], TY_STRING, 1, TY_INT, 0, CO_HOLD, av, "a Hash default", b);
+      else if (str_default) emit_text_conversion(c, argv[0], repr_rendered(c, TY_STRING, 1), repr_rendered(c, TY_INT, 0), CO_HOLD, av, "a Hash default", b);
       else if (held) emit_coerce_text(c, argv[0], at, TY_INT, CO_HOLD, av, "a Hash default", b);
       else emit_coerce(c, argv[0], TY_INT, CO_HOLD, "a Hash default", b);
       buf_puts(b, "; }");
@@ -816,14 +793,11 @@ int emit_op_hash_set_default(Compiler *c, const BopCtx *x, Buf *b) {
   else if (rt == TY_STR_STR_HASH || rt == TY_INT_STR_HASH) {
     buf_printf(b, is_nil ? " if (_t%d) _t%d->default_v = " : " if (_t%d) { _t%d->default_v = ", t, t);
     /* (one representation: the values' slot holds the element, the handle) */
-    int one_h = !is_nil;
-    if (one_h) buf_puts(b, "SP_STR_HDL(");
     if (is_nil) buf_puts(b, "NULL");
     else if (str_default) buf_puts(b, av);
-    else if (held && at == TY_POLY) buf_printf(b, "sp_poly_hval_s(%s)", av);
-    else if (held) emit_coerce_text(c, argv[0], at, TY_STRING, CO_HOLD, av, "a Hash default", b);
-    else emit_coerce(c, argv[0], TY_STRING, CO_HOLD, "a Hash default", b);
-    if (one_h) buf_puts(b, ")");
+    else if (held && at == TY_POLY) buf_printf(b, "sp_poly_hval_e(%s)", av);
+    else if (held) { buf_puts(b, "sp_strface_h_bytes("); emit_coerce_text(c, argv[0], at, TY_STRING, CO_HOLD, av, "a Hash default", b); buf_puts(b, ")"); }
+    else { buf_puts(b, "sp_strface_h_bytes("); emit_coerce(c, argv[0], TY_STRING, CO_HOLD, "a Hash default", b); buf_puts(b, ")"); }
     if (is_nil) buf_puts(b, ";");
     else buf_printf(b, "; sp_gc_wb((void *)_t%d); }", t);
   }
@@ -833,34 +807,6 @@ int emit_op_hash_set_default(Compiler *c, const BopCtx *x, Buf *b) {
   else if (ohold && !repr_opt_producer(c, x->id)) buf_printf(b, "%s(%s)", at == TY_FLOAT ? "sp_ofloat_arg" : "sp_oint_arg", av);
   else if (held || is_nil) buf_puts(b, av); else emit_expr(c, argv[0], b);
   buf_puts(b, "; })"); return 1;
-}
-
-/* merge!/update with several hash arguments: fold each one in, in
-   order (#2431). Blockless, same-variant arguments only; a PolyPoly
-   receiver, which folds any variant in, is left to the arms after the
-   lookup. */
-int emit_op_hash_merge_bang_many(Compiler *c, const BopCtx *x, Buf *b) {
-  int recv = x->recv;
-  TyKind rt = x->rt;
-  int argc;
-  const int *argv = call_args(c->nt, x->id, &argc);
-  if (rt == TY_POLY_POLY_HASH) return 0;
-  TyKind kt = ty_hash_key(rt);
-  for (int ai = 0; ai < argc; ai++)
-    if (!repr_hash_is(repr_of(c, argv[ai]), ty_hash_key(rt), ty_hash_val(rt))) return 0;
-  int tr = ++g_tmp;
-  buf_printf(b, "({ %s _t%d = ", c_type_name(rt), tr); emit_expr(c, recv, b); buf_puts(b, ";");
-  buf_printf(b, " if (sp_gc_is_frozen(_t%d)) sp_raise_frozen_hash_at(_t%d, %s);", tr, tr, hash_box_cls(rt));   /* (#3001) */
-  for (int ai = 0; ai < argc; ai++) {
-    int to = ++g_tmp, ti = ++g_tmp, tk = ++g_tmp;
-    buf_printf(b, " %s _t%d = ", c_type_name(rt), to); emit_expr(c, argv[ai], b); buf_puts(b, ";");
-    buf_printf(b, " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) {", ti, ti, to, ti);
-    buf_printf(b, " %s _t%d = _t%d->order[_t%d];", c_type_name(kt), tk, to, ti);
-    int mvn = ty_hash_val(rt) == TY_INT && hash_vals_nullable(c, recv);   /* with its nil (D3b-ii) */
-    buf_puts(b, " "); emit_hash_entry_copy(rt, mvn, tr, to, tk, b); buf_puts(b, " }");
-  }
-  buf_printf(b, " _t%d; })", tr);
-  return 1;
 }
 
 /* Hash#shift: remove and return the first-inserted [key, value] pair, or
@@ -877,19 +823,19 @@ int emit_op_hash_shift(Compiler *c, const BopCtx *x, Buf *b) {
   buf_printf(b, " if (_t%d && _t%d->len > 0) {", th, th);
   /* bind the first key (raw), used for both the pair and the delete */
   if (rt == TY_POLY_POLY_HASH)
-    buf_printf(b, " sp_RbVal _t%d = _t%d->keys[_t%d->order[0]];", tk, th, th);
+    buf_printf(b, " sp_RbVal _t%d = _t%d->keys[_t%d->order[SP_HHEAD(_t%d)]];", tk, th, th, th);
   else if (kt == TY_SYMBOL)
-    buf_printf(b, " sp_sym _t%d = _t%d->order[0];", tk, th);
+    buf_printf(b, " sp_sym _t%d = _t%d->order[SP_HHEAD(_t%d)];", tk, th, th);
   else if (kt == TY_STRING)
-    buf_printf(b, " const char *_t%d = _t%d->order[0];", tk, th);
+    buf_printf(b, " const char *_t%d = _t%d->order[SP_HHEAD(_t%d)];", tk, th, th);
   else
-    buf_printf(b, " sp_int _t%d = _t%d->order[0];", tk, th);
-  buf_printf(b, " sp_PolyArray *_t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d);", tp, tp);
+    buf_printf(b, " sp_int _t%d = _t%d->order[SP_HHEAD(_t%d)];", tk, th, th);
+  buf_puts(b, " "); emit_root_new(b, "sp_PolyArray", tp, "");
   if (rt == TY_POLY_POLY_HASH) buf_printf(b, " sp_PolyArray_push(_t%d, _t%d);", tp, tk);
   else if (kt == TY_SYMBOL) buf_printf(b, " sp_PolyArray_push(_t%d, sp_box_sym(_t%d));", tp, tk);
   else if (kt == TY_STRING) buf_printf(b, " sp_PolyArray_push(_t%d, SP_SEBOX(sp_String_key_handle(_t%d)));", tp, tk);
   else buf_printf(b, " sp_PolyArray_push(_t%d, sp_box_int(_t%d));", tp, tk);
-  if (rt == TY_POLY_POLY_HASH) buf_printf(b, " sp_PolyArray_push(_t%d, _t%d->vals[_t%d->order[0]]);", tp, th, th);
+  if (rt == TY_POLY_POLY_HASH) buf_printf(b, " sp_PolyArray_push(_t%d, _t%d->vals[_t%d->order[SP_HHEAD(_t%d)]]);", tp, th, th, th);
   else if (vt == TY_POLY) buf_printf(b, " sp_PolyArray_push(_t%d, sp_%sHash_get(_t%d, _t%d));", tp, hn, th, tk);
   else if (vt == TY_INT && hash_vals_nullable(c, recv)) buf_printf(b, " sp_PolyArray_push(_t%d, sp_box_oint(sp_%sHash_vget(_t%d, _t%d)));", tp, hn, th, tk);
   else if (vt == TY_INT) buf_printf(b, " sp_PolyArray_push(_t%d, sp_box_int(sp_%sHash_get(_t%d, _t%d)));", tp, hn, th, tk);
@@ -903,6 +849,35 @@ int emit_op_hash_shift(Compiler *c, const BopCtx *x, Buf *b) {
   return 1;
 }
 
+/* Keep the original boxed key for a miss block. An Integer table's
+   optional lookup key alone cannot distinguish nil from another class. */
+int emit_hash_lookup_key_temp(Compiler *c, int key, TyKind kt, int tk, Buf *b) {
+  if (hash_okey_form(c, key, kt) && repr_of(c, key).kind == RK_BOXED) {
+    int tb = ++g_tmp;
+    buf_printf(b, "sp_RbVal _t%d = ", tb); emit_boxed(c, key, b);
+    buf_printf(b, "; sp_oint _t%d = sp_poly_okey(_t%d)", tk, tb);
+    return tb;
+  }
+  buf_printf(b, "%s _t%d = ", hash_key_ctype(c, key, kt), tk);
+  emit_hash_key_o(c, key, kt, b);
+  return -1;
+}
+
+/* Both delete forms evaluate the key before testing for a frozen
+   receiver. Keep its hoisted statements after the receiver too. */
+int emit_hash_delete_operands(Compiler *c, int recv, int key, TyKind rt, int tk, int *boxed, Buf *b) {
+  buf_puts(b, "({ ");
+  int th = hold_operand(c, recv, rt, 0, ++g_tmp, subtree_may_allocate(c, key), " ", b);
+  Buf value = {0}, *saved = g_pre;
+  g_pre = b;
+  int tb = emit_hash_lookup_key_temp(c, key, ty_hash_key(rt), tk, &value);
+  g_pre = saved;
+  if (boxed) *boxed = tb;
+  buf_drain_to(&value, b);
+  buf_printf(b, "; if (sp_gc_is_frozen(_t%d)) sp_raise_frozen_hash_at(_t%d, %s)", th, th, hash_box_cls(rt));
+  return th;
+}
+
 /* delete(key): the deleted value (or nil on a miss), then the key is
    removed. The block form, whose value stands in for a missing key, has a
    row of its own, left to the arm after the lookup. */
@@ -914,37 +889,24 @@ int emit_op_hash_delete(Compiler *c, const BopCtx *x, Buf *b) {
   int argc;
   const int *argv = call_args(nt, x->id, &argc);
   TyKind vt = ty_hash_val(rt);
-  int th = ++g_tmp, tk = ++g_tmp, tv = ++g_tmp;
-  buf_printf(b, "({ %s _t%d = ", c_type_name(rt), th); emit_expr(c, recv, b);
-  buf_printf(b, "; if (sp_gc_is_frozen(_t%d)) sp_raise_frozen_hash_at(_t%d, %s);", th, th, hash_box_cls(rt));   /* (#3001) */
-  /* a key no entry matches (hash_okey_miss) goes through the _okey ops */
+  int tk = ++g_tmp, tv = ++g_tmp;
   const char *ks = hash_okey_sfx(c, argv[0], ty_hash_key(rt));
-  buf_printf(b, " %s _t%d = ", hash_key_ctype(c, argv[0], ty_hash_key(rt)), tk); emit_hash_key_o(c, argv[0], ty_hash_key(rt), b);
+  int th = emit_hash_delete_operands(c, recv, argv[0], rt, tk, NULL, b);
   if (rt == TY_STR_POLY_HASH) {
     buf_printf(b, "; sp_StrPolyHash_delete_value(_t%d, _t%d); })", th, tk);
     return 1;
   }
-  /* a miss answers nil: an Integer value's nil is out of band (an sp_oint),
-     not a deleted value of zero (#4531) */
-  /* ... and a value the hash holds as nil is nil too: read with its nil
-     (vget), where get raises on it. A found _okey key is no nil. */
-  if (vt == TY_INT && hash_vals_nullable(c, recv))
-    buf_printf(b, "; sp_oint _t%d = sp_%sHash_has_key%s(_t%d, _t%d) ? sp_%sHash_vget(_t%d, _t%d%s) : sp_oint_nil();",
-               tv, hn, ks, th, tk, hn, th, tk, ks[0] ? ".v" : "");
-  else if (vt == TY_INT)
-    buf_printf(b, "; sp_oint _t%d = sp_%sHash_has_key%s(_t%d, _t%d) ? sp_oint_of(sp_%sHash_get%s(_t%d, _t%d)) : sp_oint_nil();",
-               tv, hn, ks, th, tk, hn, ks, th, tk);
-  else {
-    /* a String value is taken as the Hash holds it, the handle (the _e
-       entries), the call's answer that handle or its bytes
-       (typed_elem_read_open) */
-    TyKind ht = typed_elem_held(rt);
-    int hh = typed_elem_is_handle(rt);
-    buf_printf(b, "; %s _t%d = sp_%sHash_has_key%s(_t%d, _t%d) ? sp_%sHash_get%s%s(_t%d, _t%d) : %s;",
-               c_type_name_h(ht, hh), tv, hn, ks, th, tk, hn, ks, typed_elem_store_sfx(rt), th, tk,
-               vt == TY_POLY ? "sp_box_nil()" : hh ? "NULL" : default_value_from_compiler(c, vt));
-  }
-  buf_printf(b, " sp_%sHash_delete%s(_t%d, _t%d); ", hn, ks, th, tk);
+  /* one probe: the delete entries answer the deleted value with its nil
+     (delete_o's sp_oint, delete_value's box, delete_e's NULL handle), where
+     has_key + get + delete probed three times. A miss answers nil: an
+     Integer value's nil is out of band, not a deleted value of zero
+     (#4531), and a value the hash holds as nil is nil too. */
+  if (vt == TY_INT)
+    buf_printf(b, "; sp_oint _t%d = sp_%sHash_delete_o%s(_t%d, _t%d);", tv, hn, ks, th, tk);
+  else if (vt == TY_POLY)
+    buf_printf(b, "; sp_RbVal _t%d = sp_%sHash_delete_value(_t%d, _t%d);", tv, hn, th, tk);
+  else
+    buf_printf(b, "; sp_String *_t%d = sp_%sHash_delete%s_e(_t%d, _t%d);", tv, hn, ks, th, tk);
   if (vt == TY_INT) { oint_open(c, x->id, TY_INT, b); buf_printf(b, "_t%d", tv); oint_close(c, x->id, b); buf_puts(b, "; })"); }
   else {
     int rd = typed_elem_read_open(rt, x->id, b);
@@ -974,7 +936,7 @@ int emit_op_hash_invert(Compiler *c, const BopCtx *x, Buf *b) {
     int th = ++g_tmp, tr = ++g_tmp, ti = ++g_tmp;
     buf_printf(b, "({ sp_%sHash *_t%d = ", hn, th); emit_expr(c, recv, b);
     buf_printf(b, "; SP_GC_ROOT(_t%d); sp_PolyPolyHash *_t%d = sp_PolyPolyHash_new(); SP_GC_ROOT(_t%d);", th, tr, tr);
-    buf_printf(b, " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) {", ti, ti, th, ti);
+    buf_printf(b, " for (sp_int _t%d = 0; _t%d < SP_HLEN(_t%d); _t%d++) {", ti, ti, th, ti);
     /* key and value access depend on the hash variant */
     TyKind kt = ty_hash_key(rt), vt = ty_hash_val(rt);
     /* emit key as sp_RbVal */
@@ -1028,11 +990,11 @@ int emit_op_hash_flatten(Compiler *c, const BopCtx *x, Buf *b) {
   }
   /* interleave keys and values into a flat PolyArray */
   int th = ++g_tmp, tr = ++g_tmp, ti = ++g_tmp;
-  TyKind kt = ty_hash_key(rt), vt = ty_hash_val(rt);
+  TyKind vt = ty_hash_val(rt);
   buf_printf(b, "({ sp_%sHash *_t%d = ", hn, th); emit_expr(c, recv, b);
   buf_printf(b, "; SP_GC_ROOT(_t%d); sp_PolyArray *_t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d);", th, tr, tr);
-  buf_printf(b, " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) {", ti, ti, th, ti);
-  emit_push_hash_key(kt, tr, th, ti, b);
+  buf_printf(b, " for (sp_int _t%d = 0; _t%d < SP_HLEN(_t%d); _t%d++) {", ti, ti, th, ti);
+  emit_push_hash_key(c, rt, tr, th, ti, b);
   /* a PolyPoly table's order lists slots, not keys: the value is read at
      the slot, as emit_hash_pairs_expr reads it (a slot index handed to
      sp_PolyPolyHash_get as the key did not build) */
@@ -1090,31 +1052,27 @@ int emit_hash_has_value(Compiler *c, int recv, int arg, TyKind rt, const char *h
     int nil_needle = string_values && (ty_is_nil_or_void(needle.ty) ||
                                        ty_is_nil_or_void(needle.as_ty));
     Buf pre = {0}, value = {0};
-    emit_split_pre(c, arg, nil_needle ? emit_expr_for_effect : poly ? emit_boxed : emit_expr,
+    emit_split_pre(c, arg, nil_needle ? emit_expr_for_effect : poly ? emit_boxed : string_values ? emit_strbuf_handle_of : emit_expr,
                    &pre, &value);
     if (pre.p) buf_puts(b, pre.p);
     int ta = ++g_tmp;
     if (nil_needle)
-      buf_printf(b, "const char *_t%d = ((void)(%s), (const char *)NULL); ",
+      buf_printf(b, "sp_String *_t%d = ((void)(%s), (sp_String *)NULL); ",
                  ta, value.p && value.p[0] ? value.p : "0");
     else {
-      /* The element conversion accepts either String form. Preserve the
-         form that the needle's emitter wrote across the receiver check. */
-      const char *type = poly ? "sp_RbVal" : string_values ? "__auto_type" : c_type_name(ty_hash_val(rt));
+      const char *type = poly ? "sp_RbVal" : string_values ? "sp_String *" : c_type_name(ty_hash_val(rt));
       buf_printf(b, "%s _t%d = %s; ", type, ta, value.p ? value.p : poly ? "sp_box_nil()" : "0");
     }
     free(pre.p); free(value.p);
     if (guard) nil_recv_check(name, t, b);
-    char nd[24]; snprintf(nd, sizeof nd, "_t%d", ta);
-    buf_puts(b, " "); emit_hash_entry(b, rt, "has_value"); buf_printf(b, "(_t%d, ", t);
-    emit_typed_elem_hold(c, arg, rt, nd, b);
-    buf_puts(b, "); })");
+    buf_puts(b, " "); emit_hash_entry(b, rt, "has_value"); buf_printf(b, "(_t%d, _t%d); })", t, ta);
     return 1;
   }
   emit_hash_entry(b, rt, "has_value"); buf_puts(b, "(");
   emit_expr(c, recv, b); buf_puts(b, ", ");
   if (poly) emit_boxed(c, arg, b);
-  else { Buf ab = expr_buf(c, arg); emit_typed_elem_hold(c, arg, rt, ab.p ? ab.p : "NULL", b); free(ab.p); }
+  else if (typed_elem_is_handle(rt)) emit_strbuf_handle_of(c, arg, b);
+  else emit_expr(c, arg, b);
   buf_puts(b, ")");
   return 1;
 }
@@ -1164,7 +1122,7 @@ int emit_op_hash_first(Compiler *c, const BopCtx *x, Buf *b) {
   const char *hn = ty_hash_cname(rt);
   int tp = ++g_tmp;
   buf_printf(b, "({ sp_PolyArray *_t%d = ", tp);
-  emit_hash_pairs_expr(c, recv, rt, hn, b);
+  emit_hash_pairs_head_expr(c, recv, rt, hn, "1", b);
   buf_printf(b, "; _t%d->len > 0 ? _t%d->data[0] : sp_box_nil(); })", tp, tp);
   return 1;
 }
@@ -1178,9 +1136,12 @@ int emit_op_hash_take(Compiler *c, const BopCtx *x, Buf *b) {
   const int *argv = call_args(c->nt, x->id, &argc);
   int tn = ++g_tmp;
   buf_printf(b, "({ sp_int _t%d = ", tn); emit_int_expr(c, argv[0], b);
-  buf_printf(b, "; if (_t%d < 0) sp_raise_cls(\"ArgumentError\", \"attempt to take negative size\"); sp_PolyArray_slice(", tn);
-  emit_hash_pairs_expr(c, recv, rt, hn, b);
-  buf_printf(b, ", 0, _t%d); })", tn);
+  /* (an Enumerable's first(n) and take(n) make their Array of n before the walk, enum_first, enum_take) */
+  buf_printf(b, "; if (_t%d < 0) sp_raise_cls(\"ArgumentError\", \"attempt to take negative size\");"
+                " if (_t%d > SP_ARY_MAX_SIZE) sp_ary_size_too_big(); ", tn, tn);
+  char lim[24]; snprintf(lim, sizeof lim, "_t%d", tn);
+  emit_hash_pairs_head_expr(c, recv, rt, hn, lim, b);
+  buf_puts(b, "; })");
   return 1;
 }
 
@@ -1228,15 +1189,15 @@ int emit_op_hash_assoc(Compiler *c, const BopCtx *x, Buf *b) {
     snprintf(vget, sizeof vget, "sp_%sHash_%s%s(_t%d, _t%d->order[_t%d])", hn, avn ? "vget" : "get", typed_elem_store_sfx(rt), th, th, ti);
   /* (a String value is boxed as the Hash holds it, the handle's own box) */
   buf_printf(b, "({ sp_%sHash *_t%d = ", hn, th); emit_expr(c, recv, b); buf_puts(b, ";");
-  if (env) buf_printf(b, " SP_GC_ROOT(_t%d);", th);
+  buf_printf(b, " SP_GC_ROOT(_t%d);", th);
   /* store argument */
-  /* (one-String mode: ENV.assoc's pair holds the argument itself, which
-     the caller can change, so its handle is held and boxed) */
+  /* ENV.assoc returns the original key in its pair. Keep the key's
+     handle so a later mutation remains visible. */
   int one_k = env && !is_rassoc && repr_as_ty(c, argv[0]) == TY_STRING;
   int tk = one_k ? ++g_tmp : 0;
   if (one_k) {
-    buf_printf(b, " sp_String *_t%d = SP_STR_HDL(", tk); emit_expr(c, argv[0], b);
-    buf_printf(b, "); SP_GC_ROOT(_t%d); const char *_t%d = sp_env_chk(SP_STR_B(_t%d), 0);", tk, ta, tk);
+    buf_printf(b, " sp_String *_t%d = ", tk); emit_strbuf_handle_of(c, argv[0], b);
+    buf_printf(b, "; SP_GC_ROOT(_t%d); const char *_t%d = sp_env_chk(sp_strbuf_read(_t%d), 0);", tk, ta, tk);
   }
   else if (!is_rassoc) {
     buf_printf(b, " %s _t%d = ", hash_key_ctype(c, argv[0], kt), ta); emit_hash_key_o(c, argv[0], kt, b); buf_puts(b, ";");
@@ -1245,9 +1206,16 @@ int emit_op_hash_assoc(Compiler *c, const BopCtx *x, Buf *b) {
     /* rassoc: arg has value type */
     buf_printf(b, " sp_RbVal _t%d = ", ta); emit_boxed(c, argv[0], b); buf_puts(b, ";");
   }
-  if (env) buf_printf(b, is_rassoc ? " SP_GC_ROOT_RBVAL(_t%d);" : " SP_GC_ROOT_STR(_t%d);", ta);
+  if (is_rassoc) buf_printf(b, " SP_GC_ROOT_RBVAL(_t%d);", ta);
+  else if (env) buf_printf(b, " SP_GC_ROOT_STR(_t%d);", ta);
   buf_printf(b, " sp_PolyArray *_t%d = NULL;", tr);
-  buf_printf(b, " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) {", ti, ti, th, ti);
+  int mark = 0, trk = 0;
+  if (is_rassoc) {
+    trk = ++g_tmp;
+    buf_puts(b, "\n");
+    mark = emit_hash_walk_begin(rt, th, ti, b, 0);
+  }
+  else buf_printf(b, " for (sp_int _t%d = 0; _t%d < SP_HLEN(_t%d); _t%d++) {", ti, ti, th, ti);
   if (!is_rassoc) {
     /* assoc: compare key */
     if (rt == TY_POLY_POLY_HASH)
@@ -1263,26 +1231,36 @@ int emit_op_hash_assoc(Compiler *c, const BopCtx *x, Buf *b) {
       buf_printf(b, " if (_t%d->order[_t%d] == _t%d) {", th, ti, ta);
   }
   else {
-    /* rassoc: compare value (boxed) */
+    /* The value comparison can delete this entry. Keep the yielded pair. */
+    buf_printf(b, " __auto_type _t%d = %s;", trk, hash_order_key(rt, th, ti));
+    emit_operand_root(c, kt, 0, trk, b);
     buf_printf(b, " sp_RbVal _rv%d = ", ti);
     if (vt == TY_POLY) buf_printf(b, "%s;", vget);
     else if (vt == TY_INT) buf_printf(b, "%s(%s);", ibox, vget);
     else { emit_held_boxed_text(c, typed_elem_held(rt), vget, b); buf_puts(b, ";"); }
-    buf_printf(b, " if (sp_poly_rb_equal(_rv%d, _t%d)) {", ti, ta);
+    buf_printf(b, " SP_GC_ROOT_RBVAL(_rv%d); if (sp_poly_rb_equal(_rv%d, _t%d)) {", ti, ti, ta);
   }
   /* build pair */
-  buf_printf(b, " _t%d = sp_PolyArray_new();", tr);
+  buf_printf(b, " _t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d);", tr, tr);
   if (one_k)
-    buf_printf(b, " SP_GC_ROOT(_t%d); sp_PolyArray_push(_t%d, SP_STR_BOX(_t%d));", tr, tr, tk);
+    buf_printf(b, " sp_PolyArray_push(_t%d, sp_strface_box_h(_t%d));", tr, tk);
   else if (env) {
-    buf_printf(b, " SP_GC_ROOT(_t%d); sp_PolyArray_push(_t%d, sp_box_str_new(", tr, tr);
-    if (is_rassoc) buf_printf(b, "sp_str_dup_external(_t%d->order[_t%d])", th, ti);
+    buf_printf(b, " sp_PolyArray_push(_t%d, sp_box_str_new(", tr);
+    if (is_rassoc) buf_printf(b, "sp_str_dup_external(_t%d)", trk);
     else buf_printf(b, "_t%d", ta);
     buf_puts(b, "));");
   }
-  else emit_push_hash_key(kt, tr, th, ti, b);
+  else if (is_rassoc) {
+    char key[24]; snprintf(key, sizeof key, "_t%d", trk);
+    buf_printf(b, " sp_PolyArray_push(_t%d, ", tr);
+    emit_hash_key_boxed(c, kt, key, b);
+    buf_puts(b, ");");
+  }
+  else emit_push_hash_key(c, rt, tr, th, ti, b);
   if (env && is_rassoc)
     buf_printf(b, " sp_PolyArray_push(_t%d, _t%d);", tr, ta);
+  else if (is_rassoc)
+    buf_printf(b, " sp_PolyArray_push(_t%d, _rv%d);", tr, ti);
   else if (vt == TY_POLY)
     buf_printf(b, " sp_PolyArray_push(_t%d, %s);", tr, vget);
   else if (vt == TY_INT)
@@ -1290,7 +1268,10 @@ int emit_op_hash_assoc(Compiler *c, const BopCtx *x, Buf *b) {
   else {
     buf_printf(b, " sp_PolyArray_push(_t%d, ", tr); emit_held_boxed_text(c, typed_elem_held(rt), vget, b); buf_puts(b, ");");
   }
-  buf_printf(b, " break; } } _t%d; })", tr);  /* NULL = nil in poly context */
+  buf_puts(b, " break; } ");
+  if (is_rassoc) emit_hash_walk_end(mark, b, 0);
+  else buf_puts(b, "} ");
+  buf_printf(b, "_t%d; })", tr);  /* NULL = nil in poly context */
   return 1;
 }
 
@@ -1312,7 +1293,7 @@ int emit_op_hash_compact(Compiler *c, const BopCtx *x, Buf *b) {
     buf_printf(b, "; SP_GC_ROOT(_t%d); sp_%sHash *_t%d = sp_%sHash_new(); SP_GC_ROOT(_t%d);", th, hn, tr, hn, tr);
     buf_printf(b, " _t%d->default_v = _t%d->default_v;", tr, th);
     if (oint_kind(vt)) buf_printf(b, " _t%d->default_nil = _t%d->default_nil;", tr, th);
-    buf_printf(b, " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) {", ti, ti, th, ti);
+    buf_printf(b, " for (sp_int _t%d = 0; _t%d < SP_HLEN(_t%d); _t%d++) {", ti, ti, th, ti);
     emit_hash_compact_pair(c, recv, rt, th, tr, ti, b);
     buf_printf(b, " _t%d; })", tr);
   }
@@ -1320,9 +1301,11 @@ int emit_op_hash_compact(Compiler *c, const BopCtx *x, Buf *b) {
     int th = ++g_tmp, tr = ++g_tmp, ti = ++g_tmp;
     buf_printf(b, "({ sp_PolyPolyHash *_t%d = ", th); emit_hash_recv_named(c, x, b);
     buf_printf(b, "; SP_GC_ROOT(_t%d); sp_PolyPolyHash *_t%d = sp_PolyPolyHash_new(); SP_GC_ROOT(_t%d);", th, tr, tr);
+    /* Copy comparison mode before the first insertion. */
+    buf_printf(b, " _t%d->ident = _t%d->ident;", tr, th);
     /* compact keeps the default and default proc, like dup */
     buf_printf(b, " _t%d->default_v = _t%d->default_v; _t%d->dproc = _t%d->dproc; _t%d->dproc_self = _t%d->dproc_self;", tr, th, tr, th, tr, th);
-    buf_printf(b, " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) {", ti, ti, th, ti);
+    buf_printf(b, " for (sp_int _t%d = 0; _t%d < SP_HLEN(_t%d); _t%d++) {", ti, ti, th, ti);
     buf_printf(b, " sp_RbVal _v%d = _t%d->vals[_t%d->order[_t%d]];", ti, th, th, ti);
     buf_printf(b, " if (!sp_poly_nil_p(_v%d)) sp_PolyPolyHash_set(_t%d, _t%d->keys[_t%d->order[_t%d]], _v%d); }", ti, tr, th, th, ti, ti);
     buf_printf(b, " _t%d; })", tr);
@@ -1333,7 +1316,7 @@ int emit_op_hash_compact(Compiler *c, const BopCtx *x, Buf *b) {
     buf_printf(b, "({ sp_%sHash *_t%d = ", hn, th); emit_hash_recv_named(c, x, b);
     buf_printf(b, "; SP_GC_ROOT(_t%d); sp_%sHash *_t%d = sp_%sHash_new(); SP_GC_ROOT(_t%d);", th, hn, tr, hn, tr);
     buf_printf(b, " _t%d->default_v = _t%d->default_v; _t%d->dproc = _t%d->dproc; _t%d->dproc_self = _t%d->dproc_self;", tr, th, tr, th, tr, th);
-    buf_printf(b, " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) {", ti, ti, th, ti);
+    buf_printf(b, " for (sp_int _t%d = 0; _t%d < SP_HLEN(_t%d); _t%d++) {", ti, ti, th, ti);
     buf_printf(b, " sp_RbVal _v%d = sp_%sHash_get(_t%d, _t%d->order[_t%d]);", ti, hn, th, th, ti);
     buf_printf(b, " if (!sp_poly_nil_p(_v%d)) sp_%sHash_set(_t%d, _t%d->order[_t%d], _v%d); }", ti, hn, tr, th, ti, ti);
     buf_printf(b, " _t%d; })", tr);
@@ -1346,6 +1329,7 @@ typedef enum {
   OS_TEXT,    /* inspect (any argc) / to_s (0-arg): NULL-safe inspect with nil fallback a */
   OS_SYM_KEY, /* symbol-keyed query: a + recv + ", " + key(argv[0]) + b */
   OS_ASET,    /* 2-arg []= */
+  OS_RESPONDS, /* respond_to?: a member's reader or writer, or a method of its own (sp_OpenStruct_responds) */
 } OpenStructOp;
 
 typedef struct {
@@ -1370,8 +1354,12 @@ static const OpenStructArm *find_ostruct_arm(const char *m, int argc) {
        call, and nil.to_s is the one shared empty String. */
     { "inspect",     0, -1, OS_TEXT,    "sp_str_from_bytes(\"nil\", 3)",   NULL },
     { "to_s",        0,  0, OS_TEXT,    "sp_str_empty",                    NULL },
-    { "respond_to?", 1, -1, OS_SYM_KEY, "(sp_OpenStruct_has(",             ") ? 1 : 0)" },
+    { "respond_to?", 1, -1, OS_RESPONDS, NULL,                             NULL },
     { "[]",          1,  1, OS_SYM_KEY, "sp_OpenStruct_get(",              ")" },
+    /* delete_field(name); its block form is split ahead of here on the test
+       (desugar_ostruct_delete_field_block) */
+    { "delete_field", 1, 1, OS_SYM_KEY, "sp_OpenStruct_delete_field(",     ")" },
+    { "__ostruct_deletable", 1, 1, OS_SYM_KEY, "sp_OpenStruct_deletable(", ")" },
     { "[]=",         2,  2, OS_ASET,    NULL,                              NULL },
     /* freeze / frozen? carry the GC-header frozen bit, like the container and
        plain-object freeze paths -- a subsequent member write then raises
@@ -1392,7 +1380,10 @@ static const OpenStructArm *find_ostruct_arm(const char *m, int argc) {
 }
 
 static void emit_ostruct_key(Compiler *c, int arg, Buf *b) {
-  if (repr_of(c, arg).as_ty == TY_SYMBOL) emit_expr(c, arg, b);
+  Repr ar = repr_of(c, arg);
+  if (ar.as_ty == TY_SYMBOL && ar.kind != RK_BOXED) emit_expr(c, arg, b);
+  /* a name only the run time knows: a Symbol or a String (sp_OpenStruct_key) */
+  else if (ar.kind == RK_BOXED || ar.as_ty == TY_POLY) { buf_puts(b, "sp_OpenStruct_key("); emit_boxed(c, arg, b); buf_puts(b, ")"); }
   else { buf_puts(b, "sp_sym_intern("); emit_str_expr(c, arg, b); buf_puts(b, ")"); }
 }
 
@@ -1408,6 +1399,53 @@ int emit_call_openstruct_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
   if (poly_ostruct_member_call(c, id) && emit_poly_method_dispatch(c, id, b)) {
     nd_stamp(id, ND_SWITCH);
     return 1;
+  }
+  /* delete_field on a boxed value an OpenStruct may be: the member leaves
+     when the value is one, and any other value has no such method. The
+     block form's test (__ostruct_deletable, desugar_ostruct_delete_field_block)
+     raises as delete_field does. A class of the program's own that answers
+     the name keeps the poly dispatch. */
+  int odk = recv >= 0 ? ostruct_boxed_delete_call(c, id) : 0;
+  if (odk && repr_of(c, recv).kind == RK_BOXED) {
+    int dl = odk == 1;
+    int tv = ++g_tmp, tk = ++g_tmp;
+    buf_puts(b, "({ "); emit_root_boxed_node(c, recv, tv, " ", b);
+    emit_root_boxed_node(c, argv[0], tk, " ", b);
+    buf_printf(b, "if (!(_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_OPENSTRUCT)) sp_raise_nomethod(sp_nomethod_msg_args(\"delete_field\", _t%d, 1, &_t%d)); ", tv, tv, tv, tk);
+    if (dl) {
+      int bx = repr_of(c, id).kind == RK_BOXED || repr_as_ty(c, id) == TY_POLY;
+      buf_printf(b, "sp_RbVal _t%d = sp_OpenStruct_delete_field((sp_OpenStruct *)_t%d.v.p, sp_OpenStruct_key(_t%d)); ",
+                 tk + 1, tv, tk);
+      ++g_tmp;
+      if (bx) buf_printf(b, "_t%d; })", tk + 1);
+      else {
+        char rv[24]; snprintf(rv, sizeof rv, "_t%d", tk + 1);
+        emit_unbox_repr(c, repr_of(c, id), rv, b); buf_puts(b, "; })");
+      }
+    }
+    else buf_printf(b, "sp_OpenStruct_deletable((sp_OpenStruct *)_t%d.v.p, sp_OpenStruct_key(_t%d)); })", tv, tk);
+    return 1;
+  }
+  /* a member writer `o.k = v` on such a value (ostruct_boxed_member_write):
+     the value, as an assignment answers it */
+  if (recv >= 0 && repr_of(c, recv).kind == RK_BOXED && ostruct_boxed_member_write(c, id)) {
+    char mem[256];
+    if (setter_base_name(name, mem, sizeof mem)) {
+      int tv = ++g_tmp, tk = ++g_tmp;
+      buf_puts(b, "({ "); emit_root_boxed_node(c, recv, tv, " ", b);
+      emit_root_boxed_node(c, argv[0], tk, " ", b);
+      buf_printf(b, "if (_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_OPENSTRUCT) sp_OpenStruct_set((sp_OpenStruct *)_t%d.v.p, sp_sym_intern(\"", tv, tv, tv);
+      emit_c_escaped(b, mem);
+      buf_printf(b, "\"), _t%d); else sp_raise_nomethod(sp_nomethod_msg_args(\"", tk);
+      emit_c_escaped(b, name);
+      buf_printf(b, "\", _t%d, 1, &_t%d)); ", tv, tk);
+      if (repr_of(c, id).kind == RK_BOXED || repr_as_ty(c, id) == TY_POLY) buf_printf(b, "_t%d; })", tk);
+      else {
+        char rv[24]; snprintf(rv, sizeof rv, "_t%d", tk);
+        emit_unbox_repr(c, repr_of(c, id), rv, b); buf_puts(b, "; })");
+      }
+      return 1;
+    }
   }
   /* OpenStruct: a dynamic member bag (#3135). `o.k` / `o[:k]` read a boxed
      value (nil when absent), `o.k = v` / `o[:k] = v` write, plus a small
@@ -1431,6 +1469,11 @@ int emit_call_openstruct_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
           buf_puts(b, arm->a); emit_expr(c, recv, b); buf_puts(b, ", ");
           emit_ostruct_key(c, argv[0], b);
           buf_puts(b, arm->b);
+          return 1;
+        case OS_RESPONDS:
+          buf_puts(b, "(sp_OpenStruct_responds("); emit_expr(c, recv, b); buf_puts(b, ", sp_sym_to_s_frozen(");
+          emit_ostruct_key(c, argv[0], b);
+          buf_puts(b, ")) ? 1 : 0)");
           return 1;
         case OS_ASET: {
           int tv = ++g_tmp;
@@ -1488,7 +1531,7 @@ int emit_call_hash_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
         ((hvm == HVM_DEFAULT && argc <= 1) ||   /* default(key) too (#2409) */
          (hvm == HVM_VALUES_AT && argc >= 1) || /* all keys miss -> defaults (#2408) */
          (hvm == HVM_AREF && argc == 1))) {
-      int dn = hash_new_default_arg(c, recv);
+      int dn = hash_new_direct_default_arg(c, recv);
       if (dn >= 0) {
         Repr dtr = repr_of(c, dn);
         TyKind dt = dtr.as_ty;
@@ -1500,7 +1543,7 @@ int emit_call_hash_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
         buf_puts(b, "; ");
         if (hvm == HVM_VALUES_AT) {
           int ta = ++g_tmp;
-          buf_printf(b, "sp_PolyArray *_t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d); ", ta, ta);
+          emit_root_new(b, "sp_PolyArray", ta, " ");
           for (int a = 0; a < argc; a++) {
             buf_puts(b, "(void)("); emit_boxed(c, argv[a], b); buf_puts(b, "); ");
             char dv[24]; snprintf(dv, sizeof dv, "_t%d", t);
@@ -1545,7 +1588,7 @@ int emit_call_hash_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
         if (argc == 0 && hash_new_blockless(c, recv)) {
           /* the hash itself has no C value here (it never narrowed), so evaluate
              only a default argument the receiver may carry, for its effect */
-          int dn = hash_new_default_arg(c, recv);
+          int dn = hash_new_direct_default_arg(c, recv);
           buf_puts(b, "(");
           if (dn >= 0) { buf_puts(b, "(void)("); emit_expr_for_effect(c, dn, b); buf_puts(b, "), "); }
           buf_puts(b, "(sp_Proc *)NULL)");

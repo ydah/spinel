@@ -14,8 +14,7 @@ static const char *text(Compiler *c, int site, int n) {
 }
 static long long integer(Compiler *c, int site, int n) {
   if (nt_kind(c->nt, n) == NK_IntegerNode) return nt_int(c->nt, n, "value", 0);
-  if (nt_kind(c->nt, n) == NK_CallNode && nt_str(c->nt, n, "name") &&
-      sp_streq(nt_str(c->nt, n, "name"), "-@"))
+  if (nt_kind(c->nt, n) == NK_CallNode && nt_name_is(c->nt, n, SYM_UMINUS))
     return -integer(c, site, nt_ref(c->nt, n, "receiver"));
   unsupported_feature(c, site, "C extension declarations require literal integers");
 }
@@ -435,8 +434,7 @@ static void lower_constant_stub(Compiler *c, int mi) {
   comp_grow_node_arrays(c);
   for (int id = start; id < c->nt->count; id++) {
     c->nscope[id] = mi;
-    if (nt_kind(c->nt, id) == NK_CallNode && nt_str(c->nt, id, "name") &&
-        sp_streq(nt_str(c->nt, id, "name"), "const_get")) {
+    if (nt_kind(c->nt, id) == NK_CallNode && nt_name_is(c->nt, id, SYM_CONST_GET)) {
       nt_node_set_int((NodeTable *)c->nt, id, "cext_const_read", 1);
       builtin_constant_read(c, id, mi);
     }

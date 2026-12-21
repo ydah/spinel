@@ -117,8 +117,29 @@ typedef enum {
   BOPE_FIBER_RESUME,      /* Fiber#resume */
   BOPE_FIBER_TRANSFER,    /* Fiber#transfer */
   BOPE_FIBER_RAISE,       /* Fiber#raise */
-  /* Complex and Rational (codegen_call_numeric.c) */
+  /* Numeric: Integer, Float, Complex and Rational (codegen_call_numeric.c) */
   BOPE_RATIONAL_ROUND,    /* Rational#round/floor/ceil/truncate with digits or half: */
+  BOPE_INT_ROUND,         /* Integer#round/floor/ceil/truncate with digits or half: */
+  BOPE_INT_CHR,           /* Integer#chr(enc) */
+  BOPE_INT_AREF,          /* Integer#[](bit / range / start, len) */
+  BOPE_INT_DIVMOD,        /* Integer#divmod(other) */
+  BOPE_INT_DIV,           /* Integer#div(other) */
+  BOPE_INT_GCD_LCM,       /* Integer#gcd / #lcm(other) */
+  BOPE_INT_MODULO,        /* Integer#modulo(other) */
+  BOPE_INT_REMAINDER,     /* Integer#remainder(other) */
+  BOPE_INT_GCDLCM,        /* Integer#gcdlcm(other) */
+  BOPE_INT_CLAMP,         /* Integer#clamp(min, max) / #clamp(range) */
+  BOPE_INT_DIGITS,        /* Integer#digits(base) */
+  BOPE_INT_BITS,          /* Integer#allbits? / #anybits? / #nobits?(mask) */
+  BOPE_INT_CEILDIV,       /* Integer#ceildiv(other) */
+  BOPE_INT_POW,           /* Integer#pow(exp [, mod]) */
+  BOPE_INT_COERCE,        /* Integer#coerce(other) */
+  BOPE_INT_EQL,           /* Integer#eql? / #equal?(other) */
+  BOPE_FLOAT_TO_I,        /* Float#to_i / #to_int */
+  BOPE_FLOAT_CLAMP,       /* Float#clamp(min, max) / #clamp(range) */
+  BOPE_FLOAT_FDIV,        /* Float#fdiv(other) */
+  BOPE_FLOAT_EQL,         /* Float#eql? / #equal?(other) */
+  BOPE_FLOAT_EQQ,         /* Float#===(other) */
   /* String (codegen_call_recv.c) */
   BOPE_POLY_CASE_OPTIONS, /* boxed String/Symbol case mapping with options */
   BOPE_STR_SET_N,         /* String#squeeze / #delete / #count over several sets */
@@ -133,12 +154,17 @@ typedef enum {
   BOPE_HASH_KEY,          /* Hash#key */
   BOPE_HASH_DEFAULT,      /* Hash#default, #default(key) */
   BOPE_HASH_KEYS,         /* Hash#keys */
+  BOPE_HASH_DIG,          /* one key reads as [], a path walks boxed keys */
+  BOPE_ENV_VALUES_AT,
+  BOPE_HASH_VALUES_AT,    /* values_at / fetch_values */
+  BOPE_HASH_SUBSET,       /* slice / except */
   BOPE_HASH_FETCH,        /* fetch(key), no default, no block */
   BOPE_HASH_TO_S,         /* Hash#to_s */
   BOPE_HASH_COMPACT_BANG, /* compact!: self when it dropped a nil value, else nil */
   BOPE_HASH_REHASH,       /* Hash#rehash */
   BOPE_HASH_REPLACE,      /* replace(hash) of the same variant, or into PolyPoly */
   BOPE_HASH_SET_DEFAULT,  /* Hash#default= */
+  BOPE_HASH_MERGE_SOURCES,   /* merge, merge! and update with one block over several sources */
   BOPE_HASH_MERGE_BANG_MANY, /* merge!/update(h1, h2, ...) of the same variant */
   BOPE_HASH_SHIFT,        /* Hash#shift, no block */
   BOPE_HASH_DELETE,       /* delete(key) without a block literal */
@@ -153,6 +179,7 @@ typedef enum {
   BOPE_HASH_ASSOC,        /* assoc / rassoc */
   BOPE_HASH_COMPACT,      /* Hash#compact */
   /* Array (codegen_call_array.c) */
+  BOPE_ARRAY_BSEARCH,     /* Array#bsearch / #bsearch_index */
   BOPE_ARRAY_SHIFT_N,     /* Array#shift(n) / #pop(n) */
   BOPE_ARRAY_CYCLE_N,     /* Array#cycle(n) without a block, materialized */
   BOPE_ARRAY_LAST,        /* Array#last */
@@ -169,22 +196,30 @@ typedef enum {
   BOPE_ARRAY_MINMAX,      /* Array#minmax without a block */
   BOPE_ARRAY_SORT,        /* Array#sort */
   BOPE_ARRAY_UNIQ,        /* Array#uniq */
+  BOPE_ARRAY_FILL, /* Array#fill with a value or a block */
   BOPE_ARRAY_NMIN,        /* Array#min(n) / #max(n) without a block */
   BOPE_ARRAY_SUM0,        /* Array#sum without a seed or a block */
   BOPE_ARRAY_COMPACT_BANG, /* Array#compact! / #flatten! with no depth */
   BOPE_ARRAY_FLATTEN,     /* Array#flatten / #flatten(depth) / #flatten!(depth) */
-  BOPE_ARRAY_PUSH,        /* Array#push / << / append of one value (poly) */
   BOPE_ARRAY_INSERT_N,    /* Array#insert(i, v...) (poly) */
   BOPE_ARRAY_TRANSPOSE,   /* Array#transpose (poly) */
   BOPE_ARRAY_NIL_RECV,    /* Array#length / size / count / empty? / to_a / entries: a receiver that may be nil is tested */
   BOPE_ARRAY_ASSOC,       /* Array#assoc / #rassoc (poly) */
   BOPE_ARRAY_COMBINATION, /* Array#combination / #permutation and the repeated forms, blockless */
   BOPE_ARRAY_PRODUCT,     /* Array#product without a block */
+  BOPE_ARRAY_VALUES_AT, /* Array#values_at with indices */
+  BOPE_ARRAY_FETCH_VALUES, /* Array#fetch_values with indices */
   BOPE_ARRAY_FETCH_VALUES0, /* Array#fetch_values with no keys (typed) */
   BOPE_ARRAY_PRED0,       /* Array#all? / any? / none? / one? with no pattern or block */
   BOPE_ARRAY_DIG_N,       /* Array#dig with two or more keys (typed) */
   BOPE_ARRAY_SUM1,        /* Array#sum(seed) without a block (poly) */
   BOPE_ARRAY_CONCAT,      /* Array#concat(*arrays) (poly) */
+  BOPE_ARRAY_BLOCK_INDEX, /* mixed Array#index, rindex with block, no arguments */
+  BOPE_ARRAY_DELETE, /* Array#delete */
+  BOPE_ARRAY_EACH_INDEX, /* Array#each_index with block */
+  BOPE_ARRAY_EXTREME, /* mixed Array#min, max without arguments or block */
+  BOPE_ARRAY_FIND, /* mixed Array#find, detect with block and optional Proc ifnone */
+  BOPE_ARRAY_PREPEND, /* Array#prepend */
   BOPE_ARRAY_INDEX_V,     /* Array#index / find_index / rindex of a value (poly) */
   BOPE_ARRAY_CYCLE_ENDLESS, /* Array#cycle with no count or block (stage 3) */
   BOPE_ARRAY_SLICE_GROUPS, /* Array#slice_before / slice_after without a block (stage 3) */
@@ -208,6 +243,7 @@ typedef enum {
   BOPE_METHOD_SUPER_METHOD, /* Method#super_method */
   BOPE_METHOD_BIND,       /* UnboundMethod#bind(obj) */
   BOPE_METHOD_TO_PROC,    /* Method#to_proc */
+  BOPE_METHOD_NAME,
   BOPE_METHOD_ORIGINAL_NAME, /* Method#original_name */
   BOPE_METHOD_SOURCE_LOCATION, /* Method#source_location */
   BOPE_METHOD_PARAMETERS, /* Method#parameters (stage 1) */
@@ -593,6 +629,20 @@ int bop_any_answers(const char *name);
    `included`, ...) whose version entry falls back to super, the core's
    no-op (ver_named_kind). */
 int bop_class_answers(const char *name, int argc, int has_block);
+/* The builtin's own singleton `name` at argc arguments, for a program's def of it that runs after the call: what the
+   call finds with no version of the program's run (BSA_*), and the facts a call to the builtin needs (BSF_*).
+   BSA_YES: the builtin answers, and a call of it, as lowered, is right: a Kernel module function a row takes at argc
+   (BSF_KERNEL_FN: called bare, as `Kernel.puts x` is), or a class method the arity tables hold (builtin_cmethod_row: on its singleton
+   chain), public in CRuby's tables (BSF_BAD_COUNT: not at this count, the ArgumentError of the arity table). BSA_NO: CRuby's tables hold the builtin and not the name,
+   NoMethodError. BSA_UNKNOWN: anything else, which keeps the table's answer: no count (a splat), Module's own rows
+   (bop_class_answers), `new`, Object, a Kernel method that is no module function (`open`), a function private on
+   Kernel's singleton (`pp`), one that reads the caller's frame (BSF_FRAME: `block_given?`), a count the row does not
+   take, a builtin or name the tables leave out. blk: some call of the name passes a block, and the answer is yes only where a row records what the builtin does with it (a Kernel function's block form; a class method whose class-side row says it ignores the block or runs it, builtin_cmethod_block_use): otherwise unknown. BSF_BLOCK: the lowering takes the caller's block. BSF_ARG_VALUE: the call's value is its one argument (p, putc), which the
+   caller of a bare call makes. */
+enum { BSA_UNKNOWN = -1, BSA_NO = 0, BSA_YES = 1 };
+enum { BSF_KERNEL_FN = 1, BSF_BLOCK = 2, BSF_FRAME = 4, BSF_ARG_VALUE = 8, BSF_BAD_COUNT = 16 };
+typedef struct { int answer; unsigned facts; } BuiltinSingletonAt;
+BuiltinSingletonAt bop_builtin_singleton_at(const char *cls, const char *name, int argc, int blk);
 /* Is a receiverless builtin row of `name` the compiler's own (BOPF_INTERNAL),
    at any arity: a call the compiler writes, which the program neither writes
    nor shadows? */
@@ -634,6 +684,8 @@ typedef struct {
    BOPF_OWN_CLASS answers on its own class only, and a row of a library
    (op.feature) only where the program has the library. NULL for none. */
 const BuiltinClassOp *bop_class_find(const char *cls, const char *name, int argc, int has_block);
+/* Does a class-side row of the name decline a call of argc arguments with a block (builtin_ops.c) */
+int bop_class_row_declines_block(const char *cls, const char *name, int argc);
 /* The class of cls's singleton chain whose rows have class method name:
    the first with a row of the name, as CRuby finds a singleton method
    (File.sysopen is IO's), whatever the count. NULL for none. */
@@ -863,21 +915,14 @@ int bop_share_named(TyKind fam, const char *name);
    written to out[0..max), their count answered, 0 when no row names it. */
 int bop_share_kinds(const char *name, int *out, int max);
 /* Hand and iterator contracts only: generated observations cover typed receivers. */
-/* A String method whose value is its receiver, or nil: a bang method that
-   answers it, or nil when it changed nothing (`strip!`, `gsub!`), and,
-   given a block, an iterator that answers it (`each_char`, `scan`, `tap`). */
-int bop_share_self_answer(const char *name, int has_block);
 
 /* ---- What a builtin iterator yields to its block, and answers (#6765) ----
    One row per receiver family, name and run of argument counts: where each
    value a step hands the block comes from, and what the call answers.
-   Three readers take their facts from these rows: the share analysis
-   (bop_share's BSH_ITER_* answers), the block-shape desugar
+   The readers are bop_share (the BSH_ITER_* contracts), the block-shape desugar
    (iter_shape_count) and ty_block_yield, which the forwarded-&callable
    desugar and the boxed-element widening (analyze_pass.c
-   widen_boxed_elem_sources) ask.
-   The families are TY_STRING, BOP_ANY_ARRAY, BOP_ANY_HASH, TY_RANGE,
-   TY_FLOAT_RANGE, TY_INT, TY_FLOAT, BOP_KERNEL and BOP_ANY_RECV. */
+   widen_boxed_elem_sources) ask. See iter_rows for the receiver families. */
 typedef enum {
   YS_NONE,
   YS_ELEM,      /* an element of the receiver */
@@ -909,7 +954,7 @@ typedef enum {
 /* Legacy coverage, to be cleared: today's readers do not all read every row
    (builtin_ops.c lists the gaps at the table). A PR that closes a gap clears
    its bit, with a test for the C it changes. */
-#define IRF_GAP_SHARE     1   /* the share analysis does not read the row */
+#define IRF_GAP_SHARE     1   /* bop_share skips this iterator row */
 #define IRF_GAP_SHAPE     2   /* the block-shape desugar does not read it */
 #define IRF_GAP_FWD       4   /* ty_block_yield does not: the forwarded-
                                  &callable desugar, and the boxed-element
@@ -979,9 +1024,28 @@ TyKind iter_yield_kind(const IterRow *r, int k, TyKind rt);
    [key, value] pair. */
 int iter_shape_count(TyKind rt, const char *nm, int argc, TyKind *elem, int *hash_pair);
 /* --plan-check: the rows are well formed, no two rows of a family and name
-   take the same argument count, and every hand share row with an
-   iterator's answer overrides a row the share analysis reads with another
-   answer. Prints a "plan-check: iter-row-error" line per fault. */
+   take the same argument count, and an explicit iterator contract
+   overrides an eligible row with a different answer. Prints a
+   "plan-check: iter-row-error" line per fault. */
 void iter_rows_check(void);
+
+/* Layer 1 Math module primitive IDs for plain float-returning Math.* calls. */
+typedef enum {
+  BMATH_NONE = 0,
+  BMATH_SQRT, BMATH_SIN, BMATH_COS, BMATH_TAN,
+  BMATH_ASIN, BMATH_ACOS, BMATH_ATAN,
+  BMATH_SINH, BMATH_COSH, BMATH_TANH,
+  BMATH_ASINH, BMATH_ACOSH, BMATH_ATANH,
+  BMATH_EXP, BMATH_CBRT, BMATH_EXPM1, BMATH_LOG1P,
+  BMATH_ERF, BMATH_ERFC, BMATH_GAMMA,
+  BMATH_LOG, BMATH_LOG2, BMATH_LOG10,
+  BMATH_ATAN2, BMATH_HYPOT, BMATH_LOG_BASE
+} BopMathOp;
+
+/* Single Layer 1 catalog for plain float-returning Math.* operations, shared
+   by analyze_infer.c and codegen_call_module.c. Pass argc < 0 to match any
+   arity (type inference). */
+BopMathOp bop_math_lookup(const char *name, int argc);
+const char *bop_math_c_fn(BopMathOp op);
 
 #endif

@@ -556,6 +556,15 @@ The walker evaluates the prism AST directly (`src/walk.c`).
     ...) load nothing. The require answers false. `io/console` turns on
     `IO#winsize`, `winsize=`, `raw`, `raw!` and `noecho` (`src/global.c`),
     which an IO does not answer before the require, as in CRuby.
+  - A file of a gem of RubyGems runs (`fx_gem_lib_find` in `src/load.c`).
+    The gem directories are those of `GEM_HOME` and `GEM_PATH`. With
+    neither, the `ruby` of `PATH` tells its `Gem.path`, once. The search
+    reads `gems/NAME-VERSION/lib` of each directory, and takes the newest
+    version that has the file. The lib directory joins `$LOAD_PATH`, so
+    the other files of the gem load from it. The search reads no gemspec
+    and no Gemfile. A binary of `xpin compile` does not search: the
+    build finds the gems, and the binary has their files (section
+    3.3.21).
   - Any other name is a LoadError. spinel refuses it at compile time under
     `--strict-require`, and ignores it with a warning otherwise.
 - **The libraries in the binary.** The Ruby files of the libraries are in
@@ -590,8 +599,25 @@ The walker evaluates the prism AST directly (`src/walk.c`).
     paragraph mode leaves the newlines at the start of the file out. A
     `read` with a length answers a binary String, and so does `foreach`
     with a binary `mode:`. A read of the disk gives the same answers.
-  - The table has no open file and no listing. `File.open`, `File.stat`
-    and `Dir.glob` ask the disk, which has no such path.
+  - `File.open` and `File.new` open a file of the table for a read. The
+    mode is a String that only reads (`r`, `rb`, `rt`, with an encoding
+    or not) or an Integer of flags that only reads (`File::RDONLY`). The
+    File reads a copy of the bytes. On Linux the copy is a file of the
+    memory (`memfd_create`), and no file system takes a write. On
+    another system, or with no `/proc`, the copy is a file of the
+    temporary directory, which has no name after the open. That copy
+    goes in `TMPDIR`, or in `/tmp` when `TMPDIR` takes no file. Any
+    other mode asks the disk, which has no such path.
+  - `Dir.glob` and `Dir[]` list the table when the pattern or `base:`
+    is a path of the table. A match is a path that `File.fnmatch` takes
+    with `FNM_PATHNAME` and the braces. The start of a match is the
+    start of the pattern as the program wrote it, so a `..` stays. A
+    pattern with `/` at its end takes the directories only. A `..`
+    after the first wildcard has no match. A pattern that ends with
+    `**/` lists the directories of one level only. `Dir.exist?`, `Dir.children`,
+    `Dir.entries`, `Dir.each_child` and `Dir.foreach` answer for a
+    directory of the table. `File.stat` and a Dir handle (`Dir.new`) ask
+    the disk, which has no such path.
   - The libraries of IRB (`--irb`, `--irb-port`, section 4.2) and each
     other file that a program names are files of the disk in each mode.
     A binary of `xpin compile --with-irb` is the exception: its table
@@ -645,6 +671,8 @@ The walker evaluates the prism AST directly (`src/walk.c`).
     through libffi with the C types that the declaration names.
   - `ffi_const`, `ffi_buffer`, `ffi_read_<width>`, `ffi_read_ptr` and
     `ffi_write_*` follow `docs/FFI.md` of spinel.
+  - A `:binstr` return is a binary String of `sp_ffi_bin_len` bytes, as
+    in spinel.
 - **Values.** The argument and return conversions follow the type table
   of `docs/FFI.md`. A `:ptr` is an `SP_BUILTIN_FOREIGN_PTR` box, which the
   collector does not follow, and NULL is nil. An `:int_array` or a
@@ -692,9 +720,30 @@ The walker evaluates the prism AST directly (`src/walk.c`).
   functions of `Fiddle::Importer#extern` in a table of its own and answers
   `__ffi_attached?`; a missed call on a module that extends the importer
   asks it.
-- **Limits.** `ffi_source` does nothing: Fluxpinel cannot compile the
-  fragment, so a function that only the fragment defines is not found at
-  its first call. `ffi_struct`, a variadic function and an `IO::Buffer`
+- **ffi_source.** spinel compiles a fragment into the C of the program.
+  Fluxpinel keeps each fragment, in the order the module bodies run. The
+  first call of a function that `dlsym` does not find compiles the
+  fragments that wait into a shared object, and opens it with
+  `RTLD_GLOBAL` (`fx_ffi_sources_build`):
+  - The compiler and its flags are `cc` and `cflags` of the kit, with
+    the flags of each `ffi_cflags`, `-fPIC -shared` and the
+    `global-dynamic` TLS model.
+  - The file starts with the headers of the C library that adapters use,
+    `sp_types.h` and `sp_ffi_bin_len`, the variable of the binary. It
+    does not include `spinel_rt.h`: the constructors of that header would
+    set the hooks of the runtime again, to the copies in the object. A
+    fragment that needs a type of the runtime does not compile.
+  - The object goes in a cache: `FLUXPINEL_CACHE`, else
+    `fluxpinel/ffi_source` under `XDG_CACHE_HOME` or `~/.cache`. Its name
+    is a hash of the compiler, the flags, the revision of spinel and the
+    text, so a later run opens it with no compile. A cache directory that
+    another user owns, or that the group or others can write, is refused.
+  - A fragment that runs after a compile goes in the next object, and
+    does not see a static function of an earlier one.
+  - With no kit, with no compiler, or when the fragment does not compile,
+    the call raises `NotImplementedError`, and the message tells why (the
+    log of the compiler, for a fragment that does not compile).
+- **Limits.** `ffi_struct`, a variadic function and an `IO::Buffer`
   argument are gaps. `FFI=0` builds Fluxpinel with no libffi, and then
   every FFI declaration and every native binding is a gap.
 
@@ -719,8 +768,8 @@ work that each call does again on each run:
   A program that defines one of the names for a builtin class turns the
   calls of that class off (`fx_fast_off`). The calls of the other classes
   stay on.
-- **Lookup.** `fx_find_method` builds the list of the ancestors
-  (`fx_ancestors`) and searches each method table. The record of a call
+- **Lookup.** `fx_find_method` goes over the entries of the ancestors
+  and searches each method table. The record of a call
   node keeps the last answer for an object of the program (measure 3).
   One global cache keeps the answer for each (class, Symbol), a miss
   included. A change of a method table or of the ancestors increments one
@@ -1238,7 +1287,8 @@ stops the next one (`lib/fluxpinel/xpin/check.rb`). It makes no binary.
 
 The interpreter of a binary calls a method of a native class through the
 table of `--ext-class` (section 3.6). The table does not serve each
-method: a private method has no row.
+method: a private method has no row. A method of the top level has no
+row either, as the table has the methods of the classes only.
 
 A binary of `xpin build` fills these in. Its interpreter defines each
 such method from the source, and runs it on the native object.
@@ -1267,6 +1317,22 @@ such method from the source, and runs it on the native object.
 - **Two copies of a private method.** Native code calls the native
   copy. A filled method calls the copy of the interpreter. The source is
   the same.
+- **A method of the top level.** A `def` at the top level of a file of
+  the kernel is a C function of the kernel. Fill mode defines it as a
+  private method of Object, as CRuby does.
+  - The interpreter calls its own copy. Native code calls the native
+    copy.
+  - The kernel keeps a global variable and an instance variable of the
+    top level in C variables. The interpreter has another copy of each.
+    Fill mode thus leaves a method that names one, and a call of it in
+    the interpreter raises `NoMethodError`.
+  - A read of a special global that has its value from the runtime
+    (section 3.3.4), such as `$stdout`, is no such name. `$/` is not
+    one of them: the interpreter answers its default value.
+  - A later `def` of a name takes the place of an earlier one. When fill
+    mode leaves the later one, the copy of the earlier one goes too. The
+    list has one row for the name, that of the last `def`.
+  - The list has a method that fill mode leaves, with a note.
 - **The files at run time.** The fill reads the source files, so they
   must be there when the binary runs. A file that is not there is left
   out, and a call of its methods raises `NoMethodError`.
@@ -1309,7 +1375,8 @@ such method from the source, and runs it on the native object.
 
 `xpin compile [--with-irb] FILE [-o OUT]` makes one binary from a Ruby
 file (`lib/fluxpinel/xpin/compile.rb`). It reads no `spin.toml`: the
-program names its files with `require_relative`.
+program names its files with `require_relative`. Section 3.3.22 has the
+option `--select`.
 
 - **spinel first.** The command runs `spinel FILE -o OUT`. When spinel
   makes the binary, the command ends there. The binary is the one of
@@ -1329,6 +1396,31 @@ program names its files with `require_relative`.
     command fails.
   - Any other failure of spinel is the failure of the command. A syntax
     error and a failure of the C compiler are such failures.
+- **A gem of RubyGems.** The command finds the gems that the program
+  requires before the run of spinel (`lib/fluxpinel/xpin/gems.rb`).
+  - The load graph of spinel names each `require` that spinel does not
+    resolve. The command looks for such a name as the interpreter does
+    (section 3.3.6): the gem directories, and the newest version that
+    has the file.
+  - spinel takes the lib directory of each gem with `-I`. The graph then
+    has the names that the gem requires, and the search goes on until it
+    finds no new directory.
+  - A program whose gems spinel compiles is a binary of spinel. The gems
+    are a part of that binary.
+  - A gem can need its files when the program runs. One sign is an
+    `autoload` whose path is no string literal. The other sign is a read
+    of the place of the file (`__dir__`, `__FILE__`), as for a data file
+    beside lib. spinel compiles such a line, and its binary then needs
+    the gem on the machine. For such a gem, a compile with no `--select`
+    shows the line, and the interpreter runs all of the program.
+  - The table of a binary with the interpreter has each file of the
+    directory of a gem, under `/@fluxpinel/gems/GEM-VERSION`. The lib
+    directories are in the `$LOAD_PATH` of the binary. `File.open` reads
+    a file of the table, so a gem reads a data file of its own.
+  - With `--select`, the files of the gems are files of the choice
+    (section 3.3.22). A gem that needs its files when the program runs
+    goes to the choice too. The interpreter runs the `autoload`, and
+    spinel compiles the rest of the gem.
 - **The name of the binary.** With no `-o`, it is the name of the file
   with no `.rb`. The command fails before it runs spinel when the binary
   is the Ruby file itself: the binary replaces a file of its name. The
@@ -1406,13 +1498,398 @@ program names its files with `require_relative`.
     such a program has no interpreter, and IRB needs one. The command
     checks this with a compile of spinel in the temporary directory.
   - `irb --help` fails in such a binary. The help text of irb is not a
-    Ruby file, so the table does not have it, and `File.open` opens no
-    file of the table.
+    Ruby file, so the table does not have it.
 - **The check.** `test/xpin.rb` compiles the programs of
   `test/xpin/compile`, removes the project, and runs each binary in
   another directory. The output of each binary is the output of CRuby.
   A binary with IRB runs a session of IRB that reads no file outside
   the binary.
+
+### 3.3.22 xpin compile --select
+
+`xpin compile --select FILE` gives the interpreter only the places that
+spinel refuses. spinel compiles the rest of the program. With no
+`--select`, the interpreter runs all of a program that has such a place
+(section 3.3.21).
+
+- **One entry.** `Select.run` is the entry of the choice
+  (`lib/fluxpinel/xpin/select.rb`). Its input is the program. Its answer
+  is one of two:
+  - the program that spinel compiled, with the list of the places that
+    the interpreter runs
+  - no choice, with the reason
+
+  The command knows nothing else of the choice. Another way to choose
+  thus takes the place of this one behind the same entry.
+- **The way is a rewrite of the source.** The choice changes the source
+  before spinel reads it, and spinel itself does not change.
+  1. spinel runs on the program and tells the places that it refuses.
+  2. Prism parses the file of each place and finds the node.
+  3. A rule replaces the text of the node with a call of the interpreter
+     (section 3.6.5).
+  4. spinel runs again. The rounds end when spinel refuses no place.
+     They also end after 8 runs.
+- **The parts.** Each part is a file of `lib/fluxpinel/xpin/select`, and
+  knows no other part:
+  - `refusals.rb` reads the places from the output of spinel.
+  - `locate.rb` finds the nodes of a place.
+  - `rules.rb` lists the rules. A rule is a file of `rules/`.
+  - `eval_with.rb` makes a node into code that the interpreter runs. It
+    is the tool of a rule.
+  - `consts.rb` adds the statements that give the constants of the
+    program to the interpreter.
+  - `undefined.rb` gives the interpreter the reads of a constant that
+    the program defines nowhere.
+  - `stage.rb` holds the files that spinel reads.
+  - `Select.run` runs the rounds.
+- **The Integer of the interpreter.** The native part of a binary with
+  the interpreter has the Integer of the interpreter (`--int-overflow
+  promote` of spinel, section 4.3). spinel refuses another set of
+  places with that option. Before the choice, the command thus runs
+  spinel alone with the option. A program that spinel compiles so has no
+  place for the interpreter, and its binary is the one of spinel alone.
+- **spinel is the judge.** The choice has no list of what spinel
+  compiles. It reads the kind and the name of the node from the line of
+  the refusal, such as ``CallNode `load` ``. The number of the node is
+  the one of spinel, so the line, the kind and the name find the node.
+  Some lines of spinel have no node. The rule of such a line tells the
+  kind and the name itself.
+- **One node for one refusal.** The line of a refusal has no column, and
+  one such line can stand for two refused nodes of a line of the
+  program. A line can also have a node of the same kind and name that
+  spinel compiles, such as a call of a method `load` of the program. A
+  rewrite of that node changes what the program does. The choice thus
+  rewrites a line that has one such node only (see "No choice").
+- **A rewrite keeps the lines.** The new text of a node has as many
+  lines as the node. Each line of a file thus keeps its number in a
+  message of spinel and in a backtrace.
+- **The rule of `load`.** `load(path)` becomes
+  `(::Fluxpinel.load(path); true)`. `Fluxpinel.load` runs the file at
+  the top level and reads the path as `load` of the interpreter does. It
+  answers the value of the last statement, so the text answers `true`
+  itself. The rule leaves these forms:
+  - a `load` with a second argument
+  - a `load` with a splat or a block
+  - a `load` on more than one line
+- **A node as code of the interpreter.** `eval_with.rb` replaces a node
+  with a call of `Fluxpinel.eval_with` (section 3.6.5). The call has the
+  text of the node as a String. This is the call for
+  `define_method("#{name}_at") { name }` on line 3 of `module Macros`:
+
+  ```ruby
+  ::Fluxpinel.eval_with(self, "Macros", "define_method(...) { name }",
+                        ["name"], [name], __FILE__, 3)
+  ```
+
+  - The interpreter runs the text with the `self` of the place.
+  - The second argument has the classes and the modules around the
+    place, the outermost first. The text reads its constants there. For
+    a place in `module Inner` in `module Outer`, the argument is
+    `"Outer Outer::Inner"`.
+  - The text reads the locals of the place that it names. The call
+    gives the value of each of them.
+  - The last two arguments are the file and the line of the node, for a
+    backtrace. The call has the lines of the node.
+- **One variable is not on the two sides.** A local goes to the
+  interpreter as its value at the call. A block of the text can run
+  later, and it then has a local of its own. `eval_with.rb` thus leaves
+  a node in these cases:
+  - The text writes a local of the place.
+  - The code after the node writes such a local. A write in another
+    branch of an `if` or of a `case` is no such write.
+  - A loop or a block around the node writes such a local again. A
+    block with a `redo` and a `begin` with a `retry` are such loops.
+  - A block of the place writes such a local.
+  - The place gives such a local a Proc or a Method, such as `-> { }`,
+    or another local with such a value. The interpreter does not call a
+    Proc of the compiled part. The check reads the text of the place
+    only. It does not see a Proc that comes through a parameter or from
+    a call.
+- **The text needs the place.** `eval_with.rb` also leaves a node whose
+  text has one of these:
+  - a `yield`, or a block parameter of the method
+  - a parameter with no name of the block around the node: `_1` or `it`
+  - a `super`, a `return`, a `break` or a `next` of the method itself
+  - a variable of the last match, such as `$1`
+  - a global variable that the two sides do not share (section 3.3.19)
+  - a class variable
+  - an assignment of an instance variable: the interpreter reads an
+    instance variable of an object of the compiled part, and does not
+    write it
+  - a `def`, a class body or an assignment of a constant
+  - a call of `binding`, `local_variables` or `eval`, with no receiver
+    or on `self` or `Kernel`
+  - a heredoc, or an argument with no name, such as `...`
+  - a place in the body of `class << self`, or in a class with a path
+    in the name of an inner class
+  - a place in a class body after a `private`, a `protected` or a
+    `module_function` with no argument: the method of the text would
+    not get that visibility
+- **The rule of `define_method`.** spinel refuses a `define_method`
+  whose method it does not know when it compiles. A name that the
+  program makes when it runs is the first case. The rule gives the call
+  to the interpreter with `eval_with.rb`, with its receiver and its
+  block.
+  - The interpreter defines the method, and the interpreter alone has
+    it. Code that the interpreter runs calls the method.
+  - The compiled part does not see the method. A call there raises
+    `NoMethodError`, and so does a `send`. `respond_to?` answers false,
+    and `instance_methods` does not list the method.
+  - The command tells that limit on the line of the place.
+  - The rule leaves a `define_method` with no block of its own, such as
+    one with `&blk`. Such a body can be a block of the compiled part.
+- **The rule of `autoload`.** spinel compiles an `autoload` whose path
+  the program makes when it runs. The binary of spinel then fails at a
+  read of the constant: native code runs no Ruby file. spinel refuses
+  no such line, so the build names them itself.
+  - The build finds each such line in the files of the gems that the
+    program requires (`lib/fluxpinel/xpin/gems.rb`). The sign is a
+    second argument that is no string literal.
+  - A program with such a line goes to the choice with no run of spinel
+    alone. The choice starts with the lines, before the first round.
+  - The rule gives the call to the interpreter with `eval_with.rb`. The
+    interpreter then has the `autoload`, and it loads the file at the
+    first read of the constant.
+  - The rule leaves an `autoload` with a string literal as its path.
+    spinel resolves such a path when it compiles.
+  - The build does not look for such a line in a file of the user.
+  - An `autoload` that spinel resolves is no such line, whatever its
+    second argument is. `File.expand_path("words/list", __dir__)` is such
+    an argument. The load graph has a site for the line, and the file is
+    a file of the program.
+  - The rule is for a constant with a value of a builtin class, such as
+    a Regexp or a String. Such a value is the same on the two sides.
+  - A class or a module of the file is one of the interpreter alone. The
+    compiled part makes no object of it and calls no method of it.
+    spinel warns of some reads of such a class and not of the other
+    ones, such as a superclass.
+  - The build thus looks at the files that such an `autoload` can load
+    (`loaded.rb`). They are the Ruby files of the lib directories of the
+    gems that spinel does not compile. The build names the classes and
+    modules that those files define and that no compiled file defines.
+    A read of such a name in a compiled file ends the choice.
+  - Such a definition is a `class`, a `module`, or a constant with a
+    value of `Struct.new`, `Class.new`, `Module.new` or `Data.define`.
+    A compiled file defines the same class when it has the same path
+    from the top level, such as `Words::Base`.
+  - A module before the `::` of a path is no such read
+    (`Words` in `Words::LIST`). The read of the path goes to the
+    interpreter as a whole.
+  - The check compares last names. A class of another module with the
+    same name thus ends the choice too.
+  - A limit stays. The value of a constant of the file can be an object
+    of a class of the file. The compiled part reads the constant, and a
+    call of a method of the object fails there.
+- **A constant of the interpreter alone.** The code that the
+  interpreter runs can define a constant: the file of a `load`, or the
+  file of an `autoload`. The compiled part does not have such a
+  constant. spinel warns at one read of it
+  (`uninitialized constant NAME: defined nowhere in the program`), and
+  its binary raises `NameError` at each read.
+  - In a program with a place for the interpreter, each read of such a
+    constant goes to the interpreter (`undefined.rb`).
+    `Words::LIST` becomes
+    `::Fluxpinel.eval_with(self, "Scope", "Words::LIST", nil, nil, PATH, LINE)`.
+  - The interpreter reads the constant with the classes and modules
+    around the place. An `autoload` of the constant runs there. A
+    constant that the interpreter does not have raises `NameError`.
+  - spinel names the constant as the program names it. The reads are
+    the nodes with that text, in each file of the program. A read of a
+    constant under such a constant goes to the interpreter as a whole.
+  - The rewrite of the reads comes before the rules of a round. A
+    refusal can come from such a read, as spinel does not know the type
+    of its value. Such a refusal thus waits for the next run.
+  - The operand of `defined?` stays as it is. So does the name of a
+    class or of a module in its definition.
+  - spinel warns in the same way of a constant that the program
+    assigns, when it does not know the type of the value.
+    `LIST = Words::ALL.sort` is such an assignment, with `Words::ALL` a
+    constant of the interpreter alone. spinel then names `LIST`, and the
+    interpreter does not have it. A program with such an assignment has
+    no choice.
+  - A call of `const_get` with the name of such a constant stays in the
+    compiled part, and raises `NameError`.
+- **The constants.** spinel keeps a constant of the program in a C
+  variable, and no table of the kernel names it. The first round with a
+  rewrite thus adds a statement after each assignment of a constant
+  (`consts.rb`). `LIMIT = 10` becomes
+  `LIMIT = 10; ::Fluxpinel.constant(::Object, "LIMIT", LIMIT)`.
+  - The call gives the constant to the interpreter (section 3.6.5).
+    spinel boxes the value as it knows the constant, so nil stays nil.
+    The constant keeps its type in native code.
+  - An object is the same object on the two sides.
+  - The statement follows `NAME = value` and `NAME ||= value`, at the
+    top level or in the body of a class or of a module. In a body, the
+    module of the call is `self`.
+  - Any other assignment stays as it is, such as one under an `if`. The
+    interpreter does not see such a constant, and a read of it there
+    raises `NameError`.
+  - `Mod::NAME = value` stays as it is too. A statement for it would run
+    the text of `Mod` again, which can be a call. It would also read
+    `Mod::NAME` from outside of the module, and that read raises
+    `NameError` for a private constant.
+  - The build does not read the C variable. The name of the variable
+    depends on the other constants of the program. Its type does not
+    tell nil: the variable of `NONE = nil` is an `sp_int` of 0.
+- **No choice.** The binary is the one of a compile with no `--select`,
+  and the command tells the reason, in these cases:
+  - A place has no rule, or its rule leaves it.
+  - The choice does not find the node of a place.
+  - The line of a place has two nodes that the rule can take.
+  - spinel refuses a place in a file that is not a file of the program.
+  - spinel does not keep a constant that the program assigns, as the
+    value comes from a constant of the interpreter alone.
+  - A compiled file reads a class or a module of a file that an
+    `autoload` of a path of the run can load.
+  - spinel fails on the rewritten program.
+  - A file of the program is not under the directory of the command,
+    and is no file of a gem.
+  - The path of the main file is not a path from that directory, or it
+    has a `..` or a link.
+- **The stage.** The choice changes no file of the user. spinel reads the
+  program from a directory of the build that has each file at its path
+  from the directory of the command (`stage.rb`).
+  - A file with a rewritten place is a copy with the new text. A file
+    with a statement for a constant is a copy too.
+  - A file that requires a copy is a copy too. spinel resolves a
+    `require_relative` from the real path of the file that has it, so
+    only a copy leads to a copy.
+  - Any other file is a link to the file of the user. spinel follows the
+    link, so the file keeps its path.
+  - The main file is a copy from the start. It gets
+    `require "fluxpinel"` before its first statement, on the line of
+    that statement.
+- **The gems of RubyGems.** The files of the gems that the program
+  requires are files of the choice, so a rule takes a place in a gem.
+  - The directory of the gem `GEM-VERSION` is `.gems/GEM-VERSION` in the
+    stage. spinel takes the lib directories of the stage with `-I`, so a
+    require of a name of a gem finds the file of the stage.
+  - A file of the user under `.gems` of the directory of the command
+    ends the choice.
+  - The table of the binary has each file of the directories of the
+    gems, and `$LOAD_PATH` has their lib directories, as in a binary
+    with no `--select` (section 3.3.21). A file of a gem in the native
+    part is loaded from the start: a require of it from the interpreter
+    runs nothing.
+  - The directories of the build go in `$LOAD_PATH` when the
+    interpreter starts (`fx_start_steps`, `src/main.c`). A file that the
+    interpreter runs from the top level of the native part thus
+    requires a gem. The native part gives the runtime its own
+    directories before that, for a require of a name that the program
+    makes when it runs.
+  - A file of a gem in the native part has its place on the machine of
+    the build as `__dir__` and `__FILE__`. A read of a data file by such
+    a path reads the disk, and not the table. A path of an `autoload`
+    that the gem makes from its place names the disk too. The binary
+    thus needs the gem at the same path when it runs. The command tells
+    the first such line, and the count of the lines.
+  - `--select` thus gives up a property of the binary for such a gem. A
+    compile with no `--select` makes a binary that needs no gem on the
+    machine: the interpreter runs all of the program, and reads each
+    file of the gem from the table (section 3.3.21).
+- **The paths of a copy.** spinel makes `__FILE__` and `__dir__` from
+  the real path of the file that it reads. A copy thus gets the two as
+  text: the path of the file of the user, and its directory
+  (`copy.rb`). `__FILE__` of the main file stays, as spinel gives it the
+  path of the command line. The text of a copy thus does not have the
+  bytes of the file of the user. A file becomes a copy before the choice
+  finds a node in it, so the bytes of an edit are those of the copy.
+- **A require with a path that spinel computes.** spinel resolves
+  `require File.join(__dir__, "b")` when it compiles. In the argument of
+  such a require, `__FILE__` and `__dir__` stay in a copy. spinel then
+  makes the path from the stage, and reads the file of the stage, which
+  can be a copy with a rewrite. The load graph tells which requires
+  spinel resolves: a site with a file as its target.
+  - A site has a line and no column. A line can also have a require of
+    a path that the program makes when it runs, whose argument runs. On
+    such a line, the two get their text in each require.
+- **The binary.** The program is the kernel of the binary
+  (`FX_KERNEL_PROGRAM`, section 3.6.5). The last run of spinel writes
+  the C file of the kernel, and the build then goes on as the build of
+  a native part does (`lib/fluxpinel/xpin/native_part.rb`).
+  - The table has the files of the program as the user wrote them. The
+    interpreter reads the source of a native file for the fill
+    (section 3.3.19), and it takes a `require` of such a file as done.
+  - `FX_PROGRAM_NAME` is the path of the main file as the user gave it.
+    It is the `$0` of the code that the interpreter runs. The binary
+    has no `FX_PROGRAM`: its interpreter has no main file to run.
+  - The binary reads no option, no `RUBYLIB` and no gem directory, as
+    the other binaries of `xpin compile`.
+- **The limits.** These points differ from CRuby:
+  - The two limits of a kernel that is the whole program apply
+    (section 3.6.5): a top-level `if __FILE__ == $0` does not run, and
+    `$0` is the empty String in native code.
+  - A backtrace names a copy that is not the main file by its path in
+    the directory of the build. spinel has no option that gives a file
+    another name.
+  - The interpreter runs its own copy of a method of the top level. It
+    has no copy of a method that names a global variable or an instance
+    variable of the top level (section 3.3.19).
+  - A constant that is a typed container keeps its kind in the
+    interpreter (section 3.5).
+  - The limits of the boundary apply to the code that the interpreter
+    runs (sections 3.6.3 and 3.6.6).
+- **`--ext-class A,B`.** The user names the classes of the table of the
+  methods that the interpreter calls (section 3.6.6).
+  - With no option, the table has all classes. Each public method is
+    then a root of the program for spinel. spinel also compiles a method
+    that the program does not call, and no rule takes a refusal in such
+    a method.
+  - With the option, the table has the named classes only. spinel
+    compiles a method of another class only when the program calls it.
+  - The code that the interpreter runs then calls no method of another
+    class of the native part. Such a call raises NoMethodError when the
+    binary runs, and `new` of such a class raises NotImplementedError.
+    `respond_to?` answers false for such a method. The name of the class
+    and the instance variables of its objects stay visible.
+  - The build does not choose the list itself. It does not know what
+    the code of the interpreter calls, and a wrong list is a failure at
+    the run. A program with no option gives the right answer in all
+    cases.
+  - When the choice ends at a refusal with no rule, the build runs
+    spinel once more with the classes and modules around the places for
+    the interpreter (`select/table.rb`). When spinel compiles the
+    program so, the command tells that list. The list is where the user
+    starts, and the user is the judge of it.
+  - The command tells no list when the refusal comes before the choice
+    has a place for the interpreter. The user can name classes all the
+    same.
+  - A name takes no `::` at its start, so a class of the top level has
+    no name here when a class in a module has the same last name.
+  - spinel fails for a name that is no class of the program, and the
+    command tells it as the reason for no choice.
+- **`--rewritten DIR`.** The stage is the new directory `DIR`, and the
+  command leaves it there. The command fails when `DIR` exists.
+- **`--dry-run`.** The command stops after the choice and makes no
+  binary. The C compiler does not run on the interpreter, so the command
+  takes about a second. Its lines are on stdout. The last line tells the
+  form of the binary:
+  - spinel compiles the program, and the binary has no interpreter. The
+    line names `--int-overflow promote` when spinel needs that option.
+  - spinel compiles the rest of the program, and the binary has the
+    interpreter for the places of the lines before.
+  - The interpreter runs all of the program, with the reason.
+- **A new rule.** A rule is one file of `rules/` and one row of
+  `Rules::ALL`. It reads the node and the file of the node only.
+  1. Run `make select-agree` (section 4.1). The file
+     `build/select-agree/reasons.tsv` counts the programs for each reason
+     that ends the choice. Choose a kind of place from it.
+  2. Write the rule. `takes?` reads the refusal. `target` gives the kind
+     and the name of its node. `rewrite` gives the new text of the node,
+     or the reason to leave the node. Use `EvalWith.edit` for a node
+     that the interpreter runs with the locals of its place.
+  3. Run `xpin compile --select --dry-run --rewritten DIR FILE` on a
+     program with such a place. Read the new text in `DIR`.
+  4. Add a program to `test/xpin/select` and its checks to
+     `test/xpin.rb`.
+  5. Run `make select-agree` again. The diff of `tools/select_agree.txt`
+     shows the programs that the rule adds. A name that leaves the list
+     is a program that the rule breaks.
+- **The check.** `test/xpin.rb` compiles the programs of
+  `test/xpin/select`. Three runs give the same output: the program under
+  CRuby, the binary, and the files of `--rewritten` under CRuby with
+  `kernel/fluxpinel_cruby.rb`. The third run tells a fault of the rewrite
+  from a fault of the binary.
 
 ### 3.4 User classes
 
@@ -1423,13 +1900,37 @@ others). A class that the walker defines has no place in those tables.
 Fluxpinel gives walker classes their own object kind (`src/object.c`):
 
 - **Class.** A `FxClass` holds the method table, the singleton method
-  table, the included and extended modules, the constants and the ivar
-  slot names. Its runtime id starts at `FX_CLS_BASE` (0x100000), far
+  table, the entries of its ancestors, the
+  constants and the ivar slot names. Its runtime id starts at
+  `FX_CLS_BASE` (0x100000), far
   above the ids of AOT classes. A builtin class (Integer, Object,
   StandardError, ...) gets a `FxClass` on first use, with the builtin
   hierarchy, so that a program can reopen it. An alias of a builtin
   method is an entry that calls the builtin method by its name, with the
   visibility that Kernel gives it.
+- **Ancestors.** A class or a module keeps a list of entries
+  (`FxEntry`): itself, then the modules that it includes. The list of
+  the superclass follows it. An `include` or a `prepend` adds the entries
+  of the module at that time, with the rule of CRuby
+  (`fx_include_module`, `fx_prepend_module`), and an entry keeps its
+  place. Thus a module can be in the ancestors two times. A class with a
+  prepended module has an entry before the modules and a second entry
+  after them, which has the methods. A module keeps the entries that
+  stand for it in other lists, so a later `include` or `prepend` into
+  the module reaches those lists. A `super` goes on from the entry of
+  its method (`fx_find_super`): the frame keeps the entry that a `super`
+  found. For a method of a call, it is the first entry of the owner that
+  was there at the call.
+- **Class methods.** The singleton class of a class (`fx_meta_of`) has
+  a list of entries too. Its superclass is the singleton class of the
+  superclass, then Class or Module. An `extend` is an `include` into the
+  singleton class. An entry of a singleton class reads the singleton
+  method table of its class (`fx_entry_table`). The lookup of a class
+  method (`fx_find_smethod`) goes along the entries up to the last
+  singleton class. A builtin method of Class or Module comes next, then
+  a method that the program gives to Class, Module or Object. A `super`
+  in a class method goes along all the entries, and stops at Class or
+  Module when the builtin class has the method.
 - **Object.** A `FxObject` is `{ cls_id, sp_PolyArray *iv }` on the spinel
   heap, allocated with `sp_gc_alloc` and a scan function. It starts with
   the class id, as an AOT object does. An instance of Object (`main`,
@@ -1451,7 +1952,11 @@ Fluxpinel gives walker classes their own object kind (`src/object.c`):
   the globals that the program assigned, not in the order of CRuby.
 - **Constants.** A bare name looks in the lexical scopes but the top
   level, then in the ancestors of the innermost one, then in Object, then
-  in the builtin classes. A top-level `def` defines a method of Object.
+  in the builtin classes. The lexical scopes of a place are the class
+  bodies around it, as in CRuby: the body of `class A::B` does not look
+  in `A`. A frame keeps them (`FxNest`). A def, a block and a String of
+  an eval have the scopes of the place where they are written. A
+  top-level `def` defines a method of Object.
 - **Freeze.** `freeze` on an object sets the frozen bit of its heap
   header, and an ivar write to a frozen object raises FrozenError. A class
   keeps its own frozen flag.
@@ -1771,21 +2276,59 @@ functions (`src/host.c`), and a kernel does `require_relative` of it:
 - `Fluxpinel.eval(src)` does the same for a String.
 - `Fluxpinel.call(obj, name, args)` calls a method of a value of Fluxpinel. The poly
   dispatch of AOT code does not know the classes of Fluxpinel.
+- `Fluxpinel.constant(mod, name, value)` gives a constant of the module
+  `mod` to Fluxpinel. A constant of the kernel is a C variable, and
+  Fluxpinel reads none of them (section 3.3.22).
+- `Fluxpinel.eval_with(recv, scope, src, names, values, path, line)`
+  runs the String `src` as code at a place of the kernel.
+  - `self` is `recv`.
+  - `scope` has the paths from the top level of the classes and modules
+    around the place, the outermost first, such as `"A A::B"`. The last
+    one is the lexical class. The code reads its constants in each of
+    them. A `def` of the code makes a public method of the lexical
+    class, as a `def` in a method body does.
+  - `names` and `values` are two Arrays: the names of the locals of the
+    place, and their values at the call. The code reads those locals. A
+    write of one of them stays in the code.
+  - `path` and `line` name the place in a backtrace.
+  - Each call parses the String again, as `eval` does.
 - `Fluxpinel.session` and `Fluxpinel.feed(session, line)` run a console
   session (section 5.1).
+
+Fluxpinel starts after the top level of the kernel. A call of one of these
+functions from the top level or from a class body of the kernel starts
+Fluxpinel at that call (`fx_start`, `src/main.c`). Threads of the kernel can
+make the first call at the same time. One thread runs the start, and each
+other thread waits for the end of the start.
+
+With `KERNEL_PROGRAM=1`, the kernel is the whole program: the binary runs
+the top level of the kernel with `ARGV`, and it runs no script and calls no
+entry. spinel compiles the kernel as a library (`--ext-init`), so two points
+differ from CRuby:
+
+- spinel drops a top-level `if __FILE__ == $0` statement of the kernel. The
+  body of the statement does not run.
+- `$0` is the empty String in the kernel.
 
 `kernel/fluxpinel_cruby.rb` gives the same functions under CRuby, so the
 same program runs there for the answer of a test.
 
 ### 3.6.6 Limits of the exports
 
-- A private method has no row in the table. A binary of `xpin build`
-  fills such a method in from its source (section 3.3.19).
+- A private method has no row in the table, and a method of the top
+  level has none either. A binary of `xpin build` fills such a method in
+  from its source (section 3.3.19).
 - `--ext-class all` makes each public method a root of the program.
   spinel can then refuse a program that it compiles with no flag. Name
-  the classes in that case (`KERNEL_EXT_CLASS`).
+  the classes in that case (`KERNEL_EXT_CLASS` of `make host`,
+  `--ext-class` of `xpin compile --select`).
 - The kernel names only its own classes in `sp_class_to_s`.
   `kernel_prelude.h` works around this.
+- For a builtin class that the kernel reopens (`class Object`),
+  Fluxpinel uses its own class of that name. Fluxpinel reads a constant
+  that the kernel gives it with `Fluxpinel.constant`. Fluxpinel does not
+  read the rows of a method that the kernel adds to the builtin class. A
+  call of such a method from Fluxpinel raises NoMethodError.
 - A script does not replace a method that AOT code calls directly
   (section 5.1).
 
@@ -1862,6 +2405,26 @@ spinel, so the list tells which refusals the interpreter covers.
   answer.
 - **The programs that are not stable.** `tools/reject_unstable.tsv` names
   them with the reason. The tool does not run them.
+
+The same programs are the material for the rules of the choice of the
+build (section 3.3.22). `make select-agree` runs `xpin compile --select`
+on each one (`tools/select_agree.rb`). The tool reads the command and the
+binary only, so another way of the choice gets the same counts.
+
+- **The form.** `--dry-run` tells the form of the binary of each program,
+  with no build. This step takes seconds.
+- **The build.** A program that spinel compiles with the interpreter for
+  some places gets a build. Its binary runs against CRuby, as
+  `tools/reject.rb` does it. The interpreter runs all of each other
+  program, and `tools/reject_agree.txt` covers that.
+- **The list.** `make select-agree` writes `tools/select_agree.txt`: the
+  names of the built programs that give the CRuby answer, each with the
+  count of its places. A new rule adds names.
+- **The reasons.** `build/select-agree/reasons.tsv` counts the programs
+  for each reason that ends the choice. A reason with many programs is a
+  place for a new rule.
+- **The time.** Each build runs the C compiler on the interpreter. `make
+  test` and the CI thus do not run this target.
 
 ### 4.2 The libraries of IRB
 
@@ -2042,11 +2605,16 @@ kernel. It does not see these things of the kernel, which are C variables:
 
 - the locals of the AOT method
 - a global variable that AOT code assigns
-- a constant that is not a class or a module
+- a constant that is not a class or a module, unless AOT code gives it
+  with `Fluxpinel.constant` (section 3.6.5)
 
 A global variable of the string is in the table of Fluxpinel (section
 3.3.4). AOT code does not see it. `eval` with a binding needs the locals,
 so it needs a change to spinel.
+
+`Fluxpinel.eval_with` is the call for a String that reads locals (section
+3.6.5). AOT code gives the names and the values of those locals with the
+call. The String does not write a local of AOT code.
 
 ### 5.3 Dynamic dispatch
 
@@ -2119,7 +2687,8 @@ the code that stays Ruby at run time.
 
 - **The entry.** `KERNEL_MAIN` names a method that takes the arguments of
   the command (`def self.start(argv)`). Fluxpinel starts after the top
-  level of the kernel, so the entry is the first place that calls it.
+  level of the kernel, unless the top level calls it first (section
+  3.6.5).
 - **Pages from the interpreter.** The entry calls `Fluxpinel.load` one
   time for the components of the user interface. The answer is a value
   of the walker (a module). For each request, compiled code makes the
@@ -2242,10 +2811,6 @@ These facts apply to spinel commit `ffac8340d`.
   Fluxpinel both fail under `SPINEL_GC_STRESS=2`. AOT code meets it less often,
   since a literal there is a static String (`gc_minor_thread_local_slot`
   passes AOT and fails Fluxpinel under the stress mode).
-- A class keeps one lexical parent, the scope of its first definition.
-  In CRuby, the lexical scope belongs to each class body: the body of
-  `class A::B` does not search `A`. Fluxpinel searches `A` there
-  (`class_new_superclass_order`).
 - The runtime shows a class value by its name, through
   `fx_class_name_hook`. Thus `p K` for a Struct class with
   `keyword_init: true` shows `K`, but CRuby shows `K(keyword_init: true)`.

@@ -33,6 +33,7 @@ class Set
     native_func :enter_hash, [:any], :int, "sp_poly_recur_enter_hash"
     native_func :leave, [:int], :nil, "sp_poly_recur_leave"
   end
+  private_constant :RecursionGuard
 
   # Set[1, 2, 3] builds a Set from the given elements (CRuby's Set.[]).
   def self.[](*args)
@@ -41,8 +42,10 @@ class Set
 
   def initialize(enum = nil)
     @data = []
+    @hashes = []
     @index = nil
     @ident = false
+    @iter = 0
     if enum
       Set.check_enum(enum)
       # materialize first: the operand may be an Enumerator (or any other
@@ -61,8 +64,43 @@ class Set
   # dup and clone must not share the element array with the original. A copy
   # compares its elements as the original does.
   def initialize_copy(orig)
-    adopt(orig.to_a, orig.compare_by_identity?)
+    # (dup copies the ivars: a copy taken inside a walk is not under it)
+    @iter = 0
+    copy_members_of(orig)
   end
+
+  # The hashes this Set's members joined with and its index (see
+  # find_member), and a copy taking both over from the Set it is made of, as
+  # CRuby's copy of a Set copies its table: a member changed since it joined
+  # stays where it was.
+  def member_hashes
+    @hashes
+  end
+  protected :member_hashes
+
+  def member_index
+    @index
+  end
+  protected :member_index
+
+  def copy_members_of(orig)
+    idx = orig.member_index
+    # (pushed one by one: @data assigned what to_a answers, a copy of @data,
+    # would have its type depend on itself and widen to a boxed value)
+    members = []
+    orig.to_a.each { |x| members.push(x) }
+    install(members, orig.member_hashes.dup, idx ? idx.dup : nil, orig.compare_by_identity?)
+    self
+  end
+  protected :copy_members_of
+
+  def install(members, hashes, idx, ident)
+    @data = members
+    @hashes = hashes
+    @index = idx
+    @ident = ident
+  end
+  private :install
 
   # compare_by_identity makes the Set find its elements by equal? rather than
   # by eql? and hash, as CRuby's does. Spinel's identity is CRuby's for an
@@ -72,8 +110,10 @@ class Set
   def compare_by_identity
     return self if @ident
     check_frozen
+    check_iterating("compare_by_identity during iteration")
     @ident = true
     @index = nil
+    @hashes = []
     self
   end
 
@@ -82,17 +122,46 @@ class Set
   end
 
   # The members of an identity Set are found by equal?, of any other by hash
-  # and then equal? or eql?, as CRuby's Set finds them: through @index past
-  # eight members, along @data up to eight. In @index a member changed after
-  # it joined is looked for under the hash it had then, until reset.
+  # and then equal? or eql? -- asked of the object looked for, with the
+  # member as its argument, as CRuby's table compares the key it is asked
+  # for against the one it holds -- as CRuby's Set finds them: through @index past
+  # eight members, along @data up to eight. Either way a member changed after
+  # it joined is looked for under the hash it had then, until reset: @hashes
+  # keeps, beside each member of @data, the hash it joined with (a Set that
+  # has an @index or compares by identity keeps none).
   def find_member(x)
     return @data.any? { |e| e.equal?(x) } if @ident
     idx = @index
     return idx.key?(x) if idx
-    h = x.hash
-    @data.any? { |e| e.hash == h && (e.equal?(x) || e.eql?(x)) }
+    !walk_find(x, x.hash).nil?
   end
   private :find_member
+
+  # Where along @data the member that x (whose hash is h) names is, or nil.
+  def walk_find(x, h)
+    hs = @hashes
+    _i = 0
+    n = @data.size
+    while _i < n
+      if hs[_i] == h
+        e = @data[_i]
+        return _i if e.equal?(x) || x.eql?(e)
+        # (the walk goes on over the Set as an eql? left it)
+        n = @data.size
+      end
+      _i += 1
+    end
+    nil
+  end
+  private :walk_find
+
+  # The hashes the given members have now.
+  def hashes_of(members)
+    hs = []
+    members.each { |m| hs.push(m.hash) }
+    hs
+  end
+  private :hashes_of
 
   # The member that leaves @data is the one the lookup found: @index maps
   # each member to itself, and the walk stops on it. Float::NAN, which is not
@@ -108,8 +177,8 @@ class Set
       m = idx.delete(x)
       i = @data.rindex { |e| e.equal?(m) }
     else
-      h = x.hash
-      i = @data.rindex { |e| e.hash == h && (e.equal?(x) || e.eql?(x)) }
+      i = walk_find(x, x.hash)
+      @hashes.delete_at(i) if i
     end
     @data.delete_at(i) if i
   end
@@ -134,17 +203,51 @@ class Set
   # Set's. The index is built before anything is replaced, so a #hash that
   # raises leaves the Set as it was.
   def adopt(members, ident)
-    idx = (ident || walk_size?(members.size)) ? nil : index_of(members)
+    walk = !ident && walk_size?(members.size)
+    idx = (ident || walk) ? nil : index_of(members)
+    hs = walk ? hashes_of(members) : []
     @data = members
+    @hashes = hs
     @index = idx
     @ident = ident
   end
   private :adopt
 
+  # Members a filter has kept, in the order they had: each stays under the
+  # hash it joined with, as CRuby's Set deletes the others from its table.
+  def keep_members(kept)
+    idx = @index
+    if idx && !@ident && idx.size == @data.size
+      # (the index holds the members in @data's order)
+      j = 0
+      idx.delete_if do |k, _v|
+        gone = true
+        if j < kept.size && kept[j].equal?(k)
+          j += 1
+          gone = false
+        end
+        gone
+      end
+      @data = kept
+      return
+    end
+    return adopt(kept, @ident) if @ident || idx
+    hs = []
+    j = 0
+    kept.each do |x|
+      j += 1 while j < @data.size && !@data[j].equal?(x)
+      hs.push(j < @hashes.size ? @hashes[j] : x.hash)
+      j += 1
+    end
+    @data = kept
+    @hashes = hs
+  end
+  private :keep_members
+
   # A new Set of this one's class that compares as it does, holding its
   # members: what CRuby's dup gives the combining operators.
   def same_kind_copy
-    return self.class.new(@data) unless @ident
+    return self.class.new(@data).copy_members_of(self) unless @ident
     # (an identity Set's copy stays a Set: compare_by_identity on a value of
     # any Set class is no call the compiler takes)
     r = Set.new
@@ -160,6 +263,17 @@ class Set
     raise FrozenError, "can't modify frozen Set: #{inspect}" if frozen?
   end
 
+  # While #each walks the Set (@iter counts the walks it is inside, as
+  # CRuby's iter_lev does) no member may join, and nothing may replace or
+  # rehash the members: add and add? of a new member, merge, replace, reset
+  # and compare_by_identity raise RuntimeError with CRuby's messages. A
+  # member the Set already holds may be added again, and delete and clear
+  # are allowed, as in CRuby.
+  def check_iterating(what)
+    raise RuntimeError, what if @iter > 0
+  end
+  private :check_iterating
+
   # An unfrozen String joins as a frozen copy, as CRuby's Set (and a Hash, for
   # its keys) takes it: changing the String afterwards changes neither the
   # member nor whether the Set holds it, and the member itself is frozen. A
@@ -169,7 +283,7 @@ class Set
   # @data, whose elements are boxed: asked of x, where x is a user object's
   # own type, frozen? would mark that class as one whose instances can be
   # frozen, and guard every store to its ivars.
-  def push_member(x)
+  def push_member(x, h)
     @data.push(x)
     return if @ident
     e = @data[-1]
@@ -180,25 +294,48 @@ class Set
       idx[k] = k
     elsif !walk_size?(@data.size)
       @index = index_of(@data)
+      @hashes = []
+    else
+      @hashes.push(h)
     end
   end
   private :push_member
 
+  # x joins unless the Set holds it already, which the answer tells. Its
+  # hash is taken once, before it joins: a Set that joins itself is kept
+  # under the hash it had without that member, as CRuby's is.
+  def join_member(x)
+    if @ident || @index
+      return false if find_member(x)
+      push_member(x, 0)
+    else
+      h = x.hash
+      return false unless walk_find(x, h).nil?
+      push_member(x, h)
+    end
+    true
+  end
+  private :join_member
+
   def add(x)
     check_frozen
-    push_member(x) unless include?(x)
+    if @iter > 0
+      check_iterating("can't add a new item into set during iteration") unless find_member(x)
+      return self
+    end
+    join_member(x)
     self
   end
-
-  def <<(x)
-    add(x)
-  end
+  alias << add
 
   # add? returns nil when the element was already present.
   def add?(x)
     check_frozen
-    return nil if include?(x)
-    push_member(x)
+    if @iter > 0
+      check_iterating("can't add a new item into set during iteration") unless find_member(x)
+      return nil
+    end
+    return nil unless join_member(x)
     self
   end
 
@@ -226,11 +363,19 @@ class Set
     # CRuby's Set#each answers an Enumerator when called without a block; the
     # yield below would raise LocalJumpError instead (#3624).
     return @data.dup.each unless block_given?
-    _i = 0
-    while _i < @data.size
-      x = @data[_i]
-      yield x
-      _i += 1
+    @iter += 1 unless frozen?
+    begin
+      _i = 0
+      while _i < @data.size
+        x = @data[_i]
+        yield x
+        # A member the block deleted (this one or an earlier one) moved what
+        # follows into its place: the walk stays, so that each remaining
+        # member is yielded once, as CRuby's walk of its table yields them.
+        _i += 1 if _i < @data.size && @data[_i].equal?(x)
+      end
+    ensure
+      @iter -= 1 unless frozen?
     end
     self
   end
@@ -248,6 +393,7 @@ class Set
     check_frozen
     @data = []
     @index = nil
+    @hashes = []
     self
   end
 
@@ -292,10 +438,16 @@ class Set
     end
     t = Set.new
     r.each { |v| t.add(v) }
+    # (the members are replaced, which a walk forbids, only after the block
+    # saw them all and the new table is filled, as CRuby's collect! builds
+    # its new set before it replaces: an error from a mapped value's hash
+    # comes first, then the refusal)
+    check_iterating("cannot replace set during iteration")
     @data = []
     @index = nil
+    @hashes = []
     @ident = false
-    t.each { |v| push_member(v) }
+    t.each { |v| push_member(v, v.hash) }
     self
   end
   alias collect! map!
@@ -310,7 +462,7 @@ class Set
       r.push(x) if yield(x)
       _i += 1
     end
-    adopt(r, @ident)
+    keep_members(r)
     self
   end
 
@@ -324,7 +476,7 @@ class Set
       r.push(x) unless yield(x)
       _i += 1
     end
-    adopt(r, @ident)
+    keep_members(r)
     self
   end
 
@@ -339,7 +491,7 @@ class Set
       r.push(x) if yield(x)
       _i += 1
     end
-    adopt(r, @ident)
+    keep_members(r)
     @data.size == n ? nil : self
   end
   alias filter! select!
@@ -355,12 +507,13 @@ class Set
       r.push(x) unless yield(x)
       _i += 1
     end
-    adopt(r, @ident)
+    keep_members(r)
     @data.size == n ? nil : self
   end
 
   def merge(enum)
     check_frozen
+    check_iterating("cannot add to set during iteration")
     Set.check_enum(enum)
     # materialize first: a Range (or any other Enumerable) reaching this poly
     # slot does not dispatch #each through it (#3619)
@@ -372,13 +525,15 @@ class Set
   # CRuby's initialize_copy does.
   def replace(enum)
     check_frozen
+    check_iterating("cannot replace set during iteration")
     Set.check_enum(enum)
     if Set === enum
-      adopt(enum.to_a, enum.compare_by_identity?)
+      copy_members_of(enum)
       return self
     end
     @data = []
     @index = nil
+    @hashes = []
     Set.elements(enum).each { |x| add(x) }
     self
   end
@@ -388,6 +543,7 @@ class Set
   # have become eql? are one. An identity Set's members do not change.
   def reset
     check_frozen
+    check_iterating("reset during iteration")
     return self if @ident
     t = []
     idx = {}
@@ -398,6 +554,7 @@ class Set
     end
     @data = t
     @index = walk_size?(t.size) ? nil : idx
+    @hashes = walk_size?(t.size) ? hashes_of(t) : []
     self
   end
 
@@ -408,12 +565,25 @@ class Set
     self
   end
 
+  # Enumerable#to_set of a value of several types (the compiler's rewrite of
+  # `x.to_set`): one with no Enumerable behind it has no to_set at all, the
+  # NoMethodError CRuby raises, where Set.new said "value must be enumerable".
+  def self.__sp_to_set(x, &blk)
+    unless x.is_a?(Enumerable)
+      d = x.nil? ? "nil" : x == true ? "true" : x == false ? "false" : "an instance of #{x.class}"
+      raise NoMethodError.new("undefined method 'to_set' for #{d}", :to_set, receiver: x)
+    end
+    new(x, &blk)
+  end
+
   # The combining ops reject a non-enumerable operand with ArgumentError rather
   # than letting the #each/#include? call fail as NoMethodError, matching CRuby.
   def self.check_enum(x)
     # a Range reaching this poly slot answers respond_to?(:each) with false,
-    # though its members are exactly what every caller here iterates (#3619)
-    raise ArgumentError, "value must be enumerable" unless x.respond_to?(:each) || x.is_a?(Range)
+    # though its members are exactly what every caller here iterates (#3619).
+    # An Enumerable passes whether or not it has an #each, as CRuby asks for
+    # #each_entry: one with none raises NoMethodError for #each when walked.
+    raise ArgumentError, "value must be enumerable" unless x.respond_to?(:each) || x.is_a?(Range) || x.is_a?(Enumerable)
     x
   end
 
@@ -490,11 +660,10 @@ class Set
     return false unless size == other.size
     return false if size > 0 && @ident != (Set === other && other.compare_by_identity?)
     mark = RecursionGuard.enter_eq(self, other)
-    # A pair already being compared answers "equal", which is what lets two
-    # distinct self-containing Sets finish. CRuby answers false here, for a
-    # reason Spinel's Set does not reproduce: CRuby stores the element's hash
-    # while the Set is still empty, and Spinel takes it after the element has
-    # joined, so CRuby's membership probe misses where Spinel's would not.
+    # A pair already being compared answers "equal", which lets a walk that
+    # comes back to it finish. (Two distinct Sets that each hold themselves
+    # are not equal, in CRuby either: each is kept under the hash it had
+    # before it joined, and the other's lookup of it misses.)
     return true if mark < 0
     r = subset?(other)
     RecursionGuard.leave(mark)
@@ -566,21 +735,26 @@ class Set
   end
 
   # Where either side compares by identity, CRuby walks the smaller Set and
-  # asks the other, and walks any other operand and asks this Set. Only a
-  # real Set (Set === other) is asked how it compares: a Set-like object
-  # may answer is_a?(Set) with true and have no compare_by_identity?, as
-  # ruby/spec's SetSpecs::SetLike does, and CRuby tests the class.
+  # asks the other. Only a real Set (Set === other) is asked how it
+  # compares: a Set-like object may answer is_a?(Set) with true and have no
+  # compare_by_identity?, as ruby/spec's SetSpecs::SetLike does, and CRuby
+  # tests the class. Any other operand must be an Enumerable, whose members
+  # (a Hash's [key, value] pairs) CRuby tests against this Set
+  # (`any?(self)`), and anything else is an ArgumentError.
   def disjoint?(other)
-    if @ident || (Set === other && other.compare_by_identity?)
-      Set.check_enum(other)
-      if Set === other && size < other.size
+    if Set === other
+      unless @ident || other.compare_by_identity?
         @data.each { |x| return false if other.include?(x) }
-      else
-        other.each { |x| return false if include?(x) }
+        return true
       end
-      return true
+      if size < other.size
+        @data.each { |x| return false if other.include?(x) }
+        return true
+      end
+    else
+      raise ArgumentError, "value must be enumerable" unless other.is_a?(Enumerable) || other.is_a?(Range)
     end
-    @data.each { |x| return false if other.include?(x) }
+    other.each { |x| return false if include?(x) }
     true
   end
 
@@ -610,52 +784,56 @@ class Set
   end
 
   # divide { |x| key } -> Set of member Sets grouped by the block value.
-  # divide { |x, y| rel } -> Set of member Sets, each a strongly connected
-  # component of the relation graph (mutual reachability, matching CRuby's
-  # tsort-based form; a one-way relation does not merge its endpoints).
+  # divide { |x, y| rel } -> Set of member Sets: two members that hold the
+  # relation both ways are in one subset, and so are any two joined by a
+  # chain of such pairs (CRuby's union-find form). Without a block, an
+  # Enumerator whose block's arity picks the form, as CRuby's.
   def divide(&func)
+    return enum_for(:divide) unless block_given?
+    divide_by(func)
+  end
+
+  # The block's arity is read off a Proc parameter: read off divide's own
+  # &func beside the blockless Enumerator return above, the compiler widened
+  # divide's value to untyped, and a `map` on that value had no Set arm
+  # (Set#map was never emitted) and raised NoMethodError.
+  def divide_by(func)
     if func.arity == 2
-      # 2-arity: strongly connected components of the relation graph (mutual
-      # reachability, matching CRuby's tsort-based form; a one-way relation
-      # does not merge its endpoints). reach is a flat n*n boolean closure.
+      # 2-arity: each unordered pair of members is asked once in each
+      # direction, the second only when the first held, and no member
+      # about itself, in the order CRuby's asks them. parent is a
+      # union-find forest over the members' positions.
       a = @data.dup
       n = a.size
-      reach = []
-      n.times do |i|
-        n.times do |j|
-          rel = i == j
-          rel = true if func.call(a[i], a[j])
-          reach.push(rel)
-        end
-      end
-      n.times do |k|
-        n.times do |i|
-          n.times do |j|
-            reach[i * n + j] = true if reach[i * n + k] && reach[k * n + j]
-          end
-        end
-      end
-      rep = []
-      n.times do |i|
-        ri = i
-        j = 0
-        while j < i
-          if reach[i * n + j] && reach[j * n + i]
-            ri = rep[j]
-            break
+      parent = []
+      n.times { |i| parent.push(i) }
+      i = 0
+      while i < n - 1
+        j = i + 1
+        while j < n
+          if func.call(a[i], a[j]) && func.call(a[j], a[i])
+            ri = divide_root(parent, i)
+            rj = divide_root(parent, j)
+            parent[rj] = ri unless ri == rj
           end
           j += 1
         end
-        rep.push(ri)
+        i += 1
       end
+      # Each subset is of this Set's class and compares as it does, and
+      # the result holds them in the order of their first members, as
+      # CRuby's does.
       groups = {}
+      res = Set.new
       n.times do |i|
-        k = rep[i]
-        groups[k] = self.class.new unless groups.key?(k)
+        k = divide_root(parent, i)
+        unless groups.key?(k)
+          s = @ident ? new_identity_set : self.class.new
+          groups[k] = s
+          res.add(s)
+        end
         groups[k].add(a[i])
       end
-      res = Set.new
-      groups.each_value { |s| res.add(s) }
       res
     else
       # 1-arity: group by the block value. The nil pre-write pins k to a
@@ -673,6 +851,26 @@ class Set
       r
     end
   end
+  private :divide_by
+
+  # An empty Set that compares by identity, for divide's subsets of an
+  # identity Set. (A plain Set, as in same_kind_copy: compare_by_identity on
+  # a value of any Set class is no call the compiler takes.)
+  def new_identity_set
+    r = Set.new
+    r.compare_by_identity
+    r
+  end
+  private :new_identity_set
+
+  # The position that stands for i's subset in divide's union-find forest.
+  def divide_root(parent, i)
+    while parent[i] != i
+      i = parent[i]
+    end
+    i
+  end
+  private :divide_root
 
   # flatten recursively merges nested Set elements into a flat Set. A Set that
   # holds itself has no flat form, so CRuby raises rather than looping.
@@ -704,6 +902,7 @@ class Set
     f = flatten
     @data = []
     @index = nil
+    @hashes = []
     # CRuby replaces the Set with the flat one, which compares by eql?
     @ident = false
     f.each { |y| add(y) }

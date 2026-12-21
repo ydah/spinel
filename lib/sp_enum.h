@@ -86,6 +86,10 @@ typedef struct {
   sp_int bsearch_lo, bsearch_hi, bsearch_mid;
   sp_bool bsearch_waiting;
   sp_RbVal bsearch_result;
+  sp_PolyArray *bsearch_src;             /* a bsearch Enumerator's candidates, the Array's elements, which
+                                             #next / #feed and each with a block search; its items are the
+                                             elements a search visits whose every answer is nil, which the
+                                             Enumerable walks see, as CRuby's collectors answer nil */
   sp_RbVal sub_pat;                      /* a gsub or gsub! Enumerator's pattern, whose each runs
                                              the substitution with its block (sp_enum_gsub_each);
                                              the source is then the receiver (sp_gc_alloc
@@ -102,10 +106,14 @@ typedef struct {
                                              so far by an index walk over a generator or
                                              endless source, one at a time; NULL otherwise */
   sp_int walk_next;                      /* the walk's next index: how far it has read */
+  void *walk_of;                         /* a walker's Enumerator (sp_enum_walker_boxed), which takes
+                                            the generator body's value when the walk ends */
   sp_int walk_base;                      /* the index of walk_buf's first item: a walk stores
                                             the item it reads and the ones after it, so a
                                             long or endless source is not stored whole */
   sp_bool walk_done;                     /* the source has no more items */
+  sp_bool walk_answered;                 /* a walk of this generator ran to its end: gen_result holds
+                                            what the body answered (sp_enum_walk_result) */
   /* (the three below sit in the padding after walk_done: an Enumerator no
      String backs is no larger than before them) */
   sp_bool live;                          /* an sp_EnumStr whose items are laid
@@ -123,12 +131,23 @@ typedef struct {
   sp_bool str_bytewise;                  /* ...a walk reads the byte at its cursor: each_byte, and
                                             each_codepoint over bytes that were ASCII when laid
                                             out, which CRuby walks as bytes */
-  sp_bool str_tail;                      /* allocated as an sp_EnumStr: a live one, or a walk
-                                            copy of one */
+  sp_bool str_tail;                      /* allocated as an sp_EnumStr: a live one, a walk
+                                            copy of one, or one over an Array */
   sp_bool is_aseq;                       /* built by a blockless Numeric#step, Range#step or
                                             Range#%: gen_cap is its sp_ArithSeq (lib/sp_poly_cold.c),
                                             and #class reports Enumerator::ArithmeticSequence
                                             (sp_gc_alloc zero-fills) */
+  struct sp_Fiber *re_home;              /* a generator's: the fiber whose `$~` its block
+                                            reads and writes, the one it was made in
+                                            (sp_fiber_re_home) */
+  unsigned re_thread;                    /* and the thread that made it (sp_thread_cur_id) */
+  const char *insp_meth;                 /* a generator standing for a blockless Enumerable call on
+                                            an object with no each (`b.map`): #inspect shows the
+                                            call, `#<Enumerator: #<B>:map>`, its receiver insp_src
+                                            and its one argument insp_arg when insp_nargs is 1
+                                            (sp_enum_set_insp); NULL otherwise */
+  sp_RbVal insp_src, insp_arg;
+  sp_int insp_nargs;
 } sp_Enumerator;
 
 /* A fresh generator fiber with the Enumerator's captures, or NULL for an
@@ -153,8 +172,12 @@ typedef struct sp_EnumDirect {
 void sp_enum_direct_generate(sp_Fiber *fiber);
 sp_Enumerator *sp_Enumerator_new_direct(sp_EnumDirect *capture, sp_RbVal size);
 sp_Enumerator *sp_enum_fresh_direct_run(sp_Enumerator *source);
+sp_Enumerator *sp_enum_ary_walk(sp_Enumerator *e);
 static inline sp_Enumerator *sp_enum_prepare_run(sp_Enumerator *source) {
   if (source && source->gen == sp_enum_direct_generate) return sp_enum_fresh_direct_run(source);
+  /* (one over an Array lays its items out again if the Array has changed:
+     sp_enum_ary_walk) */
+  if (SP_UNLIKELY(source && source->str_tail)) source = sp_enum_ary_walk(source);
   return source;
 }
 static inline sp_Fiber *sp_enum_run_fiber(sp_Enumerator *source) {
@@ -202,6 +225,7 @@ sp_RbVal sp_aseq_begin(sp_Enumerator *e);
 sp_RbVal sp_aseq_end(sp_Enumerator *e);
 sp_RbVal sp_aseq_step(sp_Enumerator *e);
 sp_bool sp_aseq_exclude_end(sp_Enumerator *e);
+sp_RbVal sp_aseq_receiver(sp_Enumerator *e);
 sp_RbVal sp_aseq_first(sp_Enumerator *e);
 sp_RbVal sp_aseq_last(sp_Enumerator *e);
 sp_PolyArray *sp_aseq_last_n(sp_Enumerator *e, sp_RbVal n);
@@ -216,9 +240,10 @@ static inline sp_bool sp_enum_has_external_cursor(const sp_Enumerator *e) {
   return e && !e->is_chain && !e->is_product;
 }
 
-/* An Enumerator a String handle backs, or one built on it, or a walk copy of
-   either: the Enumerator, then the fields only they use, which no other
-   Enumerator allocates, zeroes or marks (sp_EnumStr_scan) */
+/* An Enumerator a String handle or an Array backs, or one built on the
+   String's, or a walk copy of either: the Enumerator, then the fields only
+   they use, which no other Enumerator allocates, zeroes or marks
+   (sp_EnumStr_scan) */
 typedef struct {
   sp_Enumerator e;
   void *str_h;                           /* the String handle (sp_String *) the items are laid
@@ -240,14 +265,46 @@ typedef struct {
                                             #next reads its byte from: set while the run steps,
                                             NULL before it, after a #peek it has not taken and at
                                             its end */
+  sp_RbVal ary;                          /* the Array a blockless walk over it (each,
+                                            reverse_each, map, select and the other names
+                                            that walk as each does, each_with_index,
+                                            each_slice, each_cons) lays its items out from
+                                            (has_ary) */
+  sp_PolyArray *ary_snap;                /* ...the elements they were laid out from (NULL
+                                            after a #next run ended) */
+  sp_PolyArray *ary_run;                 /* ...what the #next run under way has yielded */
+  sp_PolyArray *ary_win;                 /* ...the each_cons run's last elements read */
+  sp_int ary_arg;                        /* ...the offset or the group size */
+  unsigned char ary_kind;                /* ...SP_ENUM_ARY_* */
+  sp_bool has_ary;                       /* ...set: ary is the Array */
 } sp_EnumStr;
 /* e's fields past the Enumerator's: e->str_tail is set */
 static inline sp_EnumStr *sp_enum_str(sp_Enumerator *e) {
   return (sp_EnumStr *)e;
 }
 
-enum { SP_ENUM_STR_CHAR, SP_ENUM_STR_LINE, SP_ENUM_STR_BYTE, SP_ENUM_STR_CODEPOINT };
+enum { SP_ENUM_STR_CHAR, SP_ENUM_STR_LINE, SP_ENUM_STR_BYTE, SP_ENUM_STR_CODEPOINT, SP_ENUM_STR_GRAPHEME };
 enum { SP_ENUM_DER_PAIRS, SP_ENUM_DER_SLICES, SP_ENUM_DER_CONS };
+/* (the pairs, slices and windows of an Enumerator over an Array are laid
+   out as a derived one's are, by sp_enum_der_items, so their kinds are the
+   same numbers; has_ary tells the two apart) */
+enum { SP_ENUM_ARY_PAIRS = SP_ENUM_DER_PAIRS, SP_ENUM_ARY_SLICES = SP_ENUM_DER_SLICES,
+       SP_ENUM_ARY_CONS = SP_ENUM_DER_CONS, SP_ENUM_ARY_EACH, SP_ENUM_ARY_REV };
+/* An Enumerator over the Array arr (boxed) that reads it as it is walked:
+   its items, laid out from the Array as the kind (SP_ENUM_ARY_*) lays them
+   out (the offset or the group size arg), again whenever the Array has
+   changed since (sp_enum_ary_walk), and a #next run reads the Array a step
+   at a time (sp_enum_ary_pull) (lib/sp_enum_str.c) */
+sp_Enumerator *sp_enum_ary_new(sp_RbVal arr, unsigned char kind, sp_int arg, const char *meth);
+/* #next (peek: #peek) of an Enumerator with e->str_tail set: 1 and its item
+   in *out when it is an each or reverse_each over an Array, 0 for the
+   materialized paths to answer */
+sp_bool sp_enum_ary_pull(sp_Enumerator *e, sp_bool peek, sp_RbVal *out);
+/* ...the #size of one over an Array, from its length now */
+sp_int sp_enum_ary_size(sp_Enumerator *e);
+/* ...the Enumerator src a with_index over it answers with at the end of
+   its #next run e */
+sp_Enumerator *sp_enum_ary_run_source(sp_Enumerator *e, sp_Enumerator *src);
 /* The items of an Enumerator over a String handle, or of one built on such
    an Enumerator, laid out again from the String as it is now
    (lib/sp_cold.c) */
@@ -262,6 +319,7 @@ static inline sp_bool sp_enum_live(const sp_Enumerator *e) {
    laying them out again leaves as they are (lib/sp_cold.c). */
 sp_Enumerator *sp_enum_walk_copy(sp_Enumerator *e);
 static inline sp_Enumerator *sp_enum_walk(sp_Enumerator *e) {
+  if (SP_UNLIKELY(e && e->str_tail && !e->live)) e = sp_enum_ary_walk(e);
   return SP_UNLIKELY(sp_enum_live(e)) ? sp_enum_walk_copy(e) : e;
 }
 /* ...the byte at index i of a bytewise walk's String as it is now */

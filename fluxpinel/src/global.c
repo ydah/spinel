@@ -241,7 +241,7 @@ static sp_RbVal fx_env_hash(void) {
 static void fx_env_update(sp_RbVal hv, int replace) {
   sp_PolyPolyHash *h = sp_poly_as_poly_poly_hash(hv);
   SP_GC_ROOT(h);
-  for (sp_int i = 0; i < h->len; i++)
+  for (sp_int i = 0; i < SP_HLEN(h); i++)
     sp_env_aset(h->keys[h->order[i]], h->vals[h->order[i]], 1);
   if (!replace) return;
   sp_StrStrHash *s = sp_env_to_h();
@@ -363,8 +363,9 @@ static void fx_builtin_consts(void) {
     { "FNM_DOTMATCH", SP_FNM_DOTMATCH }, { "FNM_CASEFOLD", SP_FNM_CASEFOLD },
     { "FNM_EXTGLOB", SP_FNM_EXTGLOB }, { "FNM_SYSCASE", 0 }, { "FNM_SHORTNAME", 0 },
   };
+  FxClass *fconst = fx_builtin("File::Constants");
   for (size_t i = 0; i < sizeof file_ints / sizeof file_ints[0]; i++)
-    fx_const_set(file, sp_sym_intern(file_ints[i].name), sp_box_int(file_ints[i].v));
+    fx_const_set(fconst, sp_sym_intern(file_ints[i].name), sp_box_int(file_ints[i].v));
 
   /* the encoding bits that Regexp#options reports; re.c sets the others */
   FxClass *re = fx_builtin("Regexp");
@@ -385,24 +386,24 @@ static void fx_global_init(void) {
      require (sp_require_preloaded of spinel_parse.c), and splices the
      files of its builtins directory for RbConfig and Gem, which CRuby has
      before the program (sp_splice_named_builtin) */
-  fx_autoload_set(L.object, sp_sym_intern("Set"), "set");
+  fx_autoload_builtin(L.object, sp_sym_intern("Set"), "set");
   /* --disable-gems: neither is defined before the program, as in CRuby
      with no RubyGems (a require of rbconfig or rubygems defines them) */
   if (fx_gems) {
-    fx_autoload_set(L.object, sp_sym_intern("RbConfig"), FX_BUILTINS_DIR "/rbconfig.rb");
-    fx_autoload_set(L.object, sp_sym_intern("Gem"), FX_BUILTINS_DIR "/gem.rb");
+    fx_autoload_builtin(L.object, sp_sym_intern("RbConfig"), FX_BUILTINS_DIR "/rbconfig.rb");
+    fx_autoload_builtin(L.object, sp_sym_intern("Gem"), FX_BUILTINS_DIR "/gem.rb");
   }
   /* ThreadGroup and ObjectSpace: files of the builtins directory that
      spinel splices when a program names them (the finalizers of
      ObjectSpace bind to the runtime with native_func) */
-  fx_autoload_set(L.object, sp_sym_intern("ThreadGroup"), FX_BUILTINS_DIR "/thread_group.rb");
-  fx_autoload_set(L.object, sp_sym_intern("ObjectSpace"), FX_BUILTINS_DIR "/object_space.rb");
-  fx_autoload_set(L.object, sp_sym_intern("MonitorMixin"), FX_BUILTINS_DIR "/monitor_mixin.rb");
+  fx_autoload_builtin(L.object, sp_sym_intern("ThreadGroup"), FX_BUILTINS_DIR "/thread_group.rb");
+  fx_autoload_builtin(L.object, sp_sym_intern("ObjectSpace"), FX_BUILTINS_DIR "/object_space.rb");
+  fx_autoload_builtin(L.object, sp_sym_intern("MonitorMixin"), FX_BUILTINS_DIR "/monitor_mixin.rb");
   /* Enumerator::Lazy: lib/fluxpinel/lazy.rb of Fluxpinel. spinel compiles
      a lazy chain to a loop and has no Lazy object in its runtime. */
-  fx_autoload_set(fx_builtin("Enumerator"), sp_sym_intern("Lazy"), FX_LIB_DIR "/fluxpinel/lazy.rb");
+  fx_autoload_builtin(fx_builtin("Enumerator"), sp_sym_intern("Lazy"), FX_LIB_DIR "/fluxpinel/lazy.rb");
   /* Warning: lib/fluxpinel/warning.rb of Fluxpinel. spinel has none. */
-  fx_autoload_set(L.object, sp_sym_intern("Warning"), FX_LIB_DIR "/fluxpinel/warning.rb");
+  fx_autoload_builtin(L.object, sp_sym_intern("Warning"), FX_LIB_DIR "/fluxpinel/warning.rb");
   /* ARGV: the arguments after the path, as frozen Strings (CRuby 4.0) */
   sp_PolyArray *argv = sp_PolyArray_new();
   SP_GC_ROOT(argv);
@@ -498,7 +499,7 @@ static __attribute__((noreturn)) void fx_tty_raise(void) {
 /* the keywords of IO#raw and IO#raw! */
 static void fx_tty_opts(sp_RbVal kw, int *min, int *time, int *intr) {
   sp_PolyPolyHash *h = sp_poly_as_poly_poly_hash(kw);
-  for (sp_int i = 0; i < h->len; i++) {
+  for (sp_int i = 0; i < SP_HLEN(h); i++) {
     sp_RbVal k = h->keys[h->order[i]];
     const char *kn = k.tag == SP_TAG_SYM ? sp_sym_to_s((sp_sym)k.v.i) : "";
     sp_RbVal v = sp_PolyPolyHash_get(h, k);
@@ -596,7 +597,7 @@ static sp_RbVal fx_popen_close(sp_RbVal io) {
   SP_GC_ROOT_RBVAL(io);
   sp_RbVal pid = fx_popen_pid(io);
   sp_File *f = (sp_File *)io.v.p;
-  if (!sp_File_closed_p(f)) sp_File_close(f);
+  if (!sp_File_closed_p(f)) FX_UNLOCKED(sp_File_close(f));
   if (pid.tag == SP_TAG_INT) {
     sp_PolyPolyHash_delete((sp_PolyPolyHash *)L.popens.v.p, io);
     FX_UNLOCKED(sp_process_waitpid(pid.v.i));
@@ -689,6 +690,9 @@ static int fx_io_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp
         sp_RbVal v;
         FX_UNLOCKED(v = sp_File_flock(io, op | LOCK_NB));
         if (sp_poly_truthy(v)) { *out = v; return 1; }
+        /* a signal that came between two sleeps: its trap runs, or the
+           default SIGINT raises, while the call waits */
+        fx_poll();
         FX_UNLOCKED(sp_sleep(0.001));
       }
     }
@@ -760,7 +764,25 @@ static int fx_io_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp
       }
     }
     int rc;
-    FX_UNLOCKED(rc = buf ? ioctl(fd, req, buf) : ioctl(fd, req, val));
+    int ie = 0;
+#ifdef FIONBIO
+    extern void sp_io_nb_lock(void), sp_io_nb_unlock(void), sp_io_nb_flags_cleared(void);
+    int nb_req = (req == (unsigned long)FIONBIO);
+#endif
+    FX_UNLOCKED({
+#ifdef FIONBIO
+      if (nb_req) sp_io_nb_lock();
+#endif
+      rc = buf ? ioctl(fd, req, buf) : ioctl(fd, req, val);
+      ie = errno;
+#ifdef FIONBIO
+      if (nb_req) {
+        if (rc >= 0) sp_io_nb_flags_cleared();
+        sp_io_nb_unlock();
+      }
+#endif
+    });
+    errno = ie;
     if (rc < 0) {
       int e = errno;
       free(buf);
@@ -1002,7 +1024,7 @@ static int fx_argf_ensure(void) {
 /* The current file is done: closed unless it is $stdin, and ARGF moves on. */
 static void fx_argf_next(void) {
   sp_File *f = (sp_File *)fx_argf.file.v.p;
-  if (fx_argf.file.v.p != fx_gvar_get("$stdin").v.p && !sp_File_closed_p(f)) sp_File_close(f);
+  if (fx_argf.file.v.p != fx_gvar_get("$stdin").v.p && !sp_File_closed_p(f)) FX_UNLOCKED(sp_File_close(f));
   fx_argf.file = sp_box_nil();
 }
 

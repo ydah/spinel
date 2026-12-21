@@ -74,6 +74,11 @@ module OpenSSL
       end
     end
 
+    # The argument count of #digest and #hexdigest, checked as CRuby does.
+    def self.arity(given)
+      raise ArgumentError, "wrong number of arguments (given #{given}, expected 0..1)" if given > 1
+    end
+
     def self.length_of(name)
       raise ArgumentError, "string contains null byte" if name.include?("\0")
       case name.to_s.upcase
@@ -90,9 +95,21 @@ module OpenSSL
 
     # The class-method forms name the algorithm first, except file, which
     # takes the path first; each subclass answers them for its own algorithm.
-    def self.digest(name, data)       = new(name).digest(data)
-    def self.hexdigest(name, data)    = new(name).hexdigest(data)
-    def self.base64digest(name, data) = new(name).base64digest(data)
+    # The data is converted before the object is made, as CRuby does it.
+    def self.digest(name, data)
+      bytes = OpenSSL.send(:comparison_string, data)
+      new(name).digest(bytes)
+    end
+
+    def self.hexdigest(name, data)
+      bytes = OpenSSL.send(:comparison_string, data)
+      new(name).hexdigest(bytes)
+    end
+
+    def self.base64digest(name, data)
+      bytes = OpenSSL.send(:comparison_string, data)
+      new(name).base64digest(bytes)
+    end
     def self.file(path, name)         = new(name).file(path)
 
     # All supported algorithms stream through fixed-size runtime C state.
@@ -141,19 +158,36 @@ module OpenSSL
       self
     end
 
-    # With `data`, the digest of `data` alone, and the object is reset.
-    def digest(data = nil)
-      return Digest.finish(@name, @state) if data.nil?
+    # With `data`, the digest of `data` alone, and the object is reset. A nil
+    # passed in is an argument, and raises; only a call with none reads the
+    # object's state. A splat tells the two apart: a default that marks the
+    # omission is compiled to a sentinel Symbol, which a caller can pass.
+    def digest(*args)
+      Digest.arity(args.size)
+      return Digest.finish(@name, @state) if args.empty?
       reset
-      Digest.raw(@name, data)
+      Digest.raw(@name, args[0])
     end
 
     # unpack1("H*") answers a String, but only a numeric directive types the
     # call, so its answer is boxed; the interpolation types it. #to_s is
     # #hexdigest, and in a program that requires openssl every `x.to_s` on a
     # boxed receiver takes #to_s's type too.
-    def hexdigest(data = nil) = "#{digest(data).unpack1("H*")}"
-    def base64digest(data = nil) = [digest(data)].pack("m0")
+    # Neither form goes through #digest, as CRuby's does not: a subclass's
+    # own leaves #hexdigest (and #to_s) alone.
+    def hexdigest(*args)
+      Digest.arity(args.size)
+      if args.empty?
+        value = Digest.finish(@name, @state)
+      else
+        reset
+        value = Digest.raw(@name, args[0])
+      end
+      "#{value.unpack1("H*")}"
+    end
+
+    # CRuby's takes a nil as no argument here, unlike the two above.
+    def base64digest(data = nil) = [data ? digest(data) : digest].pack("m0")
 
     # The `!` forms answer the digest and reset the object.
     def digest!
@@ -319,8 +353,13 @@ module OpenSSL
     # than answering a hash from the wrong function. HMAC-MD5 is one of
     # those: CRuby has it, the runtime's crypto does not (its MD5 is the
     # digest alone).
+    # The key and the data are converted here, key before algorithm before
+    # data, as CRuby does it: a nil in a String-or-nil slot reaches the
+    # runtime as NULL, which it reads as the empty String.
     def self.hexdigest(algo, key, data)
+      key = OpenSSL.send(:comparison_string, key)
       algo = HMAC.algorithm(algo)
+      data = OpenSSL.send(:comparison_string, data)
       case algo
       when "SHA256" then Crypto.hmac_sha256_hex(key, data)
       when "SHA1"   then Crypto.hmac_sha1_hex(key, data)
@@ -342,7 +381,9 @@ module OpenSSL
     # Same algorithm set and the same refusal as `hexdigest`: whatever one
     # answers, the other answers.
     def self.digest(algo, key, data)
+      key = OpenSSL.send(:comparison_string, key)
       algo = HMAC.algorithm(algo)
+      data = OpenSSL.send(:comparison_string, data)
       case algo
       when "SHA256" then Crypto.hmac_sha256_bin(key, data)
       when "SHA1"   then Crypto.hmac_sha1_bin(key, data)
@@ -363,8 +404,6 @@ module OpenSSL
     end
 
     def self.platform_digest(algo, key, data)
-      key = OpenSSL.send(:comparison_string, key)
-      data = OpenSSL.send(:comparison_string, data)
       Native.hmac_bytes(algo, key, data)
     end
     private_class_method :platform_digest
