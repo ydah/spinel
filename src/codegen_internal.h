@@ -3641,6 +3641,7 @@ void dsend_table_note_use(Compiler *c);
 int dsend_table_used(Compiler *c);
 void emit_dsend_table(Compiler *c, Buf *b);
 void unit_sym_fix(Compiler *c, const char *pre, const char *name, int n);   /* --unit: a static array of Symbols (codegen.c) */
+void unit_sym_unfix(const char *pre, const char *name, int n);   /* --unit: the array was dropped */
 /* the cells the table's guarded rows read, each handed to keep (call_plan.c's settlement) */
 void dsend_table_cells(Compiler *c, void (*keep)(Compiler *, const char *));
 int dsend_builtin_name(Compiler *c, const char *n);   /* a builtin answers the name, on some value or class value */

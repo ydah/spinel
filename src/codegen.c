@@ -13942,6 +13942,11 @@ static void emit_proc_literal_here(Compiler *c, int create, Buf *b) {
                      ? proc_same_body(&g_pbuf.procs, meta_at, meta_n, proc_body_buf.p, pid) : NULL;
   const char *tid = same ? same : pid;
   if (same && meta.count) snprintf(meta.args, sizeof meta.args, "_proc_kinds_%s, _proc_names_%s", tid, tid);
+  /* (a unit fixes the dropped copy's tables no more: they are gone) */
+  if (same && meta.count && g_unit_name) {
+    unit_sym_unfix("_proc_kinds_", pid, meta.count);
+    unit_sym_unfix("_proc_names_", pid, meta.count);
+  }
   if (same) {
     free(proc_body_buf.p);
     fzl_unwind(literals);   /* (the dropped copy's literal uses: the one it reads as keeps its own) */
@@ -30826,6 +30831,14 @@ void unit_sym_fix(Compiler *c, const char *pre, const char *name, int n) {
   (void)c;
   buf_printf(&g_unit_symfix, "for(int i=0;i<%d;i++)if(%s%s[i]>=0)%s%s[i]=%s_syms[%s%s[i]];",
              n, pre, name, pre, name, g_unit_name, pre, name);
+}
+void unit_sym_unfix(const char *pre, const char *name, int n) {
+  Buf f; memset(&f, 0, sizeof f);
+  buf_printf(&f, "for(int i=0;i<%d;i++)if(%s%s[i]>=0)%s%s[i]=%s_syms[%s%s[i]];",
+             n, pre, name, pre, name, g_unit_name, pre, name);
+  char *at = g_unit_symfix.p ? strstr(g_unit_symfix.p, f.p) : NULL;
+  if (at) buf_erase(&g_unit_symfix, (size_t)(at - g_unit_symfix.p), f.len);
+  free(f.p);
 }
 static void emit_unit_symfix(Buf *b) {
   buf_printf(b, "static void %s_fix_syms(void){%s}\n", g_unit_name, g_unit_symfix.p ? g_unit_symfix.p : "");
