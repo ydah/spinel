@@ -1,16 +1,17 @@
 # Definite-length, universal decoding. libcrypto owns parsing, encoding and
-# OID interpretation; Ruby builds the four supported node types.
+# OID interpretation; Ruby decodes four node types. OctetString
+# and explicit context-specific ASN1Data encode but are not decoded.
 module OpenSSL
   module Native
     native_lib "openssl"
     native_obj "packages/openssl/sp_openssl.o"
     native_func :asn1_der, [:int, :string, :int], :cbinstr, "sp_openssl_asn1_der"
     native_func :asn1_integer, [:any], :cbinstr, "sp_openssl_asn1_integer"
-    native_func :asn1_unused_bits, [:any], :any, "sp_openssl_asn1_unused_bits"
     native_func :asn1_name, [:string, :int], :cbinstr, "sp_openssl_asn1_name"
     native_func :asn1_decode_info, [:string, :int, :int, :int], :int, "sp_openssl_asn1_decode_info"
     native_func :asn1_decode_integer, [:string], :any, "sp_openssl_asn1_decode_integer"
     native_func :asn1_decode_value, [:string, :int], :cbinstr, "sp_openssl_asn1_decode_value"
+    native_func :asn1_traverse, [:string], :cbinstr, "sp_openssl_asn1_traverse"
   end
 
   module ASN1
@@ -54,6 +55,27 @@ module OpenSSL
       node = decode_node(der, 0, der.bytesize, 0)
       Native.asn1_decode_info(der, 0, der.bytesize, 3)
       node
+    end
+
+    TRAVERSE_CLASSES = [:UNIVERSAL, :APPLICATION, :CONTEXT_SPECIFIC, :PRIVATE].freeze
+    private_constant :TRAVERSE_CLASSES
+
+    # Each header of the encoding, in order, as CRuby yields it: one Array of
+    # depth, offset, header length, length, constructed, tag class and tag. A
+    # header the decoder stops at is yielded before the error is raised.
+    def self.traverse(der)
+      der = der.__send__(:to_der) if der.respond_to?(:to_der)
+      blob = Native.asn1_traverse(String.new(OpenSSL.send(:comparison_string, der)))
+      count = blob.byteslice(0, 4).unpack1("N")
+      at = 4
+      count.times do
+        depth, offset, header, length = blob.byteslice(at, 16).unpack("N4")
+        tag = blob.byteslice(at + 18, 4).unpack1("N")
+        yield [depth, offset, header, length, blob.getbyte(at + 16) == 1, TRAVERSE_CLASSES[blob.getbyte(at + 17)], tag]
+        at += 22
+      end
+      raise ASN1Error, blob.byteslice(at + 1, blob.bytesize - at - 1) if blob.getbyte(at) == 1
+      nil
     end
 
     def self.decode_node(der, offset, limit, depth)
@@ -112,6 +134,22 @@ module OpenSSL
         raise ASN1Error, "invalid tag class" unless tag_class.is_a?(Symbol)
         @value, @tag, @tag_class = value, tag, tag_class
         self
+      end
+
+      # An explicitly tagged node, as CRuby encodes ASN1Data.new([nodes],
+      # tag, :CONTEXT_SPECIFIC): a constructed [tag] around the children's
+      # DER. Low tag numbers only; other classes and implicit tagging are
+      # not offered.
+      def to_der
+        raise NotImplementedError, "ASN.1 #{@tag_class} tagging is unavailable" unless @tag_class == :CONTEXT_SPECIFIC
+        raise ASN1Error, "invalid tag" unless @tag.is_a?(::Integer) && @tag >= 0 && @tag < 31
+        raise NotImplementedError, "implicit ASN.1 tagging is unavailable" unless @value.is_a?(Array)
+        data = "".b
+        @value.each do |child|
+          child = child.to_der if child.respond_to?(:to_der)
+          data << OpenSSL.send(:comparison_string, child)
+        end
+        Native.asn1_der(0xa0 | @tag, data, 0)
       end
     end
     class Primitive < ASN1Data; end
@@ -181,16 +219,26 @@ module OpenSSL
         self
       end
       def to_der
-        bits = Native.asn1_unused_bits(@unused_bits)
+        bits = Native.int_arg(@unused_bits)
         if bits.nil?
           input = @unused_bits
           raise TypeError, "no implicit conversion into Integer" unless input.respond_to?(:to_int, true)
           converted = input.__send__(:to_int)
           raise TypeError, "no implicit conversion into Integer" unless converted.is_a?(::Integer)
-          bits = Native.asn1_unused_bits(converted)
+          bits = Native.int_arg(converted)
         end
         raise ASN1Error, "unused_bits for a bitstring value must be in the range 0 to 7" if bits < 0 || bits > 7
         Native.asn1_der(3, OpenSSL.send(:comparison_string, @value), bits)
+      end
+    end
+
+    class OctetString < Primitive
+      def initialize(value, *tagging)
+        raise NoMethodError, "ASN.1 tagging is unavailable" unless tagging.empty?
+        super(value, 4, :UNIVERSAL)
+      end
+      def to_der
+        Native.asn1_der(4, OpenSSL.send(:comparison_string, @value), 0)
       end
     end
 
@@ -213,5 +261,6 @@ module OpenSSL
     def self.ObjectId(value, *tagging) = ObjectId.new(value, *tagging)
     def self.BitString(value, *tagging) = BitString.new(value, *tagging)
     def self.Integer(value, *tagging) = Integer.new(value, *tagging)
+    def self.OctetString(value, *tagging) = OctetString.new(value, *tagging)
   end
 end

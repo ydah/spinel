@@ -8,6 +8,7 @@
 #include "analyze_internal.h"
 #include "cext_bridge.h"
 #include "call_plan.h"
+#include "holder.h"
 
 int g_dump_implicit = 0;
 
@@ -101,7 +102,8 @@ static const char *ic_core_receiver(Compiler *c, int id) {
    arguments and block on self. */
 static int ic_super_calls(Compiler *c, int id, IcSink *s) {
   const Scope *sc = comp_scope_of(c, id);
-  if (!c->ic || !c->ic->typed || !sc || sc->class_id < 0 || !sc->name || cplan_user(c, id).mi >= 0) return 0;
+  /* (none where an ancestor's method of the program's runs: ic_node_runs_builtin) */
+  if (!c->ic || !c->ic->typed || !sc || sc->class_id < 0 || !sc->name || !ic_node_runs_builtin(c, id)) return 0;
   const char *name = comp_scope_def_name(c, sc);
   if (!name) return 0;
   /* one that raises CRuby's NoMethodError asks the receiving class for its name and its inspect */
@@ -136,6 +138,10 @@ static int ic_calls(Compiler *c, int id, IcSink *s, IcMode mode) {
        operand: the elements of that operand and the operand itself, when it
        is a program subclass of the core class, are handed to its callbacks */
     if (row[i].operand >= 0) ic_builtin_callbacks(s, row[i].name, NULL, row[i].operand, BCR_ELEM | BCR_SELF, 1);
+    /* String's += also hands its argument to the builtin, just as a
+       call of String#+ does. Other classes' + callbacks do not apply. */
+    if (row[i].operand == id && nt_is_op_write_kind(nt_kind(nt, id)) && sp_streq(row[i].name, "+"))
+      ic_builtin_callbacks(s, "+", "String", id, BCR_ARG, 1);
   }
   free(big);
   /* an index-and/or-write is a call of `[]=` on its receiver with its index as the argument: the index's
@@ -144,6 +150,14 @@ static int ic_calls(Compiler *c, int id, IcSink *s, IcMode mode) {
   if (mode != IC_ROWS && (nk == NK_CallNode || nk == NK_IndexAndWriteNode || nk == NK_IndexOrWriteNode || nk == NK_IndexOperatorWriteNode)) {
     const char *name = nk == NK_CallNode ? nt_str(nt, id, "name") : "[]=";
     if (!name) return s->n;
+    if (nk == NK_CallNode && sp_streq(name, "__rtm_method_name") && cplan_builtin_call(c, id)) {
+      if (s->roles & BCR_ARG) ic_push(s, "to_str", id, BCR_ARG, 0, NULL);
+      return s->n;
+    }
+    /* A streaming helper still consumes the original operands. Survey
+       their callbacks at the user's call, where their classes are known. */
+    const char *from = nt_str(nt, id, "enum_stream_from");
+    if (from && sp_streq(from, "first")) name = from;
     /* the count a copy of builtins/enumerable.rb converts (__enum_count_int,
        as min_by(n) and max_by(n) do): CRuby's rb_num2long asks it for to_int,
        as it asks a native count */
@@ -151,16 +165,19 @@ static int ic_calls(Compiler *c, int id, IcSink *s, IcMode mode) {
       if (s->roles & BCR_ARG) ic_push(s, "to_int", id, BCR_ARG, 0, NULL);
       return s->n;
     }
-    /* ENV writes convert their two arguments through to_str. ENV is a
-       singleton value, so the core class callback rows have no row for it. */
-    if (nk == NK_CallNode && is_store_alias(name) && call_plain_argc(c, id) == 2) {
+    /* ENV converts both store operands and every values_at name through
+       to_str. This singleton has no core class callback row. */
+    if (nk == NK_CallNode && (sp_streq(name, "values_at") ||
+                              (is_store_alias(name) && call_plain_argc(c, id) == 2))) {
       int recv = nt_ref(nt, id, "receiver");
       int env = c->ic && c->ic->typed ? env_value_recv(c, recv, comp_ntype(c, recv))
-                : nt_kind(nt, recv) == NK_ConstantReadNode && is_env_const(nt_str(nt, recv, "name"));
-      if (env) {
-        if (s->roles & BCR_ARG) ic_push(s, "to_str", id, BCR_ARG, 0, NULL);
-        return s->n;
-      }
+                : nt_kind(nt, recv) == NK_ConstantReadNode && nt_name_is(nt, recv, SYM_ENV);
+      /* A boxed receiver can still be ENV. Keep callbacks of the other
+         possible receivers too, including Array's index conversions. */
+      int mixed = c->env_value_flows && c->ic && c->ic->typed && recv >= 0 &&
+                  comp_ntype(c, recv) == TY_POLY && sp_streq(name, "values_at");
+      if ((env || mixed) && (s->roles & BCR_ARG)) ic_push(s, "to_str", id, BCR_ARG, 0, NULL);
+      if (env) return s->n;
     }
     /* a method a C extension defines receives values the extension's C code
        calls CRuby's protocol methods on (rb_num2long asks for to_int, and so
@@ -176,6 +193,12 @@ static int ic_calls(Compiler *c, int id, IcSink *s, IcMode mode) {
         const char *qc = ic_core_receiver(c, id);
         if (qc ? sp_streq(qc, "Queue") : !ic_plain_receiver(c, id)) ic_push(s, "to_int", id, BCR_ARG, 0, NULL);
       }
+    }
+    /* The socket extension converts direction, level and option names. */
+    if ((s->roles & BCR_ARG) && (sp_streq(name, "shutdown") || sp_streq(name, "getsockopt") ||
+                                 sp_streq(name, "setsockopt")) && !ic_plain_receiver(c, id)) {
+      ic_push(s, "to_str", id, BCR_ARG, 0, NULL);
+      ic_push(s, "to_int", id, BCR_ARG, 0, NULL);
     }
     const BopCallback *any = NULL;
     int nany = bop_name_callbacks(name, &any);   /* the union over every receiver: no callback in it, none in a class's */
@@ -199,7 +222,9 @@ static int ic_calls(Compiler *c, int id, IcSink *s, IcMode mode) {
 
 int ic_node_calls(Compiler *c, int id, IcCall *out, int max) {
   IcSink s = { out, max, 0, NULL, BCR_HANDED };
-  return ic_calls(c, id, &s, IC_REACHABLE);
+  int n = ic_calls(c, id, &s, IC_REACHABLE);
+  /* (asked only of a node that lists some: ic_node_runs_builtin) */
+  return n && !ic_node_runs_builtin(c, id) ? 0 : n;
 }
 
 int ic_node_calls_name(Compiler *c, int id, const char *name, int class_side) {
@@ -208,12 +233,26 @@ int ic_node_calls_name(Compiler *c, int id, const char *name, int class_side) {
   return n == IC_ANY ? ic_core_callback(name, class_side) : n > 0;
 }
 
+/* A node whose === rows test a pattern it holds: an `in` clause, a pattern of patterns, a `=>` or `in` test */
+static int ic_pattern_host_kind(NodeKind k) {
+  switch (k) {
+  case NK_InNode: case NK_ArrayPatternNode: case NK_FindPatternNode: case NK_HashPatternNode: case NK_AlternationPatternNode:
+  case NK_CapturePatternNode: case NK_MatchPredicateNode: case NK_MatchRequiredNode:
+  case NK_PinnedVariableNode: case NK_PinnedExpressionNode:
+    return 1;
+  default:
+    return 0;
+  }
+}
 int ic_operand_host(Compiler *c, int op) {
   const NodeTable *nt = c->nt;
   const int *par = op >= 0 ? comp_parent_map(c) : NULL;
   for (int up = par ? par[op] : -1; up >= 0; up = par[up]) {
     NodeKind k = nt_kind(nt, up);
-    if (k == NK_CallNode || k == NK_SuperNode || k == NK_ForwardingSuperNode || k == NK_YieldNode || k == NK_WhenNode) return up;
+    if (k == NK_CallNode || k == NK_SuperNode || k == NK_ForwardingSuperNode || k == NK_YieldNode || k == NK_WhenNode ||
+        k == NK_EmbeddedStatementsNode || k == NK_EmbeddedVariableNode || ic_pattern_host_kind(k)) return up;
+    /* (`in K if g`: the guard's wrapper of the clause's pattern K) */
+    if (nt_is_cond_kind(k) && par[up] >= 0 && nt_kind(nt, par[up]) == NK_InNode && nt_unguarded_pattern(nt, up) == op) continue;
     if (k != NK_ArgumentsNode && k != NK_ParenthesesNode && k != NK_StatementsNode && k != NK_KeywordHashNode && k != NK_AssocNode) break;
   }
   return op;
@@ -259,7 +298,7 @@ static int ic_class_receiver(Compiler *c, int id, int recv) {
   if (recv < 0 || nt_kind(nt, recv) == NK_SelfNode)
     return sc && sc->class_id >= 0 && sc->is_cmethod ? sc->class_id : -1;
   if (nt_kind(nt, recv) == NK_ConstantReadNode) return const_node_class_index(c, recv);
-  if (nt_kind(nt, recv) == NK_CallNode && nt_str(nt, recv, "name") && is_class_query(nt_str(nt, recv, "name")) &&
+  if (nt_kind(nt, recv) == NK_CallNode && nt_name_is(nt, recv, SYM_CLASS) &&
       nt_ref(nt, recv, "arguments") < 0) {
     int r = nt_ref(nt, recv, "receiver");
     if (r < 0 || nt_kind(nt, r) == NK_SelfNode) return sc && sc->class_id >= 0 && !sc->is_cmethod ? sc->class_id : -1;
@@ -279,46 +318,92 @@ static int ic_module_runs(Compiler *c, int id, int mod) {
     int has = 0;
     for (int j = 0; j < ci->nincluded_mods && !has; j++) has = ci->included_mods[j] == mod;
     if (!has) continue;
-    if (comp_class_is_module(c, &c->classes[k]) || cplan_user_in(c, id, k, CPX_TARGET).mi < 0) return 0;
+    if (comp_class_is_module(c, &c->classes[k]) || cplan_user_in(c, id, k, CPX_TARGET | CPX_OWN).mi < 0) return 0;
     includers++;
   }
   for (int j = 0; j < c->ntoplevel_includes; j++) {
     if (c->toplevel_includes[j] != mod) continue;
     int obj = comp_core_class(c, CORE_OBJECT);
-    if (obj < 0 || cplan_user_in(c, id, obj, CPX_TARGET).mi < 0) return 0;
+    if (obj < 0 || cplan_user_in(c, id, obj, CPX_TARGET | CPX_OWN).mi < 0) return 0;
     includers++;
   }
   return includers > 0;
 }
 
-/* Does call node `id` run a method of the program's, so that no builtin of its
-   name runs? The call plan's question, asked of the classes the receiver (or
-   self, without one) can be: a typed object's class has the method, a class
-   value's class has it as a class method, a module's includers all have it, or
-   a receiverless call names a def at the top level; or the class is a plain
-   one and the name is neither Object's nor Kernel's, so the call finds
-   nothing. Only a typed run says yes. */
-int ic_runs_program_method(Compiler *c, int id) {
+/* See implicit_calls.h. A call runs a method of the program's, and so no builtin of its name, by the call plan's
+   answer, asked of the classes the receiver (or self, without one) can be: a typed object's class has the method, a
+   class value's class has it as a class method, a module's includers all have it, or a receiverless call names a def
+   at the top level; or the class is a plain one and the name is neither Object's nor Kernel's, so the call finds
+   nothing. A super runs one where the plan binds it to an ancestor's method of the program. */
+int ic_node_runs_builtin(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
-  const char *name = nt_str(nt, id, "name");
-  if (!c->ic || !c->ic->typed || !name || (c->ic->has_cext && anh_has(&c->ic->cext, name))) return 0;
+  if (!c->ic || !c->ic->typed) return 1;
+  if (nt_implied_super(nt, id)) return cplan_user(c, id).mi < 0;
+  const char *name = nt_kind(nt, id) == NK_CallNode ? nt_str(nt, id, "name") : NULL;
+  if (!name || (c->ic->has_cext && anh_has(&c->ic->cext, name))) return 1;
   int recv = nt_ref(nt, id, "receiver"), cls = -1;
   int ccls = ic_class_receiver(c, id, recv);
-  if (ccls >= 0 && call_target(c, id, ccls, name, CT_CMETHOD, NULL) >= 0) return 1;
+  if (ccls >= 0 && call_target(c, id, ccls, name, CT_CMETHOD, NULL) >= 0) return 0;
   if (recv >= 0 && nt_kind(nt, recv) != NK_SelfNode) {
     TyKind rt = comp_ntype(c, recv);
-    if (!ty_is_object(rt)) return 0;
+    if (!ty_is_object(rt)) return 1;
     cls = ty_object_class(rt);
   }
   else {
     const Scope *sc = comp_scope_of(c, id);
     if (sc && sc->class_id >= 0 && !sc->is_cmethod) cls = sc->class_id;
   }
-  if (recv < 0 && call_target(c, id, -1, name, CT_TOP, NULL) >= 0) return 1;
-  if (cls < 0) return 0;
-  if (recv < 0 && comp_class_is_module(c, &c->classes[cls])) return ic_module_runs(c, id, cls);
-  if (cplan_user_in(c, id, cls, CPX_TARGET).mi >= 0) return 1;
-  return ic_plain_class(c, cls) && !object_instance_method_name(name);
+  if (recv < 0 && call_target(c, id, -1, name, CT_TOP, NULL) >= 0) return 0;
+  if (cls < 0) return 1;
+  if (recv < 0 && comp_class_is_module(c, &c->classes[cls])) return !ic_module_runs(c, id, cls);
+  /* (the call as written: not a target an emission view renames it to, a `!=` lowered through the program's `==`,
+     which the builtin runs as its callback) */
+  if (cplan_user_in(c, id, cls, CPX_TARGET | CPX_OWN).mi >= 0) return 0;
+  return !(ic_plain_class(c, cls) && !object_instance_method_name(name));
+}
+
+/* Does program-method call `id` hand an object to a String parameter? The call converts the object through #to_str
+   (emit_obj_conv): the callback is the call's own, and the method the call runs never names it. */
+int ic_call_converts_to_str(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  const char *name = nt_str(nt, id, "name");
+  if (!c->ic || !c->ic->typed || !name) return 0;
+  int an = 0; const int *av = nt_call_args(nt, id, &an);
+  int has_obj = 0;
+  for (int a = 0; a < an && !has_obj; a++) {
+    if (nt_kind(nt, av[a]) != NK_KeywordHashNode) { has_obj = ty_is_object(comp_ntype(c, av[a])); continue; }
+    int en = 0; const int *el = nt_arr(nt, av[a], "elements", &en);
+    for (int e = 0; el && e < en && !has_obj; e++) {
+      int val = nt_ref(nt, el[e], "value");
+      has_obj = val >= 0 && ty_is_object(comp_ntype(c, val));
+    }
+  }
+  if (!has_obj) return 0;
+  /* (the method the call plan binds, and the parameters the call's layout gives each argument) */
+  int mi = cplan_user_fresh(c, id).mi;
+  if (mi < 0) return 0;
+  Scope *m = &c->scopes[mi];
+  ArgLayout L;
+  call_layout(c, m, av, an, &L);
+  int hit = 0;
+  for (int i = 0; i < m->nparams && !hit; i++) {
+    LocalVar *lv = m->pnames[i] ? scope_local(m, m->pnames[i]) : NULL;
+    if (!lv || lv->type != TY_STRING) continue;
+    if (L.from[i] == ARG_BY_NAME && L.kwh >= 0) {
+      /* (a keyword the hash names by a literal symbol binds the parameter of that name) */
+      int en = 0; const int *el = nt_arr(nt, L.kwh, "elements", &en);
+      for (int e = 0; el && e < en && !hit; e++) {
+        int key = nt_ref(nt, el[e], "key"), val = nt_ref(nt, el[e], "value");
+        hit = key >= 0 && val >= 0 && nt_kind(nt, key) == NK_SymbolNode && nt_str(nt, key, "value") &&
+              sp_streq(nt_str(nt, key, "value"), m->pnames[i]) && ty_is_object(comp_ntype(c, val));
+      }
+      continue;
+    }
+    int a = layout_plain_arg(c, m, av, &L, i);
+    hit = a >= 0 && ty_is_object(comp_ntype(c, a));
+  }
+  arg_layout_free(&L);
+  return hit;
 }
 
 /* A value of a builtin type (cr_ty_builtin_value) calls a method of its
@@ -347,6 +432,9 @@ static int ic_boxed_builtin(Compiler *c, int node, const char *name) {
 
 static int ic_may_be_object(Compiler *c, int node, const char *name) {
   if (node < 0) return 1;
+  /* A yield shared by multiple splat sites may be builtin at the
+     first site and need a program object's to_a at another. */
+  if (nt_kind(c->nt, node) == NK_YieldNode && nt_int(c->nt, node, "splat_value", 0)) return 1;
   return !ic_builtin_only(c, comp_ntype(c, node), name) && !ic_boxed_builtin(c, node, name);
 }
 
@@ -389,7 +477,22 @@ int ic_operand_may_hold(Compiler *c, const IcCall *k) {
   if (!c->ic || !c->ic->typed) return 1;
   if (!k->role) return k->operand < 0 ? 1 : ic_may_be_object(c, k->operand, k->name);
   int call = k->operand;
-  /* an implied call's builtin has the operand for its receiver and no arguments or block */
+  /* The argument of a slot's String#+ is its RHS. A user-defined
+     operator does not ask that argument for a String. */
+  if (k->recv && k->role == BCR_ARG) {
+    int arg = nt_ref(nt, call, "value");
+    if (!ic_may_be_object(c, arg, k->name)) return 0;
+    HolderRef h;
+    if (holder_of_node(c, call, &h) && h.r.kind != RK_BOXED && h.r.as_ty != TY_STRING && h.r.as_ty != TY_UNKNOWN) return 0;
+    /* A method already taken away on every possible argument need
+       not be compiled. Uncertain versions use the bridge's guard. */
+    const ClsSet *cs = cls_fact_node(c, arg);
+    if (!cs || cs->all || !cs->n) return 1;
+    for (int i = cls_set_next(cs, -1); i >= 0; i = cls_set_next(cs, i))
+      if (!cplan_conversion_removed(c, call, i, k->name)) return 1;
+    return 0;
+  }
+  /* Other implied receivers have no arguments or block. */
   int recv = k->recv ? call : nt_ref(nt, call, "receiver"), args = k->recv ? -1 : nt_ref(nt, call, "arguments"), an = 0;
   const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &an) : NULL;
   int blk = k->recv ? -1 : nt_ref(nt, call, "block");
@@ -430,7 +533,7 @@ int ic_operand_may_hold(Compiler *c, const IcCall *k) {
 int ic_node_may_call_program(Compiler *c, int id) {
   IcCall buf[64], *calls = buf;
   int k = ic_node_calls(c, id, buf, 64);
-  if (k == 0 || (nt_kind(c->nt, id) == NK_CallNode && ic_runs_program_method(c, id))) return 0;
+  if (k == 0) return 0;
   if (k == IC_ANY) return 1;
   if (k > 64) {
     calls = sp_xmalloc(sizeof *calls * (size_t)k);

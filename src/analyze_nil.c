@@ -1,7 +1,7 @@
 /* analyze_nil.c -- whether an object-typed value may be nil (#7444).
 
    The fact covers an object and a builtin held as a pointer that is NULL
-   for nil (a String, an Array, a Hash, an IO: nil_fact_tracked). One fact,
+   for nil (a Symbol, a String, an Array, a Hash, an IO: nil_fact_tracked). One fact,
    decided once by the analysis: for every node, and for every
    slot a value is read back from (a local, a parameter, a block parameter,
    a global, a constant, an ivar, a method's value), whether the value may
@@ -78,9 +78,9 @@ typedef struct { int stmts; const char *name; unsigned char *guarded; int n, cap
 typedef struct {
   Compiler *c;
   const NodeTable *nt;
+  unsigned rj;            /* the kinds a walk for `return` asks (elab_return_jumps) */
   int *par;               /* du_parent_map */
   int *stmt_pos;          /* child node id -> index in parent StatementsNode, or -1 */
-  DUPos dp;
   unsigned char *memo;    /* per node, this round: nf_code(), NF_BUSY while computed */
   unsigned char *ememo;   /* per node, this round: nf_elem's complete answer + 1 */
   int *def_mi;            /* DefNode id -> its method scope, or -1 */
@@ -228,19 +228,6 @@ static int nf_plan(NF *f, int id, int *owner, int *dispatch) {
 
 /* ---- an ivar initialize sets on every path ---- */
 
-/* Does subtree n hold a `return` of the method it runs in (not of a def or
-   a lambda inside it)? */
-static int nf_has_return(const NodeTable *nt, int n, int depth) {
-  if (n < 0 || depth > 512) return 0;
-  NodeKind k = nt_kind(nt, n);
-  if (k == NK_ReturnNode) return 1;
-  if (k == NK_DefNode || k == NK_LambdaNode || k == NK_ClassNode || k == NK_ModuleNode) return 0;
-  int ch;
-  for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); )
-    if (nf_has_return(nt, ch, depth + 1)) return 1;
-  return 0;
-}
-
 static int nf_ivar_def(NF *f, int n, const char *ivn, int mi, int depth);
 
 /* the method body or list st writes ivar ivn on every path that ends it
@@ -252,7 +239,7 @@ static int nf_ivar_def_list(NF *f, int st, const char *ivn, int mi, int depth) {
   int n = 0; const int *b = nt_arr(nt, st, "body", &n);
   for (int i = 0; i < n; i++) {
     if (nf_ivar_def(f, b[i], ivn, mi, depth)) return 1;
-    if (nf_has_return(nt, b[i], 0)) return 0;
+    if (vp_first_exit(nt, b[i], f->rj) >= 0) return 0;
   }
   return 0;
 }
@@ -620,7 +607,8 @@ static int nf_derefs(Compiler *c, int n, const char *nm, int depth) {
     int r = nt_ref(nt, n, "receiver");
     const char *cn = nt_str(nt, n, "name");
     if (r >= 0 && cn && !nt_safe_nav(nt, n) && nf_is_read_of(nt, r, nm) &&
-        nt_kind(nt, nt_paren_single(nt, r)) == NK_LocalVariableReadNode && !is_nil_method(cn) &&
+        nt_kind(nt, nt_paren_single(nt, r)) == NK_LocalVariableReadNode &&
+        comp_ntype(c, r) != TY_SYMBOL && !is_nil_method(cn) &&
         !nf_nil_user_method(c, n, cn)) return 1;
     if (r >= 0 && nf_derefs(c, r, nm, depth + 1)) return 1;
     int a = nt_ref(nt, n, "arguments"), an = 0;
@@ -659,7 +647,7 @@ static int nf_is_jump(Compiler *c, int s) {
   }
   NodeKind k = nt_kind(nt, s);
   if (k == NK_ReturnNode || k == NK_NextNode || k == NK_BreakNode) return 1;
-  return an_call_diverges(c, s);
+  return cplan_kernel_diverges(c, s, -1, -1);
 }
 /* `return unless nm` / `raise ... if nm.nil?`: after it, nm is not nil */
 static int nf_exit_guard(Compiler *c, int s, const char *nm) {
@@ -913,6 +901,9 @@ static int nf_call(NF *f, int v) {
     if (blk >= 0 && nt_kind(nt, blk) == NK_BlockNode)
       return nf_or(nf_list(f, nt_ref(nt, blk, "body")), nf_next_nil(f, nt_ref(nt, blk, "body"), 0));
   }
+  /* File.open's block form answers its block's last statement too
+     (file_open_answer_block: no `next` or `break`) */
+  if (blk >= 0 && file_open_answer_block(c, v) == blk) return nf_list(f, nt_ref(nt, blk, "body"));
   int pan = nf_bop_argc(nt, av, an);
   NfArgCtx actx = { c, av, pan };
   TyKind res_t = comp_ntype_settled(c, v);
@@ -1224,6 +1215,11 @@ static VoAction nf_elem_node_body(VoWalk *w, int v, int depth, NfElemCtx *ctx) {
         return (mb >= 0 && nf_elem_body(w, f, mb, depth)) ? VO_STOP_1 : VO_STOP_0;
       }
     }
+    /* `then` and File.open with a literal block answer the block's value
+       (nf_call): their elements are its last value's, and a `next`'s
+       (file_open_answer_block takes no block with one) */
+    if (blk >= 0 && pmi < 0 && ((r >= 0 && is_then_alias(nm)) || file_open_answer_block(f->c, v) == blk))
+      return (vo_walk_node(w, body, depth + 1) || nf_next_elem_walk(w, ctx, body, 0, depth)) ? VO_STOP_1 : VO_STOP_0;
     TyKind rt = r >= 0 ? comp_ntype(f->c, r) : TY_UNKNOWN;
     if (r < 0) return VO_STOP_0;
     int pan = nf_bop_argc(nt, av, an);
@@ -1464,19 +1460,18 @@ static int nf_expr_leaf(const VpLeaf *lf, void *ud) {
 static int nf_expr_uncached(NF *f, int v) {
   Compiler *c = f->c;
   const NodeTable *nt = f->nt;
-  switch (nt_kind(nt, v)) {
-  case NK_NilNode: return NFW_NIL;
-  case NK_SelfNode: case NK_IntegerNode: case NK_FloatNode: case NK_StringNode:
-  case NK_SymbolNode: case NK_TrueNode: case NK_FalseNode: case NK_ArrayNode: case NK_HashNode:
-  case NK_InterpolatedStringNode: case NK_InterpolatedSymbolNode: case NK_RegularExpressionNode:
-  case NK_InterpolatedRegularExpressionNode: case NK_RangeNode: case NK_LambdaNode:
-  case NK_RationalNode: case NK_ImaginaryNode: case NK_DefNode: case NK_XStringNode:
-  case NK_InterpolatedXStringNode: case NK_SourceFileNode: case NK_SourceLineNode:
-  case NK_SourceEncodingNode:
+  NodeKind vk = nt_kind(nt, v);
+  uint32_t vt = nt_kind_traits(vk);
+  if (vk == NK_NilNode) return NFW_NIL;
+  if ((vt & (NTK_LITERAL | NTK_JUMP)) ||
+      vk == NK_SelfNode || vk == NK_ArrayNode || vk == NK_HashNode ||
+      vk == NK_InterpolatedStringNode || vk == NK_InterpolatedSymbolNode ||
+      vk == NK_InterpolatedRegularExpressionNode || vk == NK_InterpolatedXStringNode ||
+      vk == NK_RangeNode || vk == NK_LambdaNode || vk == NK_DefNode || vk == NK_XStringNode)
     return NFW_NONE;
-  /* no value reaches the slot from a jump */
-  case NK_ReturnNode: case NK_NextNode: case NK_BreakNode: case NK_RedoNode: case NK_RetryNode:
-    return NFW_NONE;
+  if ((vt & NTK_PLAIN_W) || ((vt & (NTK_VAR_SLOT | NTK_CONST)) && (vt & NTK_OR_W)))
+    return nf_expr(f, nt_ref(nt, v, "value"));
+  switch (vk) {
   case NK_ParenthesesNode: case NK_StatementsNode: case NK_ElseNode: case NK_BeginNode:
   case NK_IfNode: case NK_UnlessNode: case NK_CaseNode: case NK_CaseMatchNode:
   case NK_AndNode: case NK_OrNode: case NK_RescueModifierNode: {
@@ -1484,11 +1479,6 @@ static int nf_expr_uncached(NF *f, int v) {
     for_each_value_position(nt, v, VPS_ALL | VP_AND_LEFT, nf_expr_leaf, &w);
     return w.r;
   }
-  case NK_LocalVariableWriteNode: case NK_InstanceVariableWriteNode: case NK_GlobalVariableWriteNode:
-  case NK_ConstantWriteNode: case NK_ConstantPathWriteNode: case NK_ClassVariableWriteNode:
-  case NK_LocalVariableOrWriteNode: case NK_InstanceVariableOrWriteNode:
-  case NK_GlobalVariableOrWriteNode: case NK_ConstantOrWriteNode: case NK_ClassVariableOrWriteNode:
-    return nf_expr(f, nt_ref(nt, v, "value"));
   case NK_LocalVariableReadNode: {
     const char *nm = nt_str(nt, v, "name");
     Scope *s = nm ? comp_scope_of(c, v) : NULL;
@@ -1645,6 +1635,28 @@ static void nf_ivar_write(NF *f, int cls, const char *ivn, int why) {
   nf_set_u8(f, &e->wr, why);
 }
 
+/* The fact of value v stored into a slot a signature pins to type slot_t
+   (`pinned`): v's own, and a written nil where v is a box and the slot a
+   pointer. The store lets the box's nil through as the pointer's NULL
+   (nf_returns says the same of a seeded return). A slot the analysis typed
+   itself keeps v's own fact. */
+static int nf_stored(NF *f, int v, TyKind slot_t, int pinned) {
+  int w = nf_expr(f, v);
+  return pinned && w != NFW_NIL && v >= 0 && nf_tracked(f->c, slot_t) && comp_ntype(f->c, v) == TY_POLY ? NFW_NIL : w;
+}
+/* the type a signature pins class cls's ivar `ivn` to, TY_UNKNOWN where
+   none does */
+static TyKind nf_ivar_pin_ty(NF *f, int cls, const char *ivn) {
+  Compiler *c = f->c;
+  if (cls < 0 || cls >= c->nclasses || !ivn) return TY_UNKNOWN;
+  const ClassInfo *ci = &c->classes[cls];
+  int pinned = 0;
+  for (int i = 0; i < ci->n_rbs_orig_ivars && !pinned; i++) pinned = sp_streq(ci->rbs_orig_ivars[i], ivn);
+  for (int i = 0; pinned && i < ci->nivars; i++)
+    if (sp_streq(ci->ivars[i], ivn)) return ci->ivar_types[i];
+  return TY_UNKNOWN;
+}
+
 static void nf_writes(NF *f) {
   Compiler *c = f->c;
   const NodeTable *nt = f->nt;
@@ -1653,7 +1665,7 @@ static void nf_writes(NF *f) {
   for (int q = 0; q < 3; q++)
     NT_FOREACH_KIND(nt, lw[q], w) {
       LocalVar *lv = nf_local_of(f, w, nt_str(nt, w, "name"));
-      if (lv && nf_open(lv->obj_may_nil)) nf_set(f, &lv->obj_may_nil, nf_expr(f, nt_ref(nt, w, "value")));
+      if (lv && nf_open(lv->obj_may_nil)) nf_set(f, &lv->obj_may_nil, nf_stored(f, nt_ref(nt, w, "value"), lv->type, lv->rbs_seeded && lv->rbs_decl_type != TY_UNKNOWN));
     }
   NT_FOREACH_KIND(nt, NK_LocalVariableTargetNode, w) {
     LocalVar *lv = nf_local_of(f, w, nt_str(nt, w, "name"));
@@ -1666,8 +1678,11 @@ static void nf_writes(NF *f) {
   static const NodeKind iw[] = { NK_InstanceVariableWriteNode, NK_InstanceVariableOrWriteNode,
                                  NK_InstanceVariableAndWriteNode };
   for (int q = 0; q < 3; q++)
-    NT_FOREACH_KIND(nt, iw[q], w)
-      nf_ivar_write(f, nf_ivar_owner(f, w), nt_str(nt, w, "name"), nf_expr(f, nt_ref(nt, w, "value")));
+    NT_FOREACH_KIND(nt, iw[q], w) {
+      int own = nf_ivar_owner(f, w);
+      const char *ivn = nt_str(nt, w, "name");
+      nf_ivar_write(f, own, ivn, nf_stored(f, nt_ref(nt, w, "value"), nf_ivar_pin_ty(f, own, ivn), 1));
+    }
   NT_FOREACH_KIND(nt, NK_InstanceVariableTargetNode, w)
     nf_ivar_write(f, nf_ivar_owner(f, w), nt_str(nt, w, "name"), nf_target_nil(f, w));
   NT_FOREACH_KIND(nt, NK_InstanceVariableOperatorWriteNode, w)
@@ -2085,7 +2100,7 @@ static void nf_calls(NF *f, int **yields, int *nyields) {
       if (call_attr_target(c, -1, ty_object_class(comp_ntype(c, r)), base, CT_WRITER, &wml) &&
           (dc = wml.def_class) >= 0) {
         char ivn[260]; snprintf(ivn, sizeof ivn, "@%s", base);
-        nf_ivar_write(f, dc, ivn, nf_expr(f, av[0]));
+        nf_ivar_write(f, dc, ivn, nf_stored(f, av[0], nf_ivar_pin_ty(f, dc, ivn), 1));
         /* the ivar and the written Array are one Array */
         if (nf_elem(f, av[0], 0)) (void)nf_elem_ivar_op(f, dc, ivn, NF_EL_HOLDS);
         if (nf_elem_ivar_op(f, dc, ivn, 0) & NF_EL_STORED) nf_elem_mark_back(f, av[0], 0);
@@ -2122,6 +2137,24 @@ static void nf_calls(NF *f, int **yields, int *nyields) {
   }
 }
 
+/* Is a value method m answers a box: its body's last statement, or a
+   `return`'s? */
+static int nf_ret_boxed(NF *f, Scope *m, const int *rets, int nrets) {
+  Compiler *c = f->c;
+  const NodeTable *nt = f->nt;
+  int last = m->body;
+  if (last >= 0 && nt_kind(nt, last) == NK_StatementsNode) {
+    int bn = 0; const int *bv = nt_arr(nt, last, "body", &bn);
+    last = bn > 0 ? bv[bn - 1] : -1;
+  }
+  if (last >= 0 && comp_ntype(c, last) == TY_POLY) return 1;
+  for (int k = 0; k < nrets; k++) {
+    int rn; const int *rv = nt_call_args(nt, rets[k], &rn);
+    if (rn == 1 && comp_ntype(c, rv[0]) == TY_POLY) return 1;
+  }
+  return 0;
+}
+
 /* A method's value: its body's, or a `return`'s */
 static void nf_returns(NF *f, int **rets, int *nrets) {
   Compiler *c = f->c;
@@ -2135,6 +2168,12 @@ static void nf_returns(NF *f, int **rets, int *nrets) {
       int rn; const int *rv = nt_call_args(nt, rets[mi][k], &rn);
       why = nf_or(why, rn == 0 ? NFW_NIL : rn == 1 ? nf_expr(f, rv[0]) : NFW_NONE);
     }
+    /* a signature types the value as the class and the body answers a box,
+       which may hold nil: the return lets the nil through as the pointer's
+       NULL, so a call on the value tests for it, as one on a seeded
+       parameter a box reaches does (mark_nullable_params_of_call) */
+    if (why != NFW_NIL && m->ret_rbs_seeded && m->ret_rbs_type != TY_UNKNOWN && nf_tracked(c, m->ret) && nf_ret_boxed(f, m, rets[mi], nrets[mi]))
+      why = NFW_NIL;
     nf_set(f, &m->ret_obj_may_nil, why);
   }
 }
@@ -2175,7 +2214,7 @@ void an_nil_facts(Compiler *c) {
   const NodeTable *nt = c->nt;
   NF f;
   memset(&f, 0, sizeof f);
-  f.c = c; f.nt = nt;
+  f.c = c; f.nt = nt; f.rj = elab_return_jumps(c);
   f.par = du_parent_map(nt);
   if (!f.par) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
   f.stmt_pos = sp_xmalloc(sizeof(int) * ((size_t)nt->count + 1));
@@ -2270,17 +2309,13 @@ void an_nil_facts(Compiler *c) {
   {
     static const NodeKind rk[] = { NK_LocalVariableReadNode, NK_LocalVariableAndWriteNode,
                                    NK_LocalVariableOperatorWriteNode };
-    f.dp.pos = sp_xmalloc(sizeof(int) * ((size_t)nt->count + 1));
-    f.dp.done = sp_xcalloc((size_t)nt->count + 1, 1);
-    for (int k = 0; k < nt->count; k++) f.dp.pos[k] = -1;
     for (int q = 0; q < 3; q++)
       NT_FOREACH_KIND(nt, rk[q], r) {
         const char *nm = nt_str(nt, r, "name");
         LocalVar *lv = nf_local_of(&f, r, nm);
         if (!lv || lv->is_param || lv->is_block_param || !nf_open(lv->obj_may_nil) || !nf_tracked(c, lv->type)) continue;
-        if (du_read_maybe_unset(c, f.par, &f.dp, r, nm)) nf_set(&f, &lv->obj_may_nil, NFW_UNSET);
+        if (du_read_maybe_unset(c, r, nm)) nf_set(&f, &lv->obj_may_nil, NFW_UNSET);
       }
-    du_memo_free();
   }
   /* globals are nil until their first write, which a method reading one
      cannot be shown to follow: an object global read in a method or a
@@ -2358,13 +2393,13 @@ void an_nil_facts(Compiler *c) {
   for (int k = 0; k < f.iv_cap; k++) free((char *)f.iv[k].name);
   for (int k = 0; k < f.sg_cap; k++) free(f.sg[k].guarded);
   free(f.ememo);
-  free(f.par); free(f.stmt_pos); free(f.dp.pos); free(f.dp.done); free(f.def_mi); free(f.iv); anh_free(&f.dyn); free(f.rg); free(f.sg);
+  free(f.par); free(f.stmt_pos); free(f.def_mi); free(f.iv); anh_free(&f.dyn); free(f.rg); free(f.sg);
   free(f.pl_mi); free(f.pl_owner); free(f.pl_disp); free(f.yield_nil); free(f.byname);
   free(f.kid_head); free(f.kid_next); free(f.kid_to); free(f.dfs); free(f.seen); free(f.mod);
 }
 
 int nil_fact_tracked(TyKind t) {
-  return ty_is_object(t) || t == TY_STRING || ty_is_array(t) || ty_is_obj_array(t) ||
+  return ty_is_object(t) || t == TY_STRING || t == TY_SYMBOL || ty_is_array(t) || ty_is_obj_array(t) ||
          ty_is_hash(t) || t == TY_IO || t == TY_METHOD;
 }
 
@@ -2380,6 +2415,11 @@ int nil_fact_why(const Compiler *c, int node) {
   return (m & 3) == NF_MAY_NIL ? m >> 2 : (m & 3) == NF_GUARDED ? NFW_GUARDED : NFW_NONE;
 }
 
+
+int nil_fact_written(const Compiler *c, int node) {
+  int w = nil_fact_why(c, node);
+  return w == NFW_NIL || w == NFW_NO_ELSE || w == NFW_SAFE_NAV || w == NFW_UNSET;
+}
 
 int nil_fact_ivar(const Compiler *c, int cid, const char *ivn) {
   if (cid < 0 || cid >= c->nclasses || !ivn) return 1;

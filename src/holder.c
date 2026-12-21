@@ -2,44 +2,24 @@
 
 #include <string.h>
 #include "holder.h"
+#include "builtin_names.h"
 #include "codegen_internal.h"
 #include "analyze_internal.h"
 
-static int is_const_path_write_kind(NodeKind k) {
-  return k == NK_ConstantPathWriteNode || k == NK_ConstantPathOrWriteNode ||
-         k == NK_ConstantPathAndWriteNode || k == NK_ConstantPathOperatorWriteNode;
-}
-
 HolderKind holder_kind_of(NodeKind k) {
-  switch (k) {
-  case NK_LocalVariableReadNode: case NK_LocalVariableWriteNode: case NK_LocalVariableOrWriteNode:
-  case NK_LocalVariableAndWriteNode: case NK_LocalVariableOperatorWriteNode: case NK_LocalVariableTargetNode:
-    return HK_LOCAL;
-  case NK_InstanceVariableReadNode: case NK_InstanceVariableWriteNode: case NK_InstanceVariableOrWriteNode:
-  case NK_InstanceVariableAndWriteNode: case NK_InstanceVariableOperatorWriteNode:
-  case NK_InstanceVariableTargetNode:
-    return HK_IVAR;
-  case NK_GlobalVariableReadNode: case NK_GlobalVariableWriteNode: case NK_GlobalVariableOrWriteNode:
-  case NK_GlobalVariableAndWriteNode: case NK_GlobalVariableOperatorWriteNode: case NK_GlobalVariableTargetNode:
-    return HK_GVAR;
-  case NK_ClassVariableReadNode: case NK_ClassVariableWriteNode: case NK_ClassVariableOrWriteNode:
-  case NK_ClassVariableAndWriteNode: case NK_ClassVariableOperatorWriteNode: case NK_ClassVariableTargetNode:
-    return HK_CVAR;
-  case NK_ConstantReadNode: case NK_ConstantPathNode: case NK_ConstantWriteNode: case NK_ConstantOrWriteNode:
-  case NK_ConstantAndWriteNode: case NK_ConstantOperatorWriteNode: case NK_ConstantTargetNode:
-  case NK_ConstantPathTargetNode: case NK_ConstantPathWriteNode: case NK_ConstantPathOrWriteNode:
-  case NK_ConstantPathAndWriteNode: case NK_ConstantPathOperatorWriteNode:
-    return HK_CONST;
-  default:
-    return HK_NONE;
-  }
+  uint32_t t = nt_kind_traits(k);
+  if (t & NTK_LOCAL)      return HK_LOCAL;
+  if (t & NTK_IVAR)       return HK_IVAR;
+  if (t & NTK_GVAR)       return HK_GVAR;
+  if (t & NTK_CVAR)       return HK_CVAR;
+  if (t & NTK_CONST_SLOT) return HK_CONST;
+  return HK_NONE;
 }
 
 int holder_static_node(NodeKind k) {
-  HolderKind hk = holder_kind_of(k);
-  return (hk == HK_GVAR || hk == HK_CVAR || hk == HK_CONST) && k != NK_GlobalVariableTargetNode &&
-         k != NK_ClassVariableTargetNode && k != NK_ConstantTargetNode && k != NK_ConstantPathTargetNode &&
-         !is_const_path_write_kind(k);
+  uint32_t t = nt_kind_traits(k);
+  return (t & (NTK_GVAR | NTK_CVAR | NTK_CONST_SLOT)) != 0 && !(t & NTK_TARGET) &&
+         !((t & NTK_CPATH) && (t & NTK_ASSIGN_W));
 }
 
 int holder_scope_class(const Compiler *c, int node, int body) {
@@ -77,30 +57,127 @@ int holder_cvar_owner(const Compiler *c, int node, const char *nm, int body) {
   return k >= 0 ? comp_cvar_owner(c, k, nm) : -1;
 }
 
-static int g_holder_bare;   /* (holder_of_node_slot) */
-void holder_ivar(const Compiler *c, int node, int cid, int cls_slot, HolderRef *out) {
+static int holder_ivar_at(const Compiler *c, int cid, const char *name, int mask, int idx, int bare, HolderRef *out) {
+  int valid_cid = cid >= 0 && cid < c->nclasses;
+  const ClassInfo *ci = valid_cid ? &c->classes[cid] : NULL;
+  if (!out) return idx >= 0;
   memset(out, 0, sizeof *out);
   out->kind = HK_IVAR;
-  out->node = node;
-  out->name = nt_str(c->nt, node, "name");
-  out->cid = cid;
-  out->cls_slot = (unsigned char)(cls_slot != 0);
-  /* (the side's own entry: a class-level ivar is no instance's field) */
-  ClassInfo *ci = cid >= 0 && out->name ? &((Compiler *)c)->classes[cid] : NULL;
-  out->idx = !ci ? -1 : cls_slot ? comp_class_ivar_index(ci, out->name) : comp_inst_ivar_index(ci, out->name);
-  if (!g_holder_bare) out->r = repr_of_holder(c, out);
+  out->node = -1;
+  out->name = name;
+  out->cid = valid_cid ? cid : -1;
+  out->cls_slot = (unsigned char)(mask == IVS_CLASS ||
+                  (mask != IVS_INST && idx >= 0 && comp_ivar_on(ci, idx, IVS_CLASS) && !comp_ivar_on(ci, idx, IVS_INST)));
+  out->idx = idx;
+  if (!bare) out->r = repr_of_holder(c, out);
+  return idx >= 0;
 }
 
-int holder_const(const Compiler *c, int node, const char *key, HolderRef *out) {
+static int holder_ivar_named_impl(const Compiler *c, int cid, const char *name, int side, int bare, HolderRef *out) {
+  int valid_cid = cid >= 0 && cid < c->nclasses;
+  int mask = side & (IVS_INST | IVS_CLASS);
+  ClassInfo *ci = valid_cid && name && mask ? &((Compiler *)c)->classes[cid] : NULL;
+  int idx = !ci ? -1
+          : mask == (IVS_INST | IVS_CLASS) ? comp_ivar_index(ci, name)
+          : mask == IVS_CLASS ? comp_class_ivar_index(ci, name)
+          : comp_inst_ivar_index(ci, name);
+  return holder_ivar_at(c, cid, name, mask, idx, bare, out);
+}
+
+int holder_ivar_named(const Compiler *c, int cid, const char *name, int side, HolderRef *out) {
+  return holder_ivar_named_impl(c, cid, name, side, 0, out);
+}
+
+int holder_ivar_slot(const Compiler *c, int cid, const char *name, int side, HolderRef *out) {
+  return holder_ivar_named_impl(c, cid, name, side, 1, out);
+}
+
+ClassIvarSlot holder_class_ivar(Compiler *c, int cid, const char *name, HolderRef *out) {
+  if (cid < 0 || cid >= c->nclasses || !name || name[0] != '@') return CIV_NONE;
+  ClassInfo *ci = &c->classes[cid];
+  if (is_builtin_reopen(ci->name)) return CIV_NONE;
+  const char *base = name + 1;
+  if ((comp_is_sg_reader(ci, base) || comp_is_sg_writer(ci, base)) && !comp_is_sg_civ(ci, base))
+    return CIV_ACCESSOR;
+  return holder_ivar_named(c, cid, name, IVS_CLASS, out) ? CIV_DECLARED : CIV_NONE;
+}
+
+int holder_builtin_class_ivar(Compiler *c, const char *name, HolderRef *out) {
+  return holder_ivar_named(c, comp_core_class(c, CORE_CLASS_REOPEN), name, IVS_CLASS, out) ||
+         holder_ivar_named(c, module_reopen_class(c), name, IVS_CLASS, out);
+}
+
+int holder_shared_module_ivar(Compiler *c, int cid, const char *name) {
+  if (cid < 0 || cid != comp_core_class(c, CORE_CLASS_REOPEN)) return -1;
+  int mm = module_reopen_class(c);
+  HolderRef a, b;
+  if (mm < 0 || mm == cid || !holder_ivar_named(c, cid, name, IVS_CLASS, &a) ||
+      !holder_ivar_named(c, mm, name, IVS_CLASS, &b)) return -1;
+  /* An unknown slot defaults to int but lacks an optional int's nil bit. */
+  return a.r.as_ty == b.r.as_ty ? mm : -1;
+}
+
+int holder_ivar_attr(const Compiler *c, int cid, const char *base, HolderRef *out) {
+  ClassInfo *ci = base && cid >= 0 && cid < c->nclasses ? &c->classes[cid] : NULL;
+  int idx = ci ? comp_attr_ivar_index(ci, base) : -1;
+  return holder_ivar_at(c, cid, idx >= 0 ? ci->ivars[idx] : NULL, IVS_INST | IVS_CLASS, idx, 0, out);
+}
+
+void holder_ivar(const Compiler *c, int node, int cid, int cls_slot, HolderRef *out) {
+  /* (the side's own entry: a class-level ivar is no instance's field) */
+  holder_ivar_named_impl(c, cid, nt_str(c->nt, node, "name"), cls_slot ? IVS_CLASS : IVS_INST, 0, out);
+  out->node = node;
+}
+
+int holder_gvar(const Compiler *c, const char *name, HolderRef *out) {
+  LocalVar *lv = name ? comp_gvar((Compiler *)c, name) : NULL;
+  if (!out) return lv != NULL;
+  memset(out, 0, sizeof *out);
+  out->cid = out->idx = -1;
+  out->kind = HK_GVAR;
+  out->node = -1;
+  out->name = name;
+  out->lv = lv;
+  out->runtime_owned = (unsigned char)(gvar_name_runtime_owned(name) ||
+                                       (lv && gvar_name_runtime_owned(lv->name)));
+  out->r = repr_of_holder(c, out);
+  return lv != NULL;
+}
+
+int holder_cvar(const Compiler *c, int cid, const char *name, HolderRef *out) {
+  int valid_cid = cid >= 0 && cid < c->nclasses;
+  ClassInfo *ci = valid_cid && name ? &((Compiler *)c)->classes[cid] : NULL;
+  int idx = ci ? comp_cvar_index(ci, name) : -1;
+  if (!out) return idx >= 0;
+  memset(out, 0, sizeof *out);
+  out->kind = HK_CVAR;
+  out->node = -1;
+  out->name = name;
+  out->cid = valid_cid ? cid : -1;
+  out->idx = idx;
+  out->r = repr_of_holder(c, out);
+  return idx >= 0;
+}
+
+static int holder_const_impl(const Compiler *c, int node, const char *key, int bare, HolderRef *out) {
+  LocalVar *lv = key ? comp_const((Compiler *)c, key) : NULL;
+  if (!out) return lv != NULL;
   memset(out, 0, sizeof *out);
   out->cid = out->idx = -1;
   out->kind = HK_CONST;
   out->node = node;
   out->name = key;
-  out->lv = key ? comp_const((Compiler *)c, key) : NULL;
-  if (!out->lv) return 0;
-  if (!g_holder_bare) out->r = repr_of_holder(c, out);
-  return 1;
+  out->lv = lv;
+  if (!bare) out->r = repr_of_holder(c, out);
+  return lv != NULL;
+}
+
+int holder_const(const Compiler *c, int node, const char *key, HolderRef *out) {
+  return holder_const_impl(c, node, key, 0, out);
+}
+
+int holder_const_slot(const Compiler *c, int node, const char *key, HolderRef *out) {
+  return holder_const_impl(c, node, key, 1, out);
 }
 
 /* Is constant path `id` read off a Class VALUE (`k::BUF`, `pick::BUF`,
@@ -125,8 +202,9 @@ int const_path_on_class_value(const Compiler *c, int id, TyKind prt) {
   return (prt == TY_CLASS || prt == TY_POLY) && !const_leaf_bound(mc, id);
 }
 
+static int holder_of_node_impl(const Compiler *c, int node, int body, int bare, HolderRef *out);
 int holder_of_node(const Compiler *c, int node, HolderRef *out) {
-  return holder_of_node_in(c, node, holder_cbody(c, node), out);
+  return holder_of_node_impl(c, node, holder_cbody(c, node), 0, out);
 }
 int cvar_holder_unset(const Compiler *c, const HolderRef *h) {
   return h->kind == HK_CVAR && h->idx < 0 && !c->cvar_set_unplaced;
@@ -143,13 +221,10 @@ int cvar_read_raises(const Compiler *c, int node) {
    aliasing write in every round, and the ivar's nil-byte family walk
    behind each Repr was most of its time) */
 int holder_of_node_slot(const Compiler *c, int node, HolderRef *out) {
-  g_holder_bare = 1;
-  int r = holder_of_node(c, node, out);
-  g_holder_bare = 0;
-  return r;
+  return holder_of_node_impl(c, node, holder_cbody(c, node), 1, out);
 }
 
-int holder_ie_class_id(void) { return g_ie_class_id; }
+int holder_ie_class_id(void) { return g_cg.self.ie_class_id; }
 
 int holder_ivar_side(const Compiler *c, int node, int *cid) {
   Compiler *mc = (Compiler *)c;
@@ -165,7 +240,7 @@ int holder_ivar_side(const Compiler *c, int node, int *cid) {
   /* (the splice being emitted: a block an instance_eval trampoline inlines
      at its call runs on the trampoline's receiver; a method of a class
      inlined into it, whose scope is its class's, reads its own ivars) */
-  if (g_ie_class_id >= 0 && s->class_id < 0 && !s->is_cmethod) { *cid = g_ie_class_id; return IVS_INST; }
+  if (g_cg.self.ie_class_id >= 0 && s->class_id < 0 && !s->is_cmethod) { *cid = g_cg.self.ie_class_id; return IVS_INST; }
   if (s->is_cmethod) { *cid = s->class_id; return s->class_id >= 0 ? IVS_CLASS : 0; }
   if (s->class_id >= 0) { *cid = s->class_id; return IVS_INST; }
   /* a block or a proc written in a class or module body holds the body
@@ -196,10 +271,14 @@ int ivar_node_classes(const Compiler *c, int node, int *out, int max, int *side,
 }
 
 int holder_of_node_in(const Compiler *c, int node, int body, HolderRef *out) {
+  return holder_of_node_impl(c, node, body, 0, out);
+}
+
+static int holder_of_node_impl(const Compiler *c, int node, int body, int bare, HolderRef *out) {
   Compiler *mc = (Compiler *)c;
   NodeKind nk = node >= 0 ? nt_kind(c->nt, node) : NK_NONE;
   HolderKind hk = holder_kind_of(nk);
-  int key_node = is_const_path_write_kind(nk) ? nt_ref(c->nt, node, "target") : node;
+  int key_node = nt_slot_node(c->nt, node);
   const char *nm = hk != HK_NONE && key_node >= 0 ? key_name(c, key_node) : NULL;
   /* *out is defined on every answer: a caller may spell it whatever this
      answered */
@@ -209,7 +288,8 @@ int holder_of_node_in(const Compiler *c, int node, int body, HolderRef *out) {
   if (hk == HK_IVAR) {
     int cid, side = holder_ivar_side(c, node, &cid);
     if (!side) return 0;
-    holder_ivar(c, node, cid, side == IVS_CLASS, out);
+    holder_ivar_named_impl(c, cid, nt_str(c->nt, node, "name"), side, bare, out);
+    out->node = node;
     return 1;
   }
   out->kind = (unsigned char)hk;
@@ -218,14 +298,13 @@ int holder_of_node_in(const Compiler *c, int node, int body, HolderRef *out) {
   switch (hk) {
   case HK_LOCAL: {
     Scope *s = comp_scope_of(mc, node);
-    /* An unrolled define_method reads its substituted expression. */
-    if (s && s->dm_subst_name && sp_streq(s->dm_subst_name, nm)) return 0;
     out->lv = s ? scope_local(s, nm) : NULL;
     if (!out->lv) return 0;
     break;
   }
   case HK_GVAR: {
     const char *rn = nm[0] == '$' ? comp_resolve_gvar(mc, nm + 1) : NULL;
+    out->runtime_owned = (unsigned char)(gvar_runtime_owned(nm) || gvar_name_runtime_owned(rn));
     out->lv = rn ? comp_gvar(mc, rn) : NULL;
     if (!out->lv) return 0;
     break;
@@ -264,15 +343,25 @@ int holder_of_node_in(const Compiler *c, int node, int body, HolderRef *out) {
   default:
     return 0;
   }
-  if (!g_holder_bare) out->r = repr_of_holder(c, out);
+  if (!bare) out->r = repr_of_holder(c, out);
   return 1;
 }
 
 Repr repr_of_holder(const Compiler *c, const HolderRef *h) {
   Repr r;
   switch (h->kind) {
-  case HK_LOCAL: case HK_GVAR: case HK_CONST:
+  case HK_LOCAL: case HK_CONST:
     if (h->lv) return repr_of_slot(c, h->lv);
+    break;
+  case HK_GVAR:
+    if (h->lv) {
+      r = repr_of_slot(c, h->lv);
+      if (gvar_is_oint((Compiler *)c, h->lv)) {
+        r.kind = RK_OPT;
+        r.may_nil = 1;
+      }
+      return r;
+    }
     break;
   case HK_IVAR:
     if (h->idx >= 0) return repr_of_ivar(c, h->cid, h->idx);
@@ -284,7 +373,9 @@ Repr repr_of_holder(const Compiler *c, const HolderRef *h) {
     break;
   }
   memset(&r, 0, sizeof r);
-  r.ty = r.as_ty = r.narrowed = r.elem = r.key = r.val = TY_UNKNOWN;
+  r.ty = r.as_ty = r.narrowed = r.elem = r.key = r.val = r.range = TY_UNKNOWN;
+  r.kind = RK_NONE;
+  r.untyped = 1;
   return r;
 }
 
@@ -297,7 +388,7 @@ int holder_slot_buf(Compiler *c, const HolderRef *h, Buf *b) {
   case HK_IVAR:
     if (!b) return 1;
     if (h->cls_slot) buf_printf(b, "civ_%s_%s", c->classes[h->cid].name, iv_c(h->name + 1));
-    else buf_printf(b, "%s%siv_%s", g_self, g_self_deref, iv_c(h->name + 1));
+    else buf_printf(b, "%s%siv_%s", g_cg.self.self, g_cg.self.self_deref, iv_c(h->name + 1));
     return 1;
   case HK_GVAR:
     if (b) buf_printf(b, "gv_%s", h->lv->name);

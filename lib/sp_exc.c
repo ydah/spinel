@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stddef.h>
+#include <unistd.h>   /* isatty: full_message highlights for a terminal */
 #include "sp_compat.h"
 #if defined(__NetBSD__)
 #include <ucontext.h>   /* _UC_CLRSTACK, for leaving the signal stack */
@@ -38,7 +39,7 @@ static const struct { unsigned short off; short id; } sp_bcls_rows[] = { SP_BUIL
 #undef X
 #define SP_BCLS_NAME(i) ((const char *)&sp_bcls_names + sp_bcls_rows[i].off)
 #define SP_BCLS_NROWS ((int)(sizeof sp_bcls_rows / sizeof sp_bcls_rows[0]))
-#define SP_BCLS_SLOTS 256   /* a power of two, over twice the rows */
+#define SP_BCLS_SLOTS 512   /* a power of two, over twice the rows */
 _Static_assert(SP_BCLS_SLOTS >= 2 * (int)(sizeof sp_bcls_rows / sizeof sp_bcls_rows[0]), "raise SP_BCLS_SLOTS");
 static unsigned char sp_bcls_slot[SP_BCLS_SLOTS];
 static int sp_bcls_state;   /* 0 not built, 1 a thread is building it, 2 built */
@@ -66,6 +67,12 @@ int sp_builtin_class_id_of(const char *n) {
   for (unsigned h = sp_bcls_hash(n); sp_bcls_slot[h]; h = (h + 1) & (SP_BCLS_SLOTS - 1))
     if (!strcmp(n, SP_BCLS_NAME(sp_bcls_slot[h] - 1))) return sp_bcls_rows[sp_bcls_slot[h] - 1].id;
   return -1;
+}
+/* The table's own copy of builtin name n, one with no class id included (File::Constants), NULL for none */
+const char *sp_builtin_class_name_of(const char *n) {
+  for (int i = 0; i < SP_BCLS_NROWS; i++)
+    if (!strcmp(n, SP_BCLS_NAME(i))) return SP_BCLS_NAME(i);
+  return NULL;
 }
 
 /* Check if exception class name `raised` is the same as or a subclass of
@@ -488,6 +495,16 @@ static sp_Exception *sp_exc_alloc_named(size_t sz, const char *cls_name) {
   }
   return e;
 }
+/* A method name can already be interned and contain embedded NULs.
+   Its numeric id needs no additional GC root. */
+enum { SP_PENDING_SYMBOL_ID = 32 };
+sp_RbVal (*sp_missing_name_fn)(sp_int) = NULL;
+static SP_TLS sp_int sp_pending_exc_name_id;
+void sp_exc_stage_name_id(sp_int id) {
+  sp_pending_exc_name_id = id;
+  sp_pending_exc_flags |= SP_PENDING_SYMBOL_ID;
+}
+
 static sp_Exception *sp_exc_new_impl(const char *cls_name, const char *msg,
                                      sp_String *_one_h, int msg_owned);
 sp_Exception *sp_exc_new_for_catch(const char *cls, const char *msg) {
@@ -578,6 +595,7 @@ void sp_exc_gc_scan(void *p) {
    * subclasses are typedef'd to sp_Exception). So `e->backtrace` is
    * valid for both shapes and the GC can mark it directly. */
   if (e->backtrace) sp_gc_mark(e->backtrace);
+  if (e->bt_frames) sp_gc_mark(e->bt_frames);
   /* cls_name/parent_cls_name point into rodata -- not GC-managed strings */
 }
 
@@ -601,6 +619,7 @@ sp_RbVal sp_Exception_set_backtrace(sp_Exception *e, sp_StrArray *bt) {
   SP_GC_ROOT(bt);
   sp_gc_wb((void *)e);   /* the receiver may be old; bt is not */
   e->backtrace = bt;
+  e->bt_frames = NULL;
   /* (a nil one is nil, not the raise point's; Locations are answered again) */
   e->raise_site = bt && sp_exc_bt_arg_locations ? &sp_raise_site_none : NULL;
   sp_exc_bt_arg_locations = 0;
@@ -690,6 +709,12 @@ sp_Exception *sp_exc_new_sub(const char *cls_name, const char *parent_cls, const
   if (!sp_exc_msg_empty_given(msg) && !sp_cmsg_p(msg)) msg = sp_msg_heapify(msg);
   sp_Exception *e = sp_exc_new_impl(cls_name, msg, _one_h, 1);   /* empty msg already fell back to cls_name */
   e->parent_cls_name = parent_cls;
+  /* an instance of the SystemExit family that `new` builds has no status
+     until SystemExit#initialize stores one: a program's own initialize may
+     never reach it. false in the status slot marks that (sp_exc_status_acc);
+     an exception the runtime builds for `raise K` leaves the slot nil, and
+     its status is 0 */
+  if (parent_cls && !strcmp(parent_cls, "SystemExit")) e->result = sp_box_bool(0);
   sp_exc_syserr_init(e);
   /* `.new` records no key or receiver (KeyError#key raises for it) */
   e->has_key = 0; e->has_recv = 0;
@@ -720,6 +745,23 @@ sp_Exception *sp_exc_clone(sp_Exception *e) {
     ((sp_gc_hdr *)((char *)n - sizeof(sp_gc_hdr)))->frozen = 1;
   return n;
 }
+static SP_NORETURN void sp_raise_method_name_error(sp_RbVal recv, const char *name, int string_name, const char *msg) {
+  sp_exc_stage_recv(recv);
+  sp_pending_exc_name = name;
+  sp_pending_exc_flags |= string_name ? 16 : 8;
+  sp_raise_cls("NameError", msg);
+}
+/* A failed removal reports the actual method table and its key. A
+   String with no corresponding ID remains a String. */
+SP_NORETURN void sp_raise_remove_absent(sp_int cls, int sg, const char *name, const char *owner, int string_name) {
+  const char *msg = sp_sprintf(sg ? "method '%s' not defined in #<Class:%s>" : "method '%s' not defined in %s", name, owner);
+  sp_raise_method_name_error(sp_box_class((sp_Class){sg ? sp_sclass_id(cls) : cls}), name, string_name, msg);
+}
+/* Unlike a failed call, undef reports a frozen String as its name. */
+SP_NORETURN void sp_raise_undef_absent(sp_RbVal recv, const char *name, const char *kind, const char *owner) {
+  const char *msg = sp_sprintf("undefined method '%s' for %s '%s'", name, kind, owner);
+  sp_raise_method_name_error(recv, name, 1, msg);
+}
 /* Write the staged introspection values (receiver/key/value) into the carried
    exception, creating one when the raise had none (see sp_raise_cls). */
 void *sp_exc_apply_staged(const char *cls, const char *msg, void *obj) {
@@ -739,7 +781,19 @@ void *sp_exc_apply_staged(const char *cls, const char *msg, void *obj) {
   /* NameError#name, staged as its text. A program that never reads a Symbol
      has no interner installed (sp_json_sym_intern_fn stays NULL): nothing in it
      can ask for #name, so the name is left unset there. */
-  if ((sp_pending_exc_flags & 8) && sp_json_sym_intern_fn) {
+  if (sp_pending_exc_flags & SP_PENDING_SYMBOL_ID) {
+    SP_GC_ROOT(e);
+    sp_int id = sp_pending_exc_name_id;
+    e->xname = sp_missing_name_fn ? sp_missing_name_fn(id) : sp_box_sym(id);
+    sp_gc_wb((void *)e);
+  }
+  else if (sp_pending_exc_flags & 16) {
+    SP_GC_ROOT(e);
+    sp_String *name = sp_String_new(sp_pending_exc_name);
+    SP_GC_ROOT(name);
+    e->xname = sp_box_nullable_obj(sp_String_freeze(name), SP_BUILTIN_STRBUF);
+    sp_gc_wb(e);
+  } else if ((sp_pending_exc_flags & 8) && sp_json_sym_intern_fn) {
     SP_GC_ROOT(e);
     e->xname = sp_box_sym(sp_json_sym_intern_fn(sp_pending_exc_name));   /* the program's interner */
   }
@@ -1086,25 +1140,46 @@ const char *sp_exc_parent_of_name(const char *cls) {
    The same classes the accessors' own gates admit. A program that adds a
    method of that name to Object reaches it on every other exception, as
    CRuby's lookup does. */
+static const char *const SP_EXC_ACC_OWN[][2] = {
+  {"key", "KeyError"}, {"key", "NoMatchingPatternKeyError"}, {"matchee", "NoMatchingPatternKeyError"},
+  {"args", "NoMethodError"}, {"private_call?", "NoMethodError"},
+  {"reason", "LocalJumpError"}, {"exit_value", "LocalJumpError"},
+  {"tag", "UncaughtThrowError"}, {"value", "UncaughtThrowError"},
+  {"status", "SystemExit"}, {"success?", "SystemExit"},
+  {"signo", "SignalException"}, {"signm", "SignalException"},
+  {"name", "NameError"}, {"errno", "SystemCallError"}, {"result", "StopIteration"},
+  {"error_code", "Socket::ResolutionError"},
+  {"line", "JSON::ParserError"}, {"column", "JSON::ParserError"},
+  {"path", "LoadError"}, {"path", "SyntaxError"},
+  {"error_char", "Encoding::UndefinedConversionError"},
+  {"error_bytes", "Encoding::InvalidByteSequenceError"},
+  {"readagain_bytes", "Encoding::InvalidByteSequenceError"},
+  {"incomplete_input?", "Encoding::InvalidByteSequenceError"},
+  {"source_encoding_name", "Encoding::UndefinedConversionError"},
+  {"source_encoding_name", "Encoding::InvalidByteSequenceError"},
+  {"destination_encoding_name", "Encoding::UndefinedConversionError"},
+  {"destination_encoding_name", "Encoding::InvalidByteSequenceError"},
+  {"source_encoding", "Encoding::UndefinedConversionError"},
+  {"source_encoding", "Encoding::InvalidByteSequenceError"},
+  {"destination_encoding", "Encoding::UndefinedConversionError"},
+  {"destination_encoding", "Encoding::InvalidByteSequenceError"},
+};
+/* Is acc the name of a class-gated accessor (the names of sp_exc_has_acc)? */
+sp_bool sp_exc_acc_gated_name(const char *acc) {
+  if (!acc) return 0;
+  if (!strcmp(acc, "receiver")) return 1;
+  for (size_t i = 0; i < sizeof SP_EXC_ACC_OWN / sizeof SP_EXC_ACC_OWN[0]; i++)
+    if (!strcmp(acc, SP_EXC_ACC_OWN[i][0])) return 1;
+  return 0;
+}
 sp_bool sp_exc_has_acc(sp_Exception *e, const char *acc) {
   if (!e || !acc) return 0;
   const char *c = e->cls_name;
   if (!strcmp(acc, "receiver"))
     return sp_exc_cls_matches(c, "NameError") || sp_exc_cls_matches(c, "KeyError") ||
            sp_exc_cls_matches(c, "FrozenError");
-  static const char *const OWN[][2] = {
-    {"key", "KeyError"}, {"key", "NoMatchingPatternKeyError"}, {"matchee", "NoMatchingPatternKeyError"},
-    {"args", "NoMethodError"}, {"private_call?", "NoMethodError"},
-    {"reason", "LocalJumpError"}, {"exit_value", "LocalJumpError"},
-    {"tag", "UncaughtThrowError"}, {"value", "UncaughtThrowError"},
-    {"status", "SystemExit"}, {"success?", "SystemExit"},
-    {"signo", "SignalException"}, {"signm", "SignalException"},
-    {"name", "NameError"}, {"errno", "SystemCallError"}, {"result", "StopIteration"},
-    {"error_code", "Socket::ResolutionError"},
-    {"line", "JSON::ParserError"}, {"column", "JSON::ParserError"},
-  };
-  for (size_t i = 0; i < sizeof OWN / sizeof OWN[0]; i++)
-    if (!strcmp(acc, OWN[i][0]) && sp_exc_cls_matches(c, OWN[i][1])) return 1;
+  for (size_t i = 0; i < sizeof SP_EXC_ACC_OWN / sizeof SP_EXC_ACC_OWN[0]; i++)
+    if (!strcmp(acc, SP_EXC_ACC_OWN[i][0]) && sp_exc_cls_matches(c, SP_EXC_ACC_OWN[i][1])) return 1;
   return 0;
 }
 /* NameError#name (NoMethodError inherits it): the carried missing name.
@@ -1143,11 +1218,11 @@ sp_RbVal sp_exc_receiver_acc(sp_Exception *e) {SP_GC_ROOT(e);
   if (e && !e->has_recv) sp_raise_cls("ArgumentError", "no receiver is available");
   return e->xrecv;
 }
-/* LoadError#path: the feature a require that loaded nothing was given
+/* LoadError#path and SyntaxError#path: the feature a require that loaded nothing was given
    (sp_raise_load_error); nil for one raised by hand, as in CRuby, unless
    the program set its @path, which CRuby's reader answers */
 sp_RbVal sp_exc_path_acc(sp_Exception *e) {SP_GC_ROOT(e);
-  sp_exc_acc_gate(e, SP_BCLS_LOADERROR, "LoadError", "path");
+  if (!(e && sp_exc_cls_matches(e->cls_name, "SyntaxError"))) sp_exc_acc_gate(e, SP_BCLS_LOADERROR, "LoadError", "path");
   sp_RbVal v;
   if (e && sp_exc_ivar_get_fn && sp_exc_ivar_get_fn(e, "@path", &v)) return v;
   return e->has_key ? e->xkey : sp_box_nil();
@@ -1172,9 +1247,12 @@ sp_RbVal sp_exc_throw_value_acc(sp_Exception *e) {SP_GC_ROOT(e);
   sp_exc_acc_gate(e, SP_BCLS_UNCAUGHTTHROWERROR, "UncaughtThrowError", "value");
   return e->result;
 }
-sp_int sp_exc_status_acc(sp_Exception *e) {SP_GC_ROOT(e);
+/* nil for an instance whose initialize never reached SystemExit's (see
+   sp_exc_new_sub), as CRuby answers */
+sp_RbVal sp_exc_status_acc(sp_Exception *e) {SP_GC_ROOT(e);
   sp_exc_acc_gate(e, SP_BCLS_SYSTEMEXIT, "SystemExit", "status");
-  return (sp_int)sp_exc_exit_status(e);
+  if (e->result.tag == SP_TAG_BOOL) return sp_box_nil();
+  return sp_box_int((sp_int)sp_exc_exit_status(e));
 }
 sp_bool sp_exc_success_acc(sp_Exception *e) {SP_GC_ROOT(e);
   sp_exc_acc_gate(e, SP_BCLS_SYSTEMEXIT, "SystemExit", "success?");
@@ -1205,27 +1283,157 @@ const char *sp_exc_cat(int n, ...) {
 }
 /* "<Class>: <msg>" and "<msg> (<Class>)": the class display can allocate.
    Keep the message bytes the caller computed live until the copy. */
-/* Exception#full_message: with a backtrace, CRuby's report of it -- the
-   first frame, the detailed message, and a `from` line for each frame after
-   it (a release build's backtrace is its raise point's frame alone) */
-const char *sp_exc_full_text(volatile sp_Exception *ve, const char *msg) {
-  sp_Exception *e = (sp_Exception *)ve;
-  SP_GC_ROOT_STR(msg);
+/* One exception's own part of a full_message: the first frame, the
+   detailed message (bold where highlighted) and a `from` line for each
+   frame after it (a release build's backtrace is its raise point's frame
+   alone). An exception never raised has no frame, and the first line is the
+   place the call stands, `site` (`file:line:in 'full_message'`), where there
+   is one. bottom lists the frames first, last first and numbered, and the
+   message line after them. */
+static const char *sp_exc_render_one(sp_Exception *e, const char *msg,
+                                     const sp_raise_site_t *site, int highlight, int bottom) {
+  SP_GC_ROOT(e); SP_GC_ROOT_STR(msg);
   sp_StrArray *bt = e ? sp_exc_backtrace(e) : NULL;
   SP_GC_ROOT(bt);
-  if (bt && bt->len > 0 && sp_StrArray_get(bt, 0)) {
-    const char *r = sp_exc_detailed_text(e, msg);
-    SP_GC_ROOT_STR(r);
-    r = sp_exc_cat(4, sp_StrArray_get(bt, 0), SPL(": "), r, SPL("\n"));
-    for (sp_int i = 1; i < bt->len; i++)
-      if (sp_StrArray_get(bt, i)) r = sp_exc_cat(4, r, SPL("\tfrom "), sp_StrArray_get(bt, i), SPL("\n"));
-    return r;
+  const char *head = NULL;
+  if (bt && bt->len > 0 && sp_StrArray_get(bt, 0)) head = sp_StrArray_get(bt, 0);
+  else if (site && site->line > 0 && site->file)
+    head = sp_sprintf("%s:%d:in '%s'", site->file, site->line, site->label ? site->label : "full_message");
+  SP_GC_ROOT_STR(head);
+  const char *d = highlight ? sp_exc_detailed_highlight(e, msg) : sp_exc_detailed_text(e, msg);
+  SP_GC_ROOT_STR(d);
+  sp_int nf = head && bt && bt->len > 0 && sp_StrArray_get(bt, 0) ? bt->len : 0;
+  const char *r = head ? sp_exc_cat(4, head, SPL(": "), d, SPL("\n")) : sp_exc_cat(2, d, SPL("\n"));
+  SP_GC_ROOT_STR(r);
+  /* the frame lines, counted then copied once as sp_exc_cat copies, so a
+     long backtrace costs its length: "\tfrom F\n" each in order after the
+     message line, or numbered last-first before it in :bottom */
+  int width = 1;
+  if (bottom) for (sp_int n = nf - 1; n >= 10; n /= 10) width++;
+  char num[32];
+  size_t rl = sp_str_byte_len(r), total = rl;
+  for (sp_int i = 1; i < nf; i++) {
+    const char *f = sp_StrArray_get(bt, i);
+    if (!f) continue;
+    size_t pl = bottom ? (size_t)snprintf(num, sizeof num, "\t%*lld: from ", width, (long long)i) : 6;
+    total += pl + sp_str_byte_len(f) + 1;
   }
-  const char *cn = sp_exc_cls_display(e && e->cls_name ? e->cls_name : "RuntimeError");
-  size_t lc = strlen(cn), lm = sp_str_byte_len(msg);
-  char *r = sp_str_alloc_nogc(lc + 2 + lm);
-  memcpy(r, cn, lc); memcpy(r + lc, ": ", 2); memcpy(r + lc + 2, msg, lm);
+  char *out = sp_str_alloc_nogc(total), *w = out;
+  if (!bottom) { memcpy(w, r, rl); w += rl; }
+  for (sp_int k = 1; k < nf; k++) {
+    sp_int i = bottom ? nf - k : k;
+    const char *f = sp_StrArray_get(bt, i);
+    if (!f) continue;
+    if (bottom) { int pl = snprintf(num, sizeof num, "\t%*lld: from ", width, (long long)i); memcpy(w, num, (size_t)pl); w += pl; }
+    else { memcpy(w, "\tfrom ", 6); w += 6; }
+    size_t fl = sp_str_byte_len(f);
+    memcpy(w, f, fl); w += fl;
+    *w++ = '\n';
+  }
+  if (bottom) { memcpy(w, r, rl); w += rl; }
+  return out;
+}
+/* The message a cause renders with: the program's #message where it has
+   one (sp_user_exc_message_fn), else the runtime's; the hook answers NULL
+   for a class that overrides nothing */
+static const char *sp_exc_cause_message(sp_Exception *c) {
+  const char *m = sp_user_exc_message_fn ? sp_user_exc_message_fn(c) : NULL;
+  return m ? m : sp_exc_message(c);
+}
+/* The exceptions shown so far, the exception itself first, CRuby's
+   shown_causes set, each with its rendered part: a GC object that marks its
+   members, since a cause's #message runs between steps and may relink the
+   chain, so neither the links nor the members' liveness can be relied on
+   from one step to the next. The parts are joined once at the end, so a
+   long chain costs its output's length, not its square. */
+typedef struct { sp_Exception *e; const char *part; } sp_exc_shown_entry;
+typedef struct { sp_int n, cap; sp_exc_shown_entry v[]; } sp_exc_shown_t;
+static void sp_exc_shown_scan(void *p) {
+  sp_exc_shown_t *s = (sp_exc_shown_t *)p;
+  for (sp_int i = 0; i < s->n; i++) {
+    if (s->v[i].e) sp_gc_mark(s->v[i].e);
+    if (s->v[i].part) sp_mark_string(s->v[i].part);
+  }
+}
+static sp_exc_shown_t *sp_exc_shown_new(sp_int cap) {
+  sp_exc_shown_t *s = (sp_exc_shown_t *)sp_gc_alloc(sizeof *s + (size_t)cap * sizeof(sp_exc_shown_entry), NULL, sp_exc_shown_scan);
+  s->cap = cap;
+  return s;
+}
+static int sp_exc_shown_has(const sp_exc_shown_t *s, const sp_Exception *c) {
+  for (sp_int i = 0; i < s->n; i++) if (s->v[i].e == c) return 1;
+  return 0;
+}
+/* s and c are the caller's roots; the set may be old (it is rooted across
+   collections) and what it stores is not, so each store takes the barrier */
+static sp_exc_shown_t *sp_exc_shown_add(sp_exc_shown_t *s, sp_Exception *c) {
+  if (s->n == s->cap) {
+    sp_exc_shown_t *g = sp_exc_shown_new(s->cap * 2);
+    g->n = s->n;
+    memcpy(g->v, s->v, (size_t)s->n * sizeof(sp_exc_shown_entry));
+    s = g;
+  }
+  sp_gc_wb((void *)s);
+  s->v[s->n].e = c;
+  s->v[s->n].part = NULL;
+  s->n++;
+  return s;
+}
+static void sp_exc_shown_set_part(sp_exc_shown_t *s, sp_int i, const char *part) {
+  sp_gc_wb((void *)s);
+  s->v[i].part = part;
+}
+/* The parts joined once, after head: in the normal order the exception's
+   own first, then the causes nearest-first; in :bottom the causes
+   deepest-first, then the exception's own. As sp_exc_cat, by byte length
+   with no collection between the count and the copy. */
+static const char *sp_exc_shown_join(const sp_exc_shown_t *s, const char *head, int bottom) {
+  size_t total = head ? sp_str_byte_len(head) : 0;
+  for (sp_int i = 0; i < s->n; i++) total += sp_str_byte_len(s->v[i].part);
+  char *r = sp_str_alloc_nogc(total), *w = r;
+  if (head) { size_t l = sp_str_byte_len(head); memcpy(w, head, l); w += l; }
+  for (sp_int k = 0; k < s->n; k++) {
+    sp_int i = !bottom ? k : (k + 1 < s->n ? s->n - 1 - k : 0);
+    size_t l = sp_str_byte_len(s->v[i].part);
+    memcpy(w, s->v[i].part, l); w += l;
+  }
   return r;
+}
+/* Exception#full_message, as CRuby's error printer writes it: the
+   exception's own part (sp_exc_render_one), then each cause of its chain
+   the same way, the nearest first, as CRuby's show_cause lists them; a cause
+   met before ends the chain, as its shown_causes set does, and nothing else
+   does. order :bottom puts a Traceback heading first and reverses the whole:
+   the deepest cause's frames and message first, the exception's own last.
+   The exception's own part is rendered first and the causes' messages
+   asked for nearest-first, as CRuby reads them before it recurses, so a
+   #message that counts its calls, or that changes the exception, has the
+   same effect in either order. highlight < 0 is CRuby's default: whether
+   stderr is a terminal. */
+const char *sp_exc_full_render(volatile sp_Exception *ve, const char *msg,
+                               const sp_raise_site_t *site, int highlight, int bottom) {
+  sp_Exception *e = (sp_Exception *)ve;   /* NULL for a nil $! */
+  SP_GC_ROOT(e); SP_GC_ROOT_STR(msg);
+  if (highlight < 0) highlight = isatty(2) ? 1 : 0;
+  sp_exc_shown_t *shown = sp_exc_shown_new(8);
+  SP_GC_ROOT(shown);
+  shown = sp_exc_shown_add(shown, e);
+  /* the exception's own part, rendered before any cause's #message runs,
+     as CRuby reads its message and backtrace first */
+  sp_exc_shown_set_part(shown, 0, sp_exc_render_one(e, msg, site, highlight, bottom));
+  sp_Exception *c = e ? e->cause : NULL;
+  SP_GC_ROOT(c);
+  for (; c && !sp_exc_shown_has(shown, c); c = c->cause) {
+    shown = sp_exc_shown_add(shown, c);
+    const char *cm = sp_exc_cause_message(c); SP_GC_ROOT_STR(cm);
+    sp_exc_shown_set_part(shown, shown->n - 1, sp_exc_render_one(c, cm, site, highlight, bottom));
+  }
+  if (!bottom) return sp_exc_shown_join(shown, NULL, 0);
+  return sp_exc_shown_join(shown, highlight ? SPL("\033[1mTraceback\033[m (most recent call last):\n")
+                                            : SPL("Traceback (most recent call last):\n"), 1);
+}
+const char *sp_exc_full_text(volatile sp_Exception *ve, const char *msg) {
+  return sp_exc_full_render(ve, msg, NULL, -1, 0);
 }
 const char *sp_exc_detailed_text(volatile sp_Exception *ve, const char *msg) {
   sp_Exception *e = (sp_Exception *)ve;
@@ -1305,7 +1513,14 @@ const char *sp_exc_inspect(void *p) {
   SP_GC_ROOT(cn);
   cn = sp_exc_cls_display(cn);
   SP_GC_ROOT(cn);
-  return !sp_str_byte_len(msg) ? cn : sp_exc_cat(5, SPL("#<"), cn, SPL(": "), msg, SPL(">"));
+  size_t ml = sp_str_byte_len(msg);
+  if (!ml) return cn;
+  if (memchr(msg, '\n', ml)) {
+    const char *q = sp_str_inspect(msg);
+    SP_GC_ROOT(q);
+    return sp_exc_cat(5, SPL("#<"), cn, SPL(":"), q, SPL(">"));
+  }
+  return sp_exc_cat(5, SPL("#<"), cn, SPL(": "), msg, SPL(">"));
 }
 
 const char *(*sp_user_exc_to_s_fn)(sp_Exception *) = NULL;
@@ -1343,8 +1558,10 @@ static sp_StrArray *sp_raise_site_format(const sp_raise_site_t *s) {
 }
 /* A release build's backtrace of the last raise */
 sp_StrArray *sp_raise_site_trace(void) { return sp_raise_site_format(sp_raise_last_site); }
+static void sp_exc_bt_from_frames(sp_Exception *e);
 sp_StrArray *sp_exc_backtrace(sp_Exception *e) {
   if (!e) return NULL;
+  if (!e->backtrace && e->bt_frames) sp_exc_bt_from_frames(e);
   if (!e->backtrace && e->raise_site) {
     SP_GC_ROOT(e);
     sp_StrArray *bt = sp_raise_site_format(e->raise_site);
@@ -1466,9 +1683,72 @@ void *sp_exc_ctx_new(void) {
   if (!ctx) sp_oom_die();
   return ctx;
 }
+/* An iteration belongs to the Hash, even while its Fiber is stopped.
+   Index only saved contexts carrying iteration frames. This is a weak
+   list: a discarded Fiber unlinks on disposal and retains no GC roots.
+   Do not allocate, raise or enter a safepoint while holding the lock. */
+static sp_exc_ctx_t *hash_contexts;
+static int hash_context_lock, hash_context_count;
+
+static void hash_context_lock_take(void) {
+  while (SP_ATOMIC_EXCHANGE(&hash_context_lock, 1, __ATOMIC_ACQUIRE)) {}
+}
+static void hash_context_lock_drop(void) {
+  SP_ATOMIC_STORE(&hash_context_lock, 0, __ATOMIC_RELEASE);
+}
+static void hash_context_remove(sp_exc_ctx_t *x) {
+  if (!x->hash_linked) return;
+  hash_context_lock_take();
+  sp_exc_ctx_t **cursor = &hash_contexts;
+  while (*cursor != x) cursor = &(*cursor)->hash_next;
+  *cursor = x->hash_next;
+  x->hash_linked = 0;
+  x->hash_next = NULL;
+  SP_ATOMIC_ADD_FETCH(&hash_context_count, -1, __ATOMIC_RELEASE);
+  hash_context_lock_drop();
+}
+static void hash_context_add(sp_exc_ctx_t *x) {
+  hash_context_lock_take();
+  x->hash_next = hash_contexts;
+  hash_contexts = x;
+  x->hash_linked = 1;
+  SP_ATOMIC_ADD_FETCH(&hash_context_count, 1, __ATOMIC_RELEASE);
+  hash_context_lock_drop();
+}
+/* A dead Hash can be swept before the suspended Fiber referring to it.
+   Invalidate every such weak reference before the allocator reuses its
+   address. A live Fiber roots its receiver independently of this index. */
+static int hash_context_visit(const void *h, int forget, sp_int (*next)(sp_int, const void *), const void *arg) {
+  if (!SP_ATOMIC_LOAD(&hash_context_count, __ATOMIC_ACQUIRE)) return 0;
+  hash_context_lock_take();
+  int found = 0;
+  for (sp_exc_ctx_t *x = hash_contexts; x; x = x->hash_next) {
+    for (int i = 0; i < x->rrn; i++) {
+      if (x->rrf[i].kind != SP_POLY_RECUR_HASH_ITER || x->rrf[i].a != h) continue;
+      found = 1;
+      if (next) x->rrf[i].hash_next = next(x->rrf[i].hash_next, arg);
+      else if (forget) x->rrf[i].a = NULL;
+      else goto done;
+    }
+  }
+done:
+  hash_context_lock_drop();
+  return found;
+}
+int sp_hash_iter_suspended(const void *h) { return hash_context_visit(h, 0, NULL, NULL); }
+void sp_hash_iter_forget(const void *h) { hash_context_visit(h, 1, NULL, NULL); }
+void sp_hash_iter_relocate(const void *h, sp_int (*next)(sp_int, const void *), const void *arg) {
+  for (int i = sp_poly_recur_top; i-- > 0;) {
+    sp_poly_recur_frame *f = &sp_poly_recur_stack[i];
+    if (f->kind == SP_POLY_RECUR_HASH_ITER && f->a == h) f->hash_next = next(f->hash_next, arg);
+  }
+  hash_context_visit(h, 0, next, arg);
+}
+
 void sp_exc_ctx_free(void *p) {
   sp_exc_ctx_t *x = (sp_exc_ctx_t *)p;
   if (!x) return;
+  hash_context_remove(x);
 #ifdef SP_CEXT
   sp_cext_arena_context_dispose(&x->cext_arena);
 #endif
@@ -1549,6 +1829,9 @@ SP_TLS int sp_at_exit_inherited = 0;
 SP_TLS int sp_rescue_sp = 0;
 SP_TLS int sp_rescue_mark[SP_EXC_STACK_MAX];
 SP_TLS int sp_poly_recur_mark[SP_EXC_STACK_MAX];
+SP_TLS void *sp_re_frame_top = NULL;
+SP_TLS void (*sp_re_unwind_hook)(int to_catch, int idx) = NULL;
+SP_TLS void (*sp_re_unwind_to_hook)(void *top) = NULL;
 SP_TLS int sp_unwind_kind = SP_UNWIND_NONE;
 SP_TLS int sp_unwind_target = -1;
 SP_TLS int sp_unwind_exc_top = 0;
@@ -1566,6 +1849,7 @@ SP_TLS sp_RbVal *sp_brk_val;
 SP_TLS sp_int *sp_brk_serial;
 SP_TLS int *sp_brk_exc_top;
 SP_TLS int *sp_brk_recur_mark;
+SP_TLS void **sp_brk_re_top;
 SP_TLS volatile int sp_brk_top = 0;
 SP_TLS sp_proc_home *sp_proc_ret_head = NULL;
 
@@ -1591,6 +1875,7 @@ static void *sp_exc_grow(void *buf, int *cap, int need, size_t elem) {
    context and out of the incoming one's. */
 void sp_exc_ctx_save(void *p) {            /* current globals -> ctx */
   sp_exc_ctx_t *x = (sp_exc_ctx_t *)p;
+  hash_context_remove(x);
   x->live = 0;
   int n = sp_exc_top;
   x->ef = (sp_exc_saved_frame *)sp_exc_grow(x->ef, &x->ecap, n, sizeof(*x->ef));
@@ -1629,6 +1914,7 @@ void sp_exc_ctx_save(void *p) {            /* current globals -> ctx */
     memcpy(&f->jb, &sp_brk_stack[i], sizeof(jmp_buf));
     f->val = sp_brk_val[i]; f->serial = sp_brk_serial[i];
     f->exc_top = sp_brk_exc_top[i]; f->recur_mark = sp_brk_recur_mark[i];
+    f->re_top = sp_brk_re_top[i];
   }
   x->bn = bn;
   x->prhead = sp_proc_ret_head;
@@ -1638,6 +1924,8 @@ void sp_exc_ctx_save(void *p) {            /* current globals -> ctx */
   for (int i = 0; i < rn; i++) x->shand[i] = sp_exc_handling[i];
   x->rn = rn; x->hooked = sp_at_exit_inherited; x->pcause = sp_pending_cause; x->icause = sp_inflight_cause;
   x->mmw = sp_exc_mm_why;
+  x->retop = sp_re_frame_top;
+  x->reunwind = sp_re_unwind_hook; x->reunwind_to = sp_re_unwind_to_hook;
   /* The container-walk path travels with the green thread, like the handler
      stack above it: a fiber suspended in the middle of an #inspect resumes
      still knowing what it was inside, and the fiber that runs meanwhile starts
@@ -1647,9 +1935,12 @@ void sp_exc_ctx_save(void *p) {            /* current globals -> ctx */
   x->rrf = (sp_poly_recur_frame *)sp_exc_grow(x->rrf, &x->rrcap, rrn, sizeof(*x->rrf));
   for (int i = 0; i < rrn; i++) x->rrf[i] = sp_poly_recur_stack[i];
   x->rrn = rrn;
+  for (int i = 0; i < rrn; i++)
+    if (x->rrf[i].kind == SP_POLY_RECUR_HASH_ITER) { hash_context_add(x); break; }
 }
 void sp_exc_ctx_load(void *p) {            /* ctx -> current globals */
   sp_exc_ctx_t *x = (sp_exc_ctx_t *)p;
+  hash_context_remove(x);
   x->live = 1;
 #ifdef SP_CEXT
   sp_cext_arena_context_load(&x->cext_arena);
@@ -1681,6 +1972,7 @@ void sp_exc_ctx_load(void *p) {            /* ctx -> current globals */
     memcpy(&sp_brk_stack[i], &f->jb, sizeof(jmp_buf));
     sp_brk_val[i] = f->val; sp_brk_serial[i] = f->serial;
     sp_brk_exc_top[i] = f->exc_top; sp_brk_recur_mark[i] = f->recur_mark;
+    sp_brk_re_top[i] = f->re_top;
   }
   sp_brk_top = x->bn;
   sp_proc_ret_head = x->prhead;
@@ -1688,6 +1980,8 @@ void sp_exc_ctx_load(void *p) {            /* ctx -> current globals */
   for (int i = 0; i < x->rn; i++) sp_exc_handling[i] = x->shand[i];
   sp_rescue_sp = x->rn; sp_at_exit_inherited = x->hooked; sp_pending_cause = x->pcause; sp_inflight_cause = x->icause;
   sp_exc_mm_why = x->mmw;
+  sp_re_frame_top = x->retop;
+  sp_re_unwind_hook = x->reunwind; sp_re_unwind_to_hook = x->reunwind_to;
   if (x->rrn > sp_poly_recur_cap) sp_poly_recur_grow(x->rrn);
   for (int i = 0; i < x->rrn; i++) sp_poly_recur_stack[i] = x->rrf[i];
   sp_poly_recur_top = x->rrn;
@@ -1705,6 +1999,23 @@ void sp_exc_ctx_load(void *p) {            /* ctx -> current globals */
 #include <string.h>
 #include "sp_bt.h"      /* the --debug backtrace a raise snapshots */
 #include "sp_array.h"
+/* A debug build's rescued exception: its backtrace, named from the frames
+   its raise kept (sp_exc_take_backtrace), on its first read */
+static void sp_exc_bt_from_frames(sp_Exception *e) {
+  SP_GC_ROOT(e);
+  sp_IntArray *f = (sp_IntArray *)e->bt_frames;
+  void *buf[256];
+  int n = f->len < 256 ? (int)f->len : 256;
+  for (int i = 0; i < n; i++) buf[i] = (void *)(uintptr_t)f->data[f->start + i];
+#if SP_BT_AVAILABLE
+  sp_StrArray *bt = sp_bt_format(buf, n);
+#else
+  sp_StrArray *bt = sp_StrArray_new();
+#endif
+  sp_gc_wb((void *)e);
+  e->backtrace = bt;
+  e->bt_frames = NULL;
+}
 int sp_exc_signal_of(const char *cls, const char *msg, void *ending);   /* lib/sp_cold.c */
 void sp_exc_resignal(int no);   /* lib/sp_cold.c */
 int (*sp_at_exit_run_fn)(int) = NULL;
@@ -1764,21 +2075,22 @@ static void sp_handler_stacks_unwind(void) {
 /* Build the carried NameError/NoMethodError with #name recovered from the
    message's first quoted token (see sp_raise_cls, #2758). */
 static void *sp_exc_recover_named(const char *cls, const char *msg) {
-  char nb[128];
+  /* the name as a span of the message, of whatever length it has: a name
+     past a fixed buffer's size is still the name #name answers */
+  const char *np = NULL;
+  size_t n = 0;
   const char *q1 = strchr(msg, '\'');
   const char *q2 = q1 ? strchr(q1 + 1, '\'') : NULL;
-  if (q2 && q2 > q1 + 1 && (size_t)(q2 - q1) <= 128) {
-    size_t n = (size_t)(q2 - q1 - 1);
-    memcpy(nb, q1 + 1, n); nb[n] = 0;
+  if (q2 && q2 > q1 + 1) {
+    np = q1 + 1;
+    n = (size_t)(q2 - q1 - 1);
   }
   else if (strncmp(msg, "instance variable ", 18) == 0) {
     /* "instance variable @v not defined": the name is the unquoted token
        after the prefix, the ivar remove_instance_variable could not find */
-    const char *p = msg + 18;
-    size_t n = 0;
-    while (p[n] && p[n] != ' ' && n < 127) n++;
+    np = msg + 18;
+    while (np[n] && np[n] != ' ') n++;
     if (n == 0) return NULL;
-    memcpy(nb, p, n); nb[n] = 0;
   }
   else {
     /* "uninitialized constant NAME": the name is the unquoted trailing token,
@@ -1789,20 +2101,28 @@ static void *sp_exc_recover_named(const char *cls, const char *msg) {
     if (strncmp(msg, pfx, 23) == 0) p = msg + 23;
     else if (strncmp(msg, "private constant ", 17) == 0) p = msg + 17;
     else return NULL;
-    size_t n = 0;
     while (p[n] && (isalnum((unsigned char)p[n]) || p[n] == '_' || p[n] == ':')) n++;
     /* (of `Q::NAME` the last segment: the message names the scope too) */
     for (size_t i = n; i > 0; i--)
       if (p[i - 1] == ':') { p += i; n -= i; break; }
-    if (n > 127) n = 127;
     if (n == 0) return NULL;
-    memcpy(nb, p, n); nb[n] = 0;
+    np = p;
   }
   sp_Exception *e = sp_exc_new_impl(cls, msg, NULL, 1);   /* msg already heapified by sp_raise_cls */
   SP_GC_ROOT(e);
   /* (the program's interner, which its TU installs; one with no Symbol has
      none, and nothing there reads the name) */
-  if (sp_json_sym_intern_fn) e->xname = sp_box_sym(sp_json_sym_intern_fn(nb));
+  if (sp_json_sym_intern_fn) {
+    char stack_nb[128];
+    char *nb = stack_nb;
+    if (n >= sizeof stack_nb) {
+      nb = (char *)malloc(n + 1);
+      if (!nb) return e;
+    }
+    memcpy(nb, np, n); nb[n] = 0;
+    e->xname = sp_box_sym(sp_json_sym_intern_fn(nb));
+    if (nb != stack_nb) free(nb);
+  }
   return e;
 }
 /* CRuby's tail format "<message> (<ClassName>)", prefixed by the raising frame
@@ -2271,15 +2591,18 @@ void sp_unwind_resume(void) {
      the way here) */
   if (kind == SP_UNWIND_PROCRET) {
     sp_poly_recur_pop(sp_unwind_home->recur_mark);
+    sp_re_unwind_to(sp_unwind_home->re_top);
     longjmp(sp_unwind_home->jb, 1);
   }
   if (kind == SP_UNWIND_BREAK) {
     sp_brk_top = sp_unwind_target + 1;
     sp_poly_recur_pop(sp_brk_recur_mark[sp_unwind_target]);
+    sp_re_unwind_to(sp_brk_re_top[sp_unwind_target]);
     longjmp(sp_brk_stack[sp_unwind_target], 1);
   }
   sp_catch_top = sp_unwind_target + 1;
   sp_poly_recur_pop(sp_catch_recur_mark[sp_unwind_target]);
+  if (sp_re_frame_top) sp_re_unwind_hook(1, sp_unwind_target);
   longjmp(sp_catch_stack[sp_unwind_target], 1);
 }
 void sp_exc_arm(jmp_buf b)     { sp_exc_check_depth();
@@ -2314,6 +2637,65 @@ int sp_exc_protect(void (*fn)(void *), void *ctx) {
      raise */
   sp_explicit_cause = NULL; sp_explicit_cause_set = 0;
   return 1;
+}
+int sp_exc_call_guarded(void (*fn)(void *), void *ctx, sp_exc_guard_state *out) {
+  memset(out, 0, sizeof *out);
+  if (SP_UNLIKELY(sp_exc_top >= SP_EXC_STACK_MAX)) {
+    out->has_exit = 1;
+    out->stack_overflow = 1;
+    return 1;
+  }
+  int catch_top = sp_catch_top, brk_top = sp_brk_top;
+  sp_proc_home *ret_head = sp_proc_ret_head;
+  sp_exc_check_depth();
+  sp_exc_rootmark[sp_exc_top] = sp_gc_nroots; sp_rescue_mark[sp_exc_top] = sp_rescue_sp;
+  sp_exc_msg[sp_exc_top] = 0; sp_exc_obj[sp_exc_top] = 0; sp_exc_top++;
+  if (setjmp(sp_exc_stack[sp_exc_top - 1]) == 0) { fn(ctx); sp_exc_top--; return 0; }
+  sp_exc_top--;
+  sp_gc_nroots = sp_exc_rootmark[sp_exc_top]; sp_rescue_sp = sp_rescue_mark[sp_exc_top];
+  sp_catch_top = catch_top; sp_brk_top = brk_top; sp_proc_ret_head = ret_head;
+  sp_unwind_state uw = sp_unwind_pause();
+  out->has_exit = 1;
+  out->cls = sp_exc_cls[sp_exc_top];
+  out->msg = sp_exc_msg[sp_exc_top];
+  out->obj = sp_exc_obj[sp_exc_top];
+  out->cause = sp_pending_cause;
+  out->raise_site = sp_raise_last_site;
+  out->uw_kind = uw.kind;
+  out->uw_target = uw.target;
+  out->uw_exc_top = uw.exc_top;
+  out->uw_home = uw.home;
+  out->uw_value = uw.value;
+  sp_pending_cause = NULL;
+  sp_explicit_cause = NULL; sp_explicit_cause_set = 0;
+  return 1;
+}
+SP_NORETURN void sp_exc_replay(const sp_exc_guard_state *st) {
+  if (st->stack_overflow) sp_stack_too_deep();
+  sp_unwind_state uw;
+  uw.kind = st->uw_kind;
+  uw.target = st->uw_target;
+  uw.exc_top = st->uw_exc_top;
+  uw.home = (sp_proc_home *)st->uw_home;
+  uw.value = st->uw_value;
+  sp_unwind_restore(&uw);
+  if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();
+  const char *cls = st->cls, *msg = st->msg;
+  void *obj = st->obj;
+  void *cause = st->cause;
+  SP_GC_ROOT_STR(msg);
+  SP_GC_ROOT(obj);
+  SP_GC_ROOT(cause);
+  sp_pending_exc_obj = obj;
+  sp_raise_last_site = (const sp_raise_site_t *)st->raise_site;
+  if (obj && ((sp_Exception *)obj)->cause == cause) {
+    sp_reraise_continues = 1;
+  } else {
+    sp_explicit_cause = cause;
+    sp_explicit_cause_set = 1;
+    sp_bt_keep = 1;
+  }
+  sp_raise_cls(cls, msg);
 }
 void sp_sched_trap_enter(void);   /* lib/sp_sched.c: Mutex#lock raises inside a trap proc */
 void sp_sched_trap_leave(void);

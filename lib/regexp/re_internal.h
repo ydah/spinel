@@ -304,6 +304,8 @@ typedef struct mrb_regexp_pattern {
                               engines scan only positions it can pass: line
                               starts under RE_ANCHOR_BOL, the string start
                               alone under RE_ANCHOR_BOT */
+  mrb_bool gpos_anchored;  /* every branch passes \G before consuming input,
+                              so a match can begin at the \G position only */
   uint8_t loop_depth;      /* deepest nesting of repetitions whose body can
                               match empty (see RE_MAX_PASS) */
   uint8_t end_anchor;      /* the end assertion every path reaches within
@@ -316,6 +318,9 @@ typedef struct mrb_regexp_pattern {
   mrb_bool has_first_bytes; /* true if first_byte[] or first_bytes is usable */
   uint8_t is_literal;      /* 0 = none, 1 = exact literal, 2 = case-insensitive ASCII literal */
   mrb_bool cache_in_use;   /* re-entrancy guard */
+  mrb_bool no_trial;       /* a backtracking trial ran out of its budget once:
+                              the Pike VM runs this pattern's searches alone
+                              from then on (see exec_range()) */
 } mrb_regexp_pattern;
 
 /* mrb_regexp_pattern::anchor. Ordered by how much each restricts where a

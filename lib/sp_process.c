@@ -208,9 +208,11 @@ static void close_redirect_srcs(int in_fd, int out_fd, int err_fd) {
 static void give_blocking(int in_fd, int out_fd, int err_fd) {
   int fds[3] = { in_fd, out_fd, err_fd };
   int given = 0;
-  /* sp_io_nb_mu: a clear between another thread's set of the flag and its
-     read(2) would leave that read(2) waiting (sp_io.c) */
+  /* sp_io_nb_lock (all stripes of sp_io_nb_stripes): a clear between another
+     thread's set of the flag and its read(2) or write(2) would leave that
+     call waiting (sp_io.c) */
   extern void sp_io_nb_lock(void), sp_io_nb_unlock(void);
+  extern void sp_io_child_fds_given(void);
   sp_io_nb_lock();
   for (int i = 0; i < 3; i++) {
     if (fds[i] < 0) continue;
@@ -218,11 +220,8 @@ static void give_blocking(int in_fd, int out_fd, int err_fd) {
     int fl = fcntl(fds[i], F_GETFL);
     if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(fds[i], F_SETFL, fl & ~O_NONBLOCK);
   }
+  if (given) sp_io_child_fds_given();
   sp_io_nb_unlock();
-  if (given) {
-    extern void sp_io_child_fds_given(void);
-    sp_io_child_fds_given();
-  }
 }
 
 /* The fds this spawn opened itself, one slot each for in/out/err and -1
@@ -262,6 +261,13 @@ int sp_process_open_redirect(const char *path, int slot, int *owned) {
 /* The same for `[path, mode]` and `[path, mode, perm]`, with the flags and
    the permission the caller read from them (sp_process_open_redirect_array,
    lib/sp_poly_cold.c). */
+int sp_process_dup_std(int fd, int slot, int *owned) {
+  int n = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+  if (n < 0) sp_process_spawn_fail(owned, "Errno::EBADF", "Bad file descriptor");
+  if (owned[slot] >= 0) close(owned[slot]);
+  owned[slot] = n;
+  return n;
+}
 int sp_process_open_redirect_flags(const char *path, int flags, int perm, int slot, int *owned) {
   int fd = open(path, flags, (mode_t)perm);
   if (fd < 0) {
@@ -1106,6 +1112,30 @@ sp_PolyArray *sp_process_waitpid2(sp_int pid) {
   int status;
   pid_t r = process_wait_reap(pid, 0, &status);
   return process_wait_pair(r, status);
+}
+
+/* Process.waitall: waits for every child, answering [[pid, status], ...]
+   in the order they are reaped ([] with none); $? is the last one's. */
+sp_PolyArray *sp_process_waitall(void) {
+  extern int sp_sched_wait_child_flags(int pid, int *status, int flags);
+  extern void sp_sig_after_wait(void);
+  sp_PolyArray *all = sp_PolyArray_new(); SP_GC_ROOT(all);
+  /* $? is nil until a child is reaped, so a call that finds none leaves it
+     nil, as CRuby's does */
+  sp_last_pid = 0; sp_last_status = 0;
+  for (;;) {
+    int status = 0;
+    pid_t r = (pid_t)sp_sched_wait_child_flags(-1, &status, 0);
+    if (r < 0) {
+      if (errno == ECHILD) break;
+      sp_raise_cls("SystemCallError", sp_errf_errno("waitpid failed", errno));
+    }
+    sp_last_status = status;
+    sp_last_pid = (int)r;
+    sp_sig_after_wait();
+    sp_PolyArray_push(all, sp_box_poly_array(process_wait_pair(r, status)));
+  }
+  return all;
 }
 
 /* Process.daemon(nochdir, noclose): the process carries on as a child of

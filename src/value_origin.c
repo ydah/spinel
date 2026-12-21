@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static unsigned vo_key_hash(VoKey k) {
+unsigned vo_key_hash(VoKey k) {
   unsigned h = 2166136261u;
   h = (h ^ (unsigned)k.kind) * 16777619u;
   h = (h ^ (unsigned)k.id) * 16777619u;
@@ -21,7 +21,7 @@ static unsigned vo_key_hash(VoKey k) {
   return h;
 }
 
-static int vo_key_eq(VoKey a, VoKey b) {
+int vo_key_eq(VoKey a, VoKey b) {
   if (a.kind != b.kind || a.id != b.id || a.sub != b.sub) return 0;
   if (a.name == b.name) return 1;
   return a.name && b.name && sp_streq(a.name, b.name);
@@ -102,18 +102,6 @@ void vo_memo_init_pred(VoMemo *m, int max_depth, int absorb, int capped_val, int
   m->cycle_val = (unsigned char)(cycle_val ? 1 : 0);
   m->exact_cap = 1;
   m->cur_cyc_min = INT_MAX;
-}
-
-void vo_memo_reset(VoMemo *m) {
-  m->n = 0;
-  if (m->head) {
-    for (int i = 0; i < m->nbuckets; i++) m->head[i] = -1;
-  }
-  m->active_depth = 0;
-  m->cur_cyc_min = INT_MAX;
-  m->cur_hit_cap = 0;
-  m->cur_max_depth = 0;
-  m->scc_n = 0;
 }
 
 void vo_memo_free(VoMemo *m) {
@@ -490,10 +478,6 @@ static int vo_walk_node_keyed(VoWalk *w, int node, int sub, int depth) {
 
 int vo_walk_node(VoWalk *w, int node, int depth) {
   return vo_walk_node_keyed(w, node, 0, depth);
-}
-
-int vo_walk_node_sub(VoWalk *w, int node, int sub, int depth) {
-  return vo_walk_node_keyed(w, node, sub, depth);
 }
 
 int vo_walk_run(Compiler *c, const VoConfig *cfg, int root, void *ud) {

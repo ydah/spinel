@@ -5,9 +5,11 @@
    sp_stringio.h, the interface the compiler's StringIO dispatch emits calls to. */
 #include "sp_stringio.h"      /* the StringIO struct + this unit's prototypes */
 #include "sp_string.h"        /* sp_String, for a boxed shared-mutable String */
+#include "sp_inspect.h"       /* sp_poly_recur_*: puts of an Array that holds itself */
 #include "sp_sched.h"         /* sp_native_enter / sp_native_leave: no-ops without threads */
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>         /* strcasecmp: a mode's encoding name */
 #include <fcntl.h>          /* O_WRONLY / O_RDWR / O_TRUNC / O_APPEND: IO::* mode flags */
 #ifdef SP_THREADS
 #include <sched.h>
@@ -57,8 +59,11 @@ static void sio_own(sp_StringIO *sio) {SP_GC_ROOT(sio);
 /* sp_StringIO.enc */
 #define SIO_ENC_BINARY 1
 #define SIO_ENC_UTF8   2
-static void sio_check_write(sp_StringIO *sio) {
+static void sio_check_writable(sp_StringIO *sio) {
   if ((sio->closed & SIO_NO_WRITE) || sio->ro) sp_raise_cls("IOError", "not opened for writing");
+}
+static void sio_check_write(sp_StringIO *sio) {
+  sio_check_writable(sio);
   if (sio->str ? sp_String_is_frozen(sio->str) : sio->borrowed && sp_str_is_frozen_val(sio->buf))
     sp_raise_cls("IOError", "not modifiable string");
 }
@@ -124,7 +129,15 @@ static void sio_grow(sp_StringIO *sio, int64_t need) {SP_GC_ROOT(sio);
 static const char *sio_wide_enc_name(int e) {
   return e == 3 ? "UTF-16LE" : e == 4 ? "UTF-16BE" : e == 5 ? "UTF-32LE" : "UTF-32BE";
 }
+static int sio_has_high(const char *d, int64_t n) {
+  for (int64_t i = 0; i < n; i++) if ((unsigned char)d[i] >= 0x80) return 1;
+  return 0;
+}
 static int64_t sio_write_ln(sp_StringIO *sio, const char *d, int64_t dl, int line) {SP_GC_ROOT(sio);
+  /* an empty write is 0 once the stream takes writes, as CRuby's strio_write
+     answers before it asks for a modifiable String: no "\0" up to a position
+     past the end, no move to the end in append mode */
+  if (dl == 0 && !line) { sio_check_writable(sio); return 0; }
   sio_check_write(sio);
   /* CRuby transcodes what it writes into a UTF-16/32 StringIO (one
      #set_encoding_by_bom found the mark of); spinel's Strings are UTF-8 or
@@ -133,6 +146,17 @@ static int64_t sio_write_ln(sp_StringIO *sio, const char *d, int64_t dl, int lin
     char msg[96];
     snprintf(msg, sizeof msg, "StringIO#write in %s: spinel's Strings are UTF-8 or ASCII-8BIT", sio_wide_enc_name(sio->enc));
     sp_raise_cls("NotImplementedError", msg);
+  }
+  /* a BINARY stream's write at the end of its String (CRuby's strio_write
+     appends with rb_enc_str_buf_cat in the stream's encoding): bytes past
+     ASCII make an ASCII-only UTF-8 String BINARY, and do not go with one
+     that holds UTF-8 characters */
+  int retag = 0;
+  if (sio->enc == SIO_ENC_BINARY && sio->str && !sio->str->binary && dl > 0 && sio_has_high(d, dl) &&
+      ((sio->closed & SIO_APPEND) || sio->pos == sio->str->len)) {
+    if (sio_has_high(sio->str->data, sio->str->len))
+      sp_raise_cls("Encoding::CompatibilityError", "incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)");
+    retag = 1;
   }
   char *copy = NULL;
   if (!sio_trylock(sio)) {
@@ -160,6 +184,7 @@ static int64_t sio_write_ln(sp_StringIO *sio, const char *d, int64_t dl, int lin
   sio->pos += total;
   if (sio->pos > sio->len) sio->len = sio->pos;
   sio->buf[sio->len] = '\0';
+  if (retag) sio->str->binary = 1;
   sio_publish(sio);
   sio_unlock(sio);
   free(copy);
@@ -211,13 +236,91 @@ static SP_NORETURN void sio_type_error(sp_RbVal v, const char *into) {
   sp_raise_cls("TypeError", msg);
 }
 static SP_NORETURN void sio_mode_type_error(sp_RbVal mode) {
-  const char *k = sio_src_name(mode);
-  /* new(string, mode: "r", ...): keyword options CRuby takes, which this
-     constructor cannot read */
-  if (strcmp(k, "Hash") == 0)
-    sp_raise_cls("NotImplementedError", "StringIO.new's keyword options (mode:, binmode:, ...) are not supported here: "
-                                        "pass the mode as the second argument");
   sio_type_error(mode, "String");
+}
+static int sio_is_hash(sp_RbVal v) {
+  return v.tag == SP_TAG_OBJ && strcmp(sio_src_name(v), "Hash") == 0;
+}
+/* The mode StringIO.new opens with, from its positional mode and its keyword
+   options, as CRuby's strio_init reads them (rb_io_extract_modeenc): kind 0
+   the String's own default, 1 the access letters in m, 2 the IO::* flags in
+   fl; bin, BINARY after. Keyword mode: (a String's access letters, or
+   flags) and flags: (added) give the mode where no positional one does;
+   with one, mode: is CRuby's "mode specified twice" and binmode: true opens
+   it BINARY. A keyword mode's encoding part and 'b', and the other keys
+   (encoding:, external_encoding:, textmode:), leave the StringIO as CRuby's
+   does: UTF-8. */
+typedef struct { int kind; char m[64]; sp_int fl; int bin; } SioMode;
+static sp_int sio_letters_flags(const char *m) {
+  int plus = strchr(m, '+') != NULL;
+  switch (m[0]) {
+  case 'w': return (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
+  case 'a': return (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
+  default:  return plus ? O_RDWR : O_RDONLY;
+  }
+}
+sp_RbVal sp_poly_hash_probe(sp_RbVal h, sp_RbVal k, sp_bool *found);   /* the runtime's */
+static sp_RbVal sio_kw(sp_RbVal kw, const char *key) {
+  sp_bool found = FALSE;
+  /* (the interner the program installs where it has boxed values, as a keyword Hash is) */
+  sp_RbVal v = sp_sym_intern_n_fn ? sp_poly_hash_probe(kw, sp_box_sym(sp_sym_intern_n_fn(key, strlen(key))), &found)
+                                  : sp_box_nil();
+  return found ? v : sp_box_nil();
+}
+static SioMode sio_mode_of(sp_RbVal pos, sp_RbVal kw) {
+  SioMode r; memset(&r, 0, sizeof r);
+  sp_RbVal km = sio_kw(kw, "mode"), kf = sio_kw(kw, "flags"), kb = sio_kw(kw, "binmode");
+  if (kf.tag != SP_TAG_NIL && kf.tag != SP_TAG_INT) sio_type_error(kf, "Integer");
+  if (pos.tag != SP_TAG_NIL) {
+    if (km.tag != SP_TAG_NIL) sp_raise_cls("ArgumentError", "mode specified twice");
+    if (sp_rbval_is_string(pos)) {
+      r.kind = 1;
+      snprintf(r.m, sizeof r.m, "%s", sp_rbval_string_bytes(pos));
+    }
+    else if (pos.tag == SP_TAG_INT) r.kind = 2, r.fl = pos.v.i;
+    else sio_mode_type_error(pos);
+    r.bin = kb.tag != SP_TAG_NIL && !(kb.tag == SP_TAG_BOOL && !kb.v.b);
+  }
+  else if (sp_rbval_is_string(km)) {
+    /* (the access letters alone: r, w or a, and a +) */
+    const char *m = sp_rbval_string_bytes(km);
+    size_t o = 0;
+    for (const char *p = m; *p && *p != ':' && o + 1 < sizeof r.m; p++)
+      if (*p != 'b' && *p != 't') r.m[o++] = *p;
+    r.m[o] = 0;
+    r.kind = 1;
+  }
+  else if (km.tag == SP_TAG_INT) r.kind = 2, r.fl = km.v.i;
+  else if (km.tag != SP_TAG_NIL) sio_mode_type_error(km);
+  if (kf.tag == SP_TAG_INT) {
+    if (r.kind == 1) r.fl = sio_letters_flags(r.m), r.bin |= strchr(r.m, 'b') != NULL;
+    r.fl |= kf.v.i;
+    r.kind = 2;
+  }
+  /* (binmode with letters: the 'b' of the letters, ahead of an encoding part) */
+  if (r.bin && r.kind == 1 && !strchr(r.m, 'b')) {
+    char *colon = strchr(r.m, ':');
+    size_t at = colon ? (size_t)(colon - r.m) : strlen(r.m);
+    if (strlen(r.m) + 1 < sizeof r.m) {
+      memmove(r.m + at + 1, r.m + at, strlen(r.m) - at + 1);
+      r.m[at] = 'b';
+    }
+    r.bin = 0;
+  }
+  return r;
+}
+/* (binmode: true reads BINARY, as a binary mode's letters do: the String keeps its tag) */
+static sp_StringIO *sio_new_mode(sp_int cls_id, const char *init, SioMode m) {
+  sp_StringIO *s = m.kind == 1 ? sp_StringIO_new_sm(cls_id, init, m.m)
+                 : m.kind == 2 ? sp_StringIO_new_si(cls_id, init, m.fl) : sp_StringIO_new_s(cls_id, init);
+  if (m.bin) s->enc = SIO_ENC_BINARY;
+  return s;
+}
+static void sio_init_mode(sp_StringIO *s, sp_int cls_id, const char *init, SioMode m) {
+  if (m.kind == 1) sp_StringIO_init_sm(s, cls_id, init, m.m);
+  else if (m.kind == 2) sp_StringIO_init_si(s, cls_id, init, m.fl);
+  else sp_StringIO_init_s(s, cls_id, init);
+  if (m.bin) s->enc = SIO_ENC_BINARY;
 }
 sp_StringIO *sp_StringIO_new_sa(sp_int cls_id, const char *init, sp_RbVal mode) {
   SP_GC_ROOT_STR(init);
@@ -225,8 +328,18 @@ sp_StringIO *sp_StringIO_new_sa(sp_int cls_id, const char *init, sp_RbVal mode) 
   if (sp_rbval_is_string(mode)) return sp_StringIO_new_sm(cls_id, init, sp_rbval_string_bytes(mode));
   if (mode.tag == SP_TAG_INT) return sp_StringIO_new_si(cls_id, init, mode.v.i);
   if (mode.tag == SP_TAG_NIL) return sp_StringIO_new_s(cls_id, init);
+  /* new(string, mode: "r", ...): the keyword options alone */
+  if (sio_is_hash(mode)) return sio_new_mode(cls_id, init, sio_mode_of(sp_box_nil(), mode));
   sio_mode_type_error(mode);
   return NULL;
+}
+/* new(string, mode, **options) */
+sp_StringIO *sp_StringIO_new_saa(sp_int cls_id, const char *init, sp_RbVal mode, sp_RbVal opts) {
+  SP_GC_ROOT_STR(init);
+  SP_GC_ROOT_RBVAL(mode);
+  SP_GC_ROOT_RBVAL(opts);
+  if (!sio_is_hash(opts)) sp_raise_cls("ArgumentError", "wrong number of arguments (given 3, expected 0..2)");
+  return sio_new_mode(cls_id, init, sio_mode_of(mode, opts));
 }
 /* The in-place twins of the constructors (`_new` -> `_init`), for a
    subclass of StringIO (`class Buffer < StringIO`), whose instance the
@@ -266,7 +379,16 @@ void sp_StringIO_init_sa(sp_StringIO *s, sp_int cls_id, const char *init, sp_RbV
   if (sp_rbval_is_string(mode)) sp_StringIO_init_sm(s, cls_id, init, sp_rbval_string_bytes(mode));
   else if (mode.tag == SP_TAG_INT) sp_StringIO_init_si(s, cls_id, init, mode.v.i);
   else if (mode.tag == SP_TAG_NIL) sp_StringIO_init_s(s, cls_id, init);
+  else if (sio_is_hash(mode)) sio_init_mode(s, cls_id, init, sio_mode_of(sp_box_nil(), mode));
   else sio_mode_type_error(mode);
+}
+void sp_StringIO_init_saa(sp_StringIO *s, sp_int cls_id, const char *init, sp_RbVal mode, sp_RbVal opts) {
+  SP_GC_ROOT(s);
+  SP_GC_ROOT_STR(init);
+  SP_GC_ROOT_RBVAL(mode);
+  SP_GC_ROOT_RBVAL(opts);
+  if (!sio_is_hash(opts)) sp_raise_cls("ArgumentError", "wrong number of arguments (given 3, expected 0..2)");
+  sio_init_mode(s, cls_id, init, sio_mode_of(mode, opts));
 }
 const char *sp_StringIO_string(sp_StringIO *s) {
   SP_GC_ROOT(s);
@@ -338,7 +460,9 @@ const char *sp_StringIO_read_n(sp_StringIO *s, sp_int n) {
   if (n < 0) sp_raise_cls("ArgumentError", sp_sprintf("negative length %lld given", (long long)n));
   return sio_read_chunk(s, n, 0, NULL);
 }
-const char *sp_StringIO_gets(sp_StringIO *s) {SP_GC_ROOT(s); sio_check_read(s); sio_sync(s); if (s->pos >= s->len) return NULL; const char *st = s->buf + s->pos; const char *nl = memchr(st, '\n', s->len - s->pos); int64_t ll = nl ? (nl - st) + 1 : s->len - s->pos; char *r = sio_take(st, ll, sio_is_binary(s)); s->pos += ll; s->lineno++; return r; }
+static const char *sio_getline(sp_StringIO *s, const char *sep, sp_int limit, sp_bool chomp);
+/* gets with no separator: $/'s, once a program assigns it (sp_rs_default) */
+const char *sp_StringIO_gets(sp_StringIO *s) {SP_GC_ROOT(s); sio_check_read(s); if (sp_rs_set) return sio_getline(s, sp_rs, -1, 0); sio_sync(s); if (s->pos >= s->len) return NULL; const char *st = s->buf + s->pos; const char *nl = memchr(st, '\n', s->len - s->pos); int64_t ll = nl ? (nl - st) + 1 : s->len - s->pos; char *r = sio_take(st, ll, sio_is_binary(s)); s->pos += ll; s->lineno++; return r; }
 /* The byte length of the character at p, n bytes available: a whole UTF-8
    sequence, or one byte where the sequence is malformed or cut short (CRuby
    hands those out a byte at a time). A binary buffer is bytes only. */
@@ -641,6 +765,9 @@ sp_RbVal sp_StringIO_readlines_a3(sp_StringIO *s, sp_RbVal a, sp_RbVal b, sp_RbV
 
 /* seek(off, whence): 0=SET, 1=CUR, 2=END; a negative result is EINVAL. */
 sp_int sp_StringIO_seek2(sp_StringIO *s, sp_int off, sp_int whence) {SP_GC_ROOT(s);
+  /* closed both ways, and a whence other than SET/CUR/END, as CRuby's */
+  if ((s->closed & SIO_NO_READ) && (s->closed & SIO_NO_WRITE)) sp_raise_cls("IOError", "closed stream");
+  if (whence < 0 || whence > 2) sp_raise_cls("Errno::EINVAL", "Invalid argument - invalid whence");
   sio_sync(s);
   int64_t base = whence == 1 ? s->pos : whence == 2 ? s->len : 0;
   int64_t np = base + off;
@@ -657,6 +784,8 @@ const char *sp_StringIO_readline(sp_StringIO *s) {SP_GC_ROOT(s);
 }
 
 sp_RbVal sp_StringIO_readlines(sp_StringIO *s) {SP_GC_ROOT(s);
+  /* $/'s separator, once a program assigns it */
+  if (sp_rs_set) { sp_RbVal a = sp_box_nullable_str_new(sp_rs); SP_GC_ROOT_RBVAL(a); return sio_readlines_n(s, &a, 1); }
 #ifdef SP_THREADS
   /* Snapshot the remaining bytes and advance pos/lineno atomically under the
      stream lock so a concurrent write/string= cannot invalidate s->buf mid-scan,
@@ -760,9 +889,14 @@ static int64_t sio_write_val(sp_StringIO *s, sp_RbVal v, int is_puts) {SP_GC_ROO
       /* puts asks an object of the program's for to_ary first, as CRuby's does */
       if (is_puts) { sp_RbVal a = sp_poly_puts_operand(v); if (a.v.p != v.v.p) return sio_write_val(s, a, 1); }
       if (is_puts && sp_json_kind_fn && sp_json_kind_fn(v) == 1) {
+        /* an Array that holds itself is one "[...]" line, as Kernel#puts
+           writes it (sp_poly_puts), not an endless flattening */
+        if (sp_poly_recur_seen(SP_POLY_RECUR_PUTS, v.v.p, NULL)) return sio_write_ln(s, "[...]", 5, 1);
+        int pm = sp_poly_recur_push(SP_POLY_RECUR_PUTS, v.v.p, NULL);
         int64_t w = 0;
         sp_int len = sp_json_len_fn(v);
         for (sp_int i = 0; i < len; i++) w += sio_write_val(s, sp_json_aref_fn(v, i), 1);
+        sp_poly_recur_pop(pm);
         return w;  /* elements each terminated their own line */
       }
       /* Write the selected display result and its byte length. */
@@ -771,16 +905,15 @@ static int64_t sio_write_val(sp_StringIO *s, sp_RbVal v, int is_puts) {SP_GC_ROO
   }
   /* terminated unless THIS value's bytes already end with a newline */
   if (!t) { t = ""; n = 0; }
-  if (n == 0 && !is_puts) return 0;
   return sio_write_ln(s, t, (int64_t)n, is_puts);
 }
 
 /* print asks for the write side before its values, which may write
    nothing (print(nil)), as CRuby's does; puts does not ask for an empty one */
-void sp_StringIO_print_v1(sp_StringIO *s, sp_RbVal a) { sio_check_write(s); sio_write_val(s, a, 0); }
+void sp_StringIO_print_v1(sp_StringIO *s, sp_RbVal a) { sio_check_writable(s); sio_write_val(s, a, 0); }
 /* the later values stay rooted while an earlier one's write waits */
-void sp_StringIO_print_v2(sp_StringIO *s, sp_RbVal a, sp_RbVal b) {SP_GC_ROOT_RBVAL(b); sio_check_write(s); sio_write_val(s, a, 0); sio_write_val(s, b, 0); }
-void sp_StringIO_print_v3(sp_StringIO *s, sp_RbVal a, sp_RbVal b, sp_RbVal c2) {SP_GC_ROOT_RBVAL(b);SP_GC_ROOT_RBVAL(c2); sio_check_write(s); sio_write_val(s, a, 0); sio_write_val(s, b, 0); sio_write_val(s, c2, 0); }
+void sp_StringIO_print_v2(sp_StringIO *s, sp_RbVal a, sp_RbVal b) {SP_GC_ROOT_RBVAL(b); sio_check_writable(s); sio_write_val(s, a, 0); sio_write_val(s, b, 0); }
+void sp_StringIO_print_v3(sp_StringIO *s, sp_RbVal a, sp_RbVal b, sp_RbVal c2) {SP_GC_ROOT_RBVAL(b);SP_GC_ROOT_RBVAL(c2); sio_check_writable(s); sio_write_val(s, a, 0); sio_write_val(s, b, 0); sio_write_val(s, c2, 0); }
 void sp_StringIO_puts_v1(sp_StringIO *s, sp_RbVal a) { sio_write_val(s, a, 1); }
 void sp_StringIO_puts_v2(sp_StringIO *s, sp_RbVal a, sp_RbVal b) {SP_GC_ROOT_RBVAL(b); sio_write_val(s, a, 1); sio_write_val(s, b, 1); }
 void sp_StringIO_puts_v3(sp_StringIO *s, sp_RbVal a, sp_RbVal b, sp_RbVal c2) {SP_GC_ROOT_RBVAL(b);SP_GC_ROOT_RBVAL(c2); sio_write_val(s, a, 1); sio_write_val(s, b, 1); sio_write_val(s, c2, 1); }
@@ -793,9 +926,9 @@ static int64_t sio_write_vals(sp_StringIO *s, sp_int n, sp_RbVal *v, int is_puts
   for (sp_int i = 0; i < n; i++) w += sio_write_val(s, v[i], is_puts);
   return w;
 }
-void sp_StringIO_print_va(sp_StringIO *s, sp_int n, sp_RbVal *v) { sio_check_write(s); sio_write_vals(s, n, v, 0); }
+void sp_StringIO_print_va(sp_StringIO *s, sp_int n, sp_RbVal *v) { sio_check_writable(s); sio_write_vals(s, n, v, 0); }
 void sp_StringIO_puts_va(sp_StringIO *s, sp_int n, sp_RbVal *v) { sio_write_vals(s, n, v, 1); }
-sp_int sp_StringIO_write_va(sp_StringIO *s, sp_int n, sp_RbVal *v) { if (n > 0) sio_check_write(s); return sio_write_vals(s, n, v, 0); }  /* write(nil) writes nothing, but asks first */
+sp_int sp_StringIO_write_va(sp_StringIO *s, sp_int n, sp_RbVal *v) { if (n > 0) sio_check_writable(s); return sio_write_vals(s, n, v, 0); }  /* write(nil) writes nothing, but asks first */
 /* read(len, buffer) and argument lists use the same read operation. */
 const char *sp_StringIO_read_va(sp_StringIO *s, sp_int n, sp_RbVal *v) {
   SP_GC_ROOT(s);
@@ -847,6 +980,20 @@ static void sio_apply_mode(sp_StringIO *s, const char *mode) {
   s->closed = sio_mode_sides(mode);
   s->closed |= s->closed << 2;
   if (m0 == 'a') s->closed |= SIO_APPEND;
+  /* a binary mode ("rb", "w+b", "r:BINARY") reads BINARY, as CRuby's
+     strio_init sets its own encoding: the String keeps its tag */
+  if (mode) {
+    const char *colon = strchr(mode, ':');
+    size_t al = colon ? (size_t)(colon - mode) : strlen(mode);
+    int bin = memchr(mode, 'b', al) != NULL;
+    if (colon) {
+      char enc[32];
+      size_t el = strcspn(colon + 1, ":");
+      snprintf(enc, sizeof enc, "%.*s", (int)(el < sizeof enc - 1 ? el : sizeof enc - 1), colon + 1);
+      bin |= strcasecmp(enc, "ASCII-8BIT") == 0 || strcasecmp(enc, "BINARY") == 0;
+    }
+    if (bin) s->enc = SIO_ENC_BINARY;
+  }
 }
 /* with a mode: "w" truncates the String, "a" writes at its end */
 sp_StringIO *sp_StringIO_new_hm(sp_int cls_id, sp_String *str, const char *mode) {SP_GC_ROOT(str);SP_GC_ROOT_STR(mode);

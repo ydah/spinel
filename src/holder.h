@@ -32,10 +32,11 @@ typedef enum {
 } HolderKind;
 
 typedef struct {
-  unsigned char kind;      /* HolderKind */
-  unsigned char cls_slot;  /* HK_IVAR: the class-level C global
-                              (civ_<Class>_<name>), not the object's field */
-  int node;                /* the read, write or target node naming it */
+  unsigned char kind;          /* HolderKind */
+  unsigned char cls_slot;      /* HK_IVAR: the class-level C global
+                                  (civ_<Class>_<name>), not the object's field */
+  unsigned char runtime_owned; /* HK_GVAR: runtime-owned global ($_, $~, $0, $-w, $stdout, ...) */
+  int node;                    /* the read, write or target node naming it */
   const char *name;        /* its Ruby name, as the node spells it */
   int cid, idx;            /* HK_IVAR / HK_CVAR: the class and its slot
                               index, -1 when the class has no entry */
@@ -116,13 +117,45 @@ int holder_of_node_in(const Compiler *c, int node, int body, HolderRef *out);
 /* The ivar holder of `node` in class cid, by the caller's own storage
    rule: the class-level global when cls_slot, else the object's field. */
 void holder_ivar(const Compiler *c, int node, int cid, int cls_slot, HolderRef *out);
-/* The constant holder of `node` for resolved constant key `key`: for a
-   caller that already ruled out a class-value switch on a ConstantPathNode. */
-int holder_const(const Compiler *c, int node, const char *key, HolderRef *out);
+/* The ivar holder named `name` (with leading `@`) in class cid, on `side`
+   (IVS_INST, IVS_CLASS, or IVS_INST | IVS_CLASS for either; 0 matches
+   nothing). Returns 1 when class cid has that slot (out->idx >= 0), 0
+   otherwise. out may be NULL for an existence check; holder_ivar_slot
+   leaves out->r zeroed for callers that only need the slot index. */
+int holder_ivar_named(const Compiler *c, int cid, const char *name, int side, HolderRef *out);
+int holder_ivar_slot(const Compiler *c, int cid, const char *name, int side, HolderRef *out);
 
-/* The representation of h's slot: repr_of_slot for a local, a global or a
-   constant, repr_of_ivar / repr_of_cvar for an ivar or a class variable
-   (an empty Repr, TY_UNKNOWN, when its class has no entry). */
+/* Reflection on a class value. Only a declared class ivar fills out
+   (optional) and carries an assignment flag. An independent singleton
+   accessor stores a boxed value. */
+typedef enum { CIV_NONE, CIV_ACCESSOR, CIV_DECLARED } ClassIvarSlot;
+ClassIvarSlot holder_class_ivar(Compiler *c, int cid, const char *name, HolderRef *out);
+/* Builtin class values use Class's reopening first, then Module's. */
+int holder_builtin_class_ivar(Compiler *c, const char *name, HolderRef *out);
+/* Module reopening sharing the same class-level storage, or -1. */
+int holder_shared_module_ivar(Compiler *c, int cid, const char *name);
+/* The ivar holder for bare attribute name `base` (without leading `@`) in
+   class cid, on either side. out->name is set to the interned `@base` on hit. */
+int holder_ivar_attr(const Compiler *c, int cid, const char *base, HolderRef *out);
+/* The global holder for bare name `name` (without `$`, already resolved
+   through comp_resolve_gvar if needed). Returns 1 when the global exists,
+   0 otherwise. out may be NULL for an existence check. */
+int holder_gvar(const Compiler *c, const char *name, HolderRef *out);
+/* The class variable holder named `name` (with leading `@@`) in owning
+   class cid. Returns 1 when class cid has that slot (out->idx >= 0), 0
+   otherwise. out may be NULL for an existence check. */
+int holder_cvar(const Compiler *c, int cid, const char *name, HolderRef *out);
+/* The constant holder of `node` for resolved constant key `key`: for a
+   caller that already ruled out a class-value switch on a ConstantPathNode.
+   out may be NULL for an existence check; holder_const_slot leaves out->r
+   zeroed for callers that only need out->lv. */
+int holder_const(const Compiler *c, int node, const char *key, HolderRef *out);
+int holder_const_slot(const Compiler *c, int node, const char *key, HolderRef *out);
+
+/* The representation of h's slot: repr_of_slot for a local or a constant,
+   repr_of_slot with gvar_is_oint -> RK_OPT for a global, repr_of_ivar /
+   repr_of_cvar for an ivar or a class variable (an empty Repr, TY_UNKNOWN,
+   when its class has no entry). */
 Repr repr_of_holder(const Compiler *c, const HolderRef *h);
 
 /* (holder_slot_buf, h's C slot as an lvalue appended to a Buf, and

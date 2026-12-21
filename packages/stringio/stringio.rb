@@ -30,6 +30,7 @@ module StringIOPackage
   native_new [:string, :string], "sp_StringIO_new_sm"
   native_new [:string, :int],    "sp_StringIO_new_si"   # IO::* flags
   native_new [:string, :any],    "sp_StringIO_new_sa"   # either, or nil, at run time
+  native_new [:string, :any, :any], "sp_StringIO_new_saa" # a mode and the keyword options
 
   native_method :string,   [], :string,  "sp_StringIO_string"
   native_method :string=,  [:string], :string, "sp_StringIO_set_string"
@@ -112,8 +113,6 @@ module StringIOPackage
   native_method :isatty,   [], :bool,    "sp_StringIO_isatty"
   native_method :tty?,     [], :bool,    "sp_StringIO_isatty"
   native_method :fsync,    [], :int,     "sp_StringIO_zero"
-  native_method :fileno,   [], :int,     "sp_StringIO_zero"
-  native_method :pid,      [], :int,     "sp_StringIO_zero"
 
   # A StringIO reads and writes the String it is opened on, and #string
   # answers that String itself:
@@ -145,11 +144,23 @@ class StringIO
     else
       StringIO.new
     end
-    if block_given?
+    return io unless block_given?
+    # the block's value, and the io closed after it, as CRuby's (whose
+    # #string then answers nil: here it keeps the String, which keeps
+    # #string a String for every caller)
+    begin
       yield io
-    else
-      io
+    ensure
+      io.close unless io.closed?
     end
+  end
+
+  # No descriptor and no process: nil, as CRuby's StringIO answers
+  def fileno = nil
+  def pid = nil
+
+  def fcntl(*)
+    raise NotImplementedError, "fcntl() function is unimplemented on this machine"
   end
 
   # readpartial / sysread / read_nonblock: read(n), but EOFError at the end
@@ -158,7 +169,8 @@ class StringIO
   # Without a length (or a nil one) each reads the rest, "" at the end, as
   # read does. Neither passes its buffer on to the other: that changed how
   # the buffer parameter is passed, and the caller's buffer stopped seeing
-  # the replace.
+  # the replace. With a length, a given buffer keeps its own encoding, as
+  # CRuby's does, where replace alone gives it the read bytes' BINARY.
   def readpartial(maxlen = nil, outbuf = nil)
     if maxlen.nil?
       s = read
@@ -167,14 +179,20 @@ class StringIO
       return outbuf
     end
     n = __read_len(maxlen)
+    raise IOError, "not opened for reading" if closed_read?
     s = n == 0 ? String.new : read(n)   # a new BINARY String, as CRuby's
     if s.nil?
-      outbuf.replace("") if outbuf
+      if outbuf
+        enc = outbuf.encoding
+        outbuf.replace("")
+        outbuf.force_encoding(enc)
+      end
       raise EOFError, "end of file reached"
     end
     return s unless outbuf
+    enc = outbuf.encoding
     outbuf.replace(s)
-    outbuf
+    outbuf.force_encoding(enc)
   end
   alias sysread readpartial
 
@@ -187,15 +205,21 @@ class StringIO
       return outbuf
     end
     n = __read_len(maxlen)
+    raise IOError, "not opened for reading" if closed_read?
     s = n == 0 ? String.new : read(n)   # a new BINARY String, as CRuby's
     if s.nil?
-      outbuf.replace("") if outbuf
+      if outbuf
+        enc = outbuf.encoding
+        outbuf.replace("")
+        outbuf.force_encoding(enc)
+      end
       raise EOFError, "end of file reached" if exception
       return nil
     end
     return s unless outbuf
+    enc = outbuf.encoding
     outbuf.replace(s)
-    outbuf
+    outbuf.force_encoding(enc)
   end
 
   # a read length: an Integer, or what #to_int makes one; not negative
@@ -218,7 +242,7 @@ class StringIO
 
   # The iteration surface, plain Ruby over gets / getc / getbyte. Without a
   # block each answers an Enumerator, as CRuby's does.
-  def each_line(sep = "\n", limit = nil, chomp: false)
+  def each_line(sep = $/, limit = nil, chomp: false)
     return to_enum(:each_line, sep, limit, chomp: chomp) unless block_given?
     # new locals: the spliced parameters would follow a block that rebinds the
     # variables passed in

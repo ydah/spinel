@@ -6,9 +6,9 @@
 # no argument, the setters (version, serial, subject, issuer, not_before,
 # not_after, public_key), then #sign with an EC or RSA key; and its fields
 # are read back with the same names, from the DER, so a certificate that was
-# loaded and one that was built answer alike. Extensions are not here, to
-# add or to read; neither is the rest of X509 this package does not define,
-# which is CRuby's NoMethodError.
+# loaded and one that was built answer alike. Extensions are read
+# (#extensions) and not added; the rest of X509 this package does not define
+# is CRuby's NoMethodError.
 #
 # The PEM is parsed once, in C, where it crosses the boundary, and nothing on
 # the C side outlives the call: there is no X509 * to free and no handle to
@@ -26,6 +26,51 @@ module OpenSSL
     end
 
     class NameError < OpenSSLError
+    end
+
+    class ExtensionError < OpenSSLError
+    end
+
+    # An extension is its DER, as a certificate is, and its readers ask
+    # libcrypto for the name and the printed value, as CRuby's do. One is read
+    # from a certificate or made from a DER; the setters and the form of new
+    # that takes a name and a value are not here.
+    class Extension
+      # The DER kept is the extension encoded again, as CRuby's to_der gives
+      # it, so bytes after the extension are not in it.
+      def initialize(der)
+        der = der.__send__(:to_der) if der.respond_to?(:to_der)
+        @der = String.new(OpenSSL.send(:comparison_string, der)).b
+        @der = read("e")
+      end
+
+      def oid = read("o")
+      def value = read("v")
+      def value_der = read("d")
+      def critical? = read("c") == "1"
+      def to_der = @der.dup
+
+      def to_a = [oid, value, critical?]
+      def to_h = { "oid" => oid, "value" => value, "critical" => critical? }
+
+      def to_s
+        str = oid + " = "
+        str << "critical, " if critical?
+        str << value.gsub("\n", ", ")
+      end
+
+      def ==(other)
+        return false unless other.is_a?(Extension)
+        to_der == other.to_der
+      end
+
+      private
+
+      def read(code)
+        out = Native.x509_ext_field(@der, code.ord)
+        raise ExtensionError, Native.last_error if out.empty?
+        out.byteslice(1, out.bytesize - 1)
+      end
     end
 
     # A distinguished name, which is its DER, as a certificate is: each entry
@@ -122,6 +167,77 @@ module OpenSSL
       def ==(other)
         return false unless other.is_a?(Name)
         cmp(other) == 0
+      end
+
+      def eql?(other) = other.is_a?(Name) && cmp(other) == 0
+
+      # X509_NAME_hash, 32 bits: format("%08x.0", name.hash) is the file name
+      # c_rehash gives a certificate by its subject.
+      def hash = Native.x509_name_hash(@der, 0)
+
+      def hash_old = Native.x509_name_hash(@der, 1)
+    end
+
+    # The store context a verify_callback is given, as CRuby's
+    # X509::StoreContext has it during that call: the certificate being
+    # verified, its error and depth, and the chain built so far. It reads the
+    # verification record its callback is in, so it is good only until the
+    # callback returns: after that every reader and error= raise, as CRuby's
+    # do ("STORE_CTX is out of scope!").
+    class StoreContext
+      # The record address lives in a one-element array, which copies of this
+      # object share, so expiry reaches every copy and does not depend on
+      # whether the wrapper is frozen.
+      def initialize(slot = 0)
+        @life = [slot]
+      end
+
+      def initialize_copy(_other)
+        raise NoMethodError, "undefined method 'initialize_copy' for an instance of OpenSSL::X509::StoreContext"
+      end
+
+      def __expire
+        @life[0] = 0
+        nil
+      end
+
+      def __slot
+        raise RuntimeError, "STORE_CTX is out of scope!" if @life[0] == 0
+        @life[0]
+      end
+
+      def error
+        Native.vstore_error(__slot)
+      end
+
+      def error=(code)
+        Native.vstore_set_error(__slot, code)
+      end
+
+      def error_string
+        Native.vstore_error_string(__slot)
+      end
+
+      def error_depth
+        Native.vstore_depth(__slot)
+      end
+
+      def current_cert
+        der = Native.vstore_cert_der(__slot)
+        der.empty? ? nil : Certificate.new(der)
+      end
+
+      def chain
+        slot = __slot
+        n = Native.vstore_chain_len(slot)
+        return nil if n == 0
+        certs = []
+        i = 0
+        while i < n
+          certs << Certificate.new(Native.vstore_chain_der(slot, i))
+          i += 1
+        end
+        certs
       end
     end
 
@@ -228,6 +344,22 @@ module OpenSSL
       def public_key=(key)
         change("k", spki(key))
         key
+      end
+
+      # The certificate's extensions, in its order, each a new Extension. A
+      # certificate that has not been signed has none.
+      def extensions
+        return [] unless @der
+        blob = Native.x509_extensions(@der)
+        raise CertificateError, Native.last_error if blob.empty?
+        exts = []
+        at = 4
+        while at < blob.bytesize
+          len = blob.byteslice(at, 4).unpack1("N")
+          exts << Extension.new(blob.byteslice(at + 4, len))
+          at += 4 + len
+        end
+        exts
       end
 
       # The certificate's signature algorithm as OpenSSL names it

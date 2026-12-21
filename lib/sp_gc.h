@@ -24,6 +24,10 @@
 #define SP_TAG_OBJ 5
 /* Not 0xfd: 0xfd marks a handle payload, which sp_gc_mark follows to its owner. */
 #define SP_STATIC_GUARD 0xff
+/* The main thread and root fiber need the header's frozen bit even though
+   the last byte tells the collector to skip them. */
+typedef union { sp_gc_hdr hdr; unsigned char bytes[sizeof(sp_gc_hdr)]; } sp_static_gc_hdr;
+#define SP_STATIC_GC_HDR_INIT { .bytes = { [sizeof(sp_gc_hdr) - 1] = SP_STATIC_GUARD } }
 #define SP_TAG_SYM 6
 #define SP_TAG_CLASS 7
 #define SP_TAG_ENCODING 8
@@ -171,6 +175,13 @@ static inline void sp_gc_cleanup(int *p) { sp_gc_nroots = *p; }
    `{ sp_gc_frame_hdr h; sp_RbVal v[nv]; void **p[np]; }`, either array
    omitted when its count is 0. */
 typedef struct { int nv; int np; } sp_gc_frame_hdr;
+/* A frame slot holding a copy of a pointer temporary whose root it
+   replaces (gc_frame_build): the temporary is set once, where it is
+   declared, so the copy names its object for as long as the temporary's
+   scope lasts, and the slot marks it as the pointer root did (sp_gc_mark,
+   which a null pointer passes). SP_GC_SLOT_PTR(NULL) clears it where the
+   scope opens and closes. */
+#define SP_GC_SLOT_PTR(ptr) ((sp_RbVal){ .tag = SP_TAG_OBJ, .cls_id = SP_BUILTIN_OBJECT, .v = { .p = (void *)(ptr) } })
 #define SP_GC_ROOT_FRAME(f) ((void)_sp_gc_root_push((void**)((uintptr_t)&(f) | (uintptr_t)3)))
 #define SP_GC_ENTRY_PTR(v)   ((void**)((uintptr_t)&(v) | _SP_GC_SLOT_TAG(v)))
 #define SP_GC_ENTRY_RBVAL(v) ((void**)((uintptr_t)&(v) | (uintptr_t)1))
@@ -246,6 +257,11 @@ static inline void sp_gc_pop_mark(sp_gc_root_mark *mark) { if (mark->value) --*m
    The set is a plain array with a dirty bit for deduplication. Overflow is
    safe rather than fatal: a full set means the next collection marks whole-heap
    (sp_gc_rem_overflow), which is exactly what today's collector always does. */
+/* A field given nil or an immortal literal cannot acquire a young edge.
+   Keep the assignment expression (including its result) explicit so the
+   barrier pass never has to recognize a literal's C representation. */
+#define SP_GC_STORE_STATIC(slot, value) ((slot) = (value))
+
 /* Wrap the OBJECT of a reference store: runs the barrier and yields the object
    itself, so it works wherever the store appears -- a statement, or an
    assignment inside a larger expression. The statement expression evaluates the
@@ -753,6 +769,9 @@ void sp_ivtbl_hidden_put(const void *obj, void *tbl);
 #endif
 /* the TU's rendering of an ivar table, for Random#inspect (set with the first table) */
 extern const char *(*sp_ivtbl_inspect_fn)(void *tbl);
+/* the declared ivars of a program object p (class cls_id) that are set: where the program sets names by a computed
+   instance_variable_set, the generated count that places a new name among them */
+extern int64_t (*sp_bivar_nstatic_fn)(const void *p, int cls_id);
 
 /* ---- Embedder callbacks supplied by the generated TU ---- */
 extern void (*sp_gc_mark_globals_hook)(void);
@@ -851,6 +870,9 @@ extern sp_RbVal (*sp_obj_inspect_fn)(int cls_id, void *p, int *found);
 /* Same shape for user #to_s: sp_poly_to_s's OBJ default consults it so a
    boxed user object with a custom to_s renders through it. */
 extern sp_RbVal (*sp_obj_to_s_fn)(int cls_id, void *p, int *found);
+/* The program's own #to_s / #inspect of a reopened builtin (Integer, Range,
+   nil, ...), for a boxed value of it; set only where the program reopens one. */
+extern sp_RbVal (*sp_builtin_display_fn)(sp_RbVal v, int inspect, int *found);
 /* CRuby's implicit conversion protocol on BOXED user objects: the runtime's
    Integer/String conversion sites (pack, typed-slot coercions) reach a
    compiled #to_int / #to_str through these. The default arm clears the
@@ -858,6 +880,8 @@ extern sp_RbVal (*sp_obj_to_s_fn)(int cls_id, void *p, int *found);
    String subclass and distinguishing a missing conversion from nil. */
 extern sp_int (*sp_obj_to_int_fn)(int cls_id, void *p, int *ok);
 extern sp_RbVal (*sp_obj_to_str_fn)(int cls_id, void *p, int *found);
+/* Fluxpinel: renders a Method whose desc is unset, each time it is asked */
+extern const char *(*sp_bm_desc_fn)(void *bm);
 /* #to_path, which File/Dir/IO's path slots ask before #to_str (CRuby's
    rb_get_path); NULL when the class defines none. */
 extern const char *(*sp_obj_to_path_fn)(int cls_id, void *p);

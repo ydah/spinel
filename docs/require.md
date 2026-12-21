@@ -17,8 +17,8 @@ They are different mechanisms and stay distinct:
 
 | form | resolves to | when |
 |---|---|---|
-| `require_relative "path"` | a project-local file, compiled into the program's load graph and executed at the `require_relative` call | resolved at compile time; an unresolved file raises `LoadError` at runtime (or a **compile error** under `--strict-require`) |
-| `require "name"` | a named **feature** (bundled stdlib, native, `-I` / project file, or package) | resolved at compile time; an unresolved feature raises `LoadError` at runtime (or a **compile error** under `--strict-require`) |
+| `require_relative "path"` | a project-local file, compiled into the program's load graph and executed at the `require_relative` call | resolved at compile time; an unresolved file raises `LoadError` at runtime (see [`--strict-require`](#unsatisfiable-requires) for compile errors) |
+| `require "name"` | a named **feature** (bundled stdlib, native, `-I` / project file, or package) | resolved at compile time; an unresolved feature raises `LoadError` at runtime (see [`--strict-require`](#unsatisfiable-requires) for compile errors) |
 | `Kernel.require "name"` / `::Kernel.require "name"` | the same as the bare `require` | as above; any other receiver (`obj.require`) is an ordinary method call |
 
 Spinel is a whole-program ahead-of-time compiler: every statically reachable
@@ -30,7 +30,7 @@ is still an Array of Strings the program can read and change, but it starts
 empty and runtime changes to it do not search the filesystem. Under
 `--strict-require` (and `spin build`), a `require` that names something Spinel
 cannot provide is reported when you compile instead of raising `LoadError` at
-runtime.
+runtime. See [Unsatisfiable requires](#unsatisfiable-requires) for exceptions.
 
 ## Strict require
 
@@ -104,17 +104,29 @@ STDOUT.winsize
 
 ### Unsatisfiable requires
 
-A `require` that Spinel cannot satisfy at all -- a stdlib Spinel does not
-implement (`ripper`, `objspace`, `coverage`, ...) or an unknown name -- is a compile
-error under the gate, the same as a missing `require_relative`:
+If a feature or relative file is missing, the call raises `LoadError` when
+it runs. By default the compiler warns about the missing file. A call
+guarded by `rescue LoadError` can handle it without a warning.
+
+With `--strict-require`, that warning becomes a compile error in the main
+file and in files the compiler can prove will load. For example, a strict build
+of a `main.rb` that starts with `require "missing_feature"` reports
 
 ```
-spinel: cannot load such file -- ripper (require "ripper")
+spinel: /path/to/main.rb:1: cannot load such file -- missing_feature (require "missing_feature")
 ```
 
-This is honest about the subset: if Spinel cannot provide `ripper`, the program
-genuinely cannot run, and you learn it when you compile rather than via a
-confusing failure later. With the gate off this is a warning instead.
+Putting that call inside a method in `main.rb` still fails the strict
+build. Now move it to `extra.rb` and let `main.rb` load it only with
+`require_relative "extra" unless ARGV.empty?`. The compiler cannot prove
+that `extra.rb` will load, so even a strict build warns and the missing
+require raises `LoadError` only if it runs.
+
+Spinel also treats a load in a method, a block or a `begin` with a
+`rescue` clause as deferred. For example, a `rescue LoadError` around
+`require_relative "extra"` can catch the error from inside `extra.rb`.
+If another chain of loads from the main file reaches `extra.rb` without
+a deferred step, the strict build fails again.
 
 `require`, `require_relative`, and `autoload` calls inside branches ruled out by
 provably fixed compile-time guards (`RUBY_ENGINE`, `RUBY_PLATFORM`,
@@ -140,7 +152,7 @@ A few `require`s name a capability Spinel already provides as core, and are
 
 Some stdlib ships with Spinel as Ruby source and is spliced when required --
 `set`, `forwardable`, `optparse` (the bundled release with a few hunks; see `packages/optparse/README.md`), `erb`, `csv`, `pathname`, `digest`, `base64`,
-`fileutils`, `tmpdir`, `etc` (`getlogin`, the user and group lookups by name or id, and `passwd` and `group` with a block; see `packages/etc/etc.rb`), `syslog` (CRuby's Syslog module over syslog(3), without `syslog/logger`; see `packages/syslog/syslog.rb`), `fcntl` (the Fcntl constants, each the platform's value), `io/nonblock` (`IO#nonblock?` and `#nonblock=`; the block form `#nonblock` raises NotImplementedError), `zlib`, `open3` (the capture forms), `pty` (`PTY.spawn`; not on
+`fileutils`, `tmpdir`, `etc` (`getlogin`, the user and group lookups by name or id, and `passwd` and `group` with a block; see `packages/etc/etc.rb`), `syslog` (CRuby's Syslog module over syslog(3), without `syslog/logger`; see `packages/syslog/syslog.rb`), `fcntl` (the Fcntl constants, each the platform's value), `rbconfig/sizeof` (`RbConfig::SIZEOF` and `RbConfig::LIMITS`, the target C compiler's sizes and limits), `io/nonblock` (`IO#nonblock?` and `#nonblock=`; the block form `#nonblock` raises NotImplementedError), `zlib`, `open3` (the capture forms), `pty` (`PTY.spawn`; not on
 wasm32-wasi, which has no fork), `fiddle` (where libffi is,
 like `ffi`),
 `benchmark` (CRuby's own gem, unmodified), `shellwords` (likewise), `find` (likewise, but for one line; see its note),
@@ -167,7 +179,7 @@ hosts file and the system resolver; see `packages/resolv/resolv.rb`), `net/smtp`
 is `openssl` -- the one that is conditional: it is glue over the system libssl, so it exists only where those
 headers did at build time, and `require "openssl"` is otherwise the
 unsatisfiable require it is for any library Spinel does not carry. Where the
-build found a keg-only OpenSSL (Homebrew's `openssl@3`), the compiler records
+build found a keg-only OpenSSL (Homebrew's `openssl@3` or `openssl@4`), the compiler records
 that library directory and links a program's `-lssl -lcrypto` against it, so
 no `LIBRARY_PATH` is needed after `make`. Each lives as an ordinary
 spinelgem under `packages/<name>/` beside the compiler (`packages/set/set.rb` with
@@ -218,8 +230,8 @@ A feature name is a path, looked up in each `-I` root in two forms:
 
 Pure Ruby needs only the `.rb`: it is spliced into the whole-program compile and
 Spinel infers types from it like your own code, so no manifest or `.rbs` is
-required (an `.rbs` is optional, to pin the public surface). A `require` that no
-root satisfies is the compile error from the previous section.
+required (an `.rbs` is optional, to pin the public surface). If no root supplies
+the feature, see [Unsatisfiable requires](#unsatisfiable-requires).
 
 **A spin package is already in the colocated form.** A package named `curses`
 lives at `<pkgs>/curses/curses.rb`, so `-I <pkgs>` resolves `require "curses"`
@@ -233,10 +245,47 @@ spinel -I spin/packages --link ~/.cache/spin/native/curses-0.1.0-cc/sp_curses.o 
 
 The root has to be the directory the package sits *in*. `-I .` at a repository
 root whose packages live under `spin/packages/` looks for `./curses.rb` and
-`./curses/curses.rb`, finds neither, and the `require` is ignored with a
-warning (or refused, under the gate). Working out which roots and which objects
+`./curses/curses.rb`, finds neither, and leaves the `require`
+unresolved. Working out which roots and which objects
 a dependency set implies is what [`spin flags`](spin.md#building-outside-spin)
 does for you.
+
+### Shipping a data file with a library
+
+A library can read its version with
+`File.read(File.expand_path("../VERSION", __dir__))`. To keep the binary
+working after the library directory is removed, select the file at build time.
+
+```sh
+spinel -I example/lib --embed-file="$(cd example && pwd -P)/VERSION" app.rb
+```
+
+Each `--embed-file` takes one regular file of at most 1 MiB; give the option
+once for each file to embed. Give its absolute path with a leading slash. Its
+contents become part of the binary, so use it only for public data and rebuild
+when the file changes.
+
+Only whole-file `File.read` and `File.binread` calls in files loaded by
+`require` or `require_relative` can use the snapshot. The path must match
+exactly as an absolute literal or resolve to it through
+`File.expand_path("...", __dir__)`. Reads in the main program, computed paths
+and reads with a length or offset still run normally.
+Without the option all reads take place at runtime.
+
+When the option is given at least once, the build tells you about both
+sides. Each such read whose file was not selected is warned once, with the
+option that would embed it:
+
+```
+spinel: warning: /path/lib/example.rb:3 reads /path/VERSION at run time; --embed-file=/path/VERSION would embed it
+```
+
+and a selected file that no such read names is warned too, since the option
+then embeds nothing:
+
+```
+spinel: warning: --embed-file=/path/DATA: no whole-file read in a required library names it; it is not embedded
+```
 
 ### Planned
 

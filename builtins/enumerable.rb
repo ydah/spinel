@@ -32,7 +32,7 @@ module Enumerable
   end
 
   def tally(hash = nil)
-    __no_false(hash, "Hash")
+    __no_false(hash, "Hash") unless nil.equal?(hash)
     if hash
       each { |x| hash[x] = hash.fetch(x, 0) + 1 }
       hash
@@ -51,21 +51,29 @@ module Enumerable
     if block_given?
       forever = true
       rounds = 0
-      __no_false(n, "Integer")
+      __no_false(n, "Integer") unless nil.equal?(n)
       if n
         raise TypeError, "no implicit conversion of #{n.class} into Integer" unless n.is_a?(Integer) || n.is_a?(Float)
         forever = false
         rounds = n.to_i
       end
-      if self.is_a?(Array)
-        # an Array is walked again each round, as Array#cycle does (a
-        # change to it between rounds shows), while it is not empty: a
-        # block that empties it ends the walk
-        r = 0
-        while !empty? && (forever || r < rounds)
-          each { |x| yield x }
-          r += 1
+      # (a BasicObject has no is_a?: Kernel === self keeps it from the test,
+      # and its walk below raises the NoMethodError that names cycle)
+      walked = false
+      if Kernel === self
+        if self.is_a?(Array)
+          # an Array is walked again each round, as Array#cycle does (a
+          # change to it between rounds shows), while it is not empty: a
+          # block that empties it ends the walk
+          r = 0
+          while !empty? && (forever || r < rounds)
+            each { |x| yield x }
+            r += 1
+          end
+          walked = true
         end
+      end
+      if walked
       elsif forever || rounds > 0
         seen = []
         each do |x|
@@ -109,7 +117,7 @@ module Enumerable
 
   def min_by(n = nil)
     if block_given?
-      __no_false(n, "Integer")
+      __no_false(n, "Integer") unless nil.equal?(n)
       if n
         # the count's walk is its own method (__nmin_by), so a call without one
         # runs only the walk below
@@ -145,7 +153,7 @@ module Enumerable
 
   def max_by(n = nil)
     if block_given?
-      __no_false(n, "Integer")
+      __no_false(n, "Integer") unless nil.equal?(n)
       if n
         # the count's walk is its own method (__nmin_by), so a call without one
         # runs only the walk below
@@ -428,8 +436,8 @@ module Enumerable
           break
         end
       end
-      if !hit && !nil.equal?(ifnone)
-        found = ifnone.call
+      unless nil.equal?(ifnone)
+        found = ifnone.call unless hit
       end
       found
     else
@@ -485,20 +493,10 @@ module Enumerable
       end
       idx
     else
-      # unreached by the rewrite (desugar_builtin_enum_calls keeps the
-      # value-argument form `find_index(v)` and the blockless Enumerator
-      # form on the emitter); kept correct here for the same reason the
-      # other blockless arms are.
-      idx = nil
-      i = 0
-      each do |x|
-        if x
-          idx = i
-          break
-        end
-        i += 1
-      end
-      idx
+      # reached where the block is a value nil at run time (`&b`): the
+      # Enumerator, as the blockless call answers (the value-argument form
+      # `find_index(v)` stays on its emitter)
+      __enum_named(each)
     end
   end
 
@@ -509,7 +507,8 @@ module Enumerable
         yield x, i
         i += 1
       end
-      self
+      # (an Enumerator's answers what its each answers, Enumerator#each_with_index)
+      __enum_each_answer
     else
       # A fresh `recv`/`j`, not the `if` arm's `self`/`i`: CRuby scopes a
       # method's locals across its whole body, not per `if`/`else` branch, so

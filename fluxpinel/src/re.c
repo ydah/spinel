@@ -233,23 +233,67 @@ static sp_RbVal fx_re_match_write(FxFrame *f, const pm_match_write_node_t *w) {
   return v;
 }
 
-/* Whether a method body can set the registers: a Regexp literal, or a call
-   of a method of the match family. A nested def has its own frame. */
+/* What a method body has, for its own registers: a Regexp literal or a
+   call of a method of the match family (hit), a search of a String with an
+   argument that can be a Regexp (search), a call of the block of the
+   method (yields). */
+typedef struct {
+  int hit, search, yields;
+} FxReScan;
+
+/* Whether the argument node is a literal that is no Regexp. */
+static int fx_re_plain_literal(const pm_node_t *a) {
+  return PM_NODE_TYPE_P(a, PM_INTEGER_NODE) || PM_NODE_TYPE_P(a, PM_SYMBOL_NODE) || PM_NODE_TYPE_P(a, PM_STRING_NODE) ||
+         PM_NODE_TYPE_P(a, PM_RANGE_NODE) || PM_NODE_TYPE_P(a, PM_FLOAT_NODE);
+}
+
+/* Reads a node of a method body into the FxReScan data. A nested def has
+   its own frame. */
 static bool fx_re_visit(const pm_node_t *n, void *data) {
   static const char *const names[] = { "=~", "!~", "match", "match?", "scan", "gsub", "gsub!", "sub", "sub!",
                                        "grep", "grep_v", NULL };
-  int *hit = data;
-  if (*hit || PM_NODE_TYPE_P(n, PM_DEF_NODE)) return false;
+  /* the searches that set the registers for a Regexp alone */
+  static const char *const searches[] = { "index", "rindex", "byteindex", "byterindex", "[]", "slice", "slice!",
+                                          "partition", "rpartition", "start_with?", NULL };
+  FxReScan *sc = data;
+  if (sc->hit || PM_NODE_TYPE_P(n, PM_DEF_NODE)) return false;
   switch (PM_NODE_TYPE(n)) {
   case PM_REGULAR_EXPRESSION_NODE:
   case PM_INTERPOLATED_REGULAR_EXPRESSION_NODE:
   case PM_MATCH_WRITE_NODE:
-    *hit = 1;
+    sc->hit = 1;
     return false;
+  /* a block or a lambda written here keeps its $~ in this method's
+     frame, also when it runs after the method returns: a search in it
+     counts as a match */
+  case PM_BLOCK_NODE:
+  case PM_LAMBDA_NODE: {
+    FxReScan in = { 0, 0, 0 };
+    pm_visit_child_nodes(n, fx_re_visit, &in);
+    if (in.hit || in.search) sc->hit = 1;
+    sc->yields |= in.yields;
+    return false;
+  }
+  /* a super gives the block of the method to the method above */
+  case PM_YIELD_NODE:
+  case PM_SUPER_NODE:
+  case PM_FORWARDING_SUPER_NODE:
+    sc->yields = 1;
+    return true;
   case PM_CALL_NODE: {
     const char *s = sp_sym_to_s(fx_sym(((const pm_call_node_t *)n)->name));
     for (int i = 0; names[i]; i++)
-      if (!strcmp(s, names[i])) { *hit = 1; return false; }
+      if (!strcmp(s, names[i])) { sc->hit = 1; return false; }
+    /* a search whose first argument is a literal that is no Regexp sets
+       nothing: a[0], h[:k], s.index("x"). start_with? takes a Regexp at
+       any place. */
+    const pm_arguments_node_t *args = ((const pm_call_node_t *)n)->arguments;
+    size_t na = args ? args->arguments.size : 0, lits = 0;
+    int any = !strcmp(s, "start_with?");
+    while (lits < na && fx_re_plain_literal(args->arguments.nodes[lits])) lits++;
+    if (!na || (any ? lits == na : lits > 0)) return true;
+    for (int i = 0; searches[i]; i++)
+      if (!strcmp(s, searches[i])) sc->search = 1;
     return true;
   }
   default:
@@ -258,13 +302,18 @@ static bool fx_re_visit(const pm_node_t *n, void *data) {
 }
 
 /* Saves the registers into rf when the method m can match. Answers whether
-   it did; the caller then calls sp_re_frame_pop. */
+   it did; the caller then calls sp_re_frame_pop. A method that can call
+   its block gets no frame for a search alone: the registers that the
+   block sets are those of the caller, and the frame drops them. */
 static int fx_re_frame_enter(const FxMethod *m, sp_re_frame *rf) {
   FxMethod *w = (FxMethod *)m;
   if (!w->matches) {
-    int hit = 0;
-    if (m->def->body) pm_visit_child_nodes(m->def->body, fx_re_visit, &hit);
-    w->matches = hit ? 2 : 1;
+    FxReScan sc = { 0, 0, 0 };
+    const pm_parameters_node_t *ps = m->def->parameters;
+    if (ps && (ps->block || (ps->keyword_rest && PM_NODE_TYPE_P(ps->keyword_rest, PM_FORWARDING_PARAMETER_NODE))))
+      sc.yields = 1;
+    if (m->def->body) pm_visit_child_nodes(m->def->body, fx_re_visit, &sc);
+    w->matches = sc.hit || (sc.search && !sc.yields) ? 2 : 1;
   }
   if (w->matches != 2) return 0;
   sp_re_frame_push(rf);
@@ -277,10 +326,15 @@ static int fx_is_kwhash(sp_RbVal v) {
   return v.tag == SP_TAG_OBJ && v.v.p == L.kwhash && v.v.p;
 }
 
-/* Regexp.new, .compile, .escape, .quote, .union and .last_match. */
+/* Regexp.timeout: whole nanoseconds as in CRuby, 0 for nil. A value
+   past the largest count is the largest count. */
+static uint64_t fx_re_timeout_ns;
+
+/* Regexp.new, .compile, .escape, .quote, .union, .last_match, .timeout and .timeout=. */
 static int fx_re_class(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp_RbVal *out) {
   FxClass *k = fx_class_value(r);
   if (!k || strcmp(k->name, "Regexp")) return 0;
+  if (FX_IS("try_convert")) return fx_try_convert_call(argc, argv, "to_regexp", "Regexp", fx_is_regexp, out);
   if ((FX_IS("new") || FX_IS("compile")) && argc >= 1) {
     if (fx_is_kwhash(argv[argc - 1])) argc--;   /* timeout: has no effect */
     if (argc < 1 || argc > 2) return 0;
@@ -322,6 +376,26 @@ static int fx_re_class(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, s
                                            v.tag == SP_TAG_NIL ? "nil" : sp_poly_class_name(v)));
     }
     *out = fx_re_box(sp_re_union_array(a));
+    return 1;
+  }
+  if (FX_IS("timeout") && argc == 0) {
+    *out = fx_re_timeout_ns ? sp_box_float((double)fx_re_timeout_ns / 1e9) : sp_box_nil();
+    return 1;
+  }
+  if (FX_IS("timeout=") && argc == 1) {
+    sp_RbVal a = argv[0];
+    if (a.tag == SP_TAG_NIL) {
+      fx_re_timeout_ns = 0;
+    } else {
+      if (a.tag != SP_TAG_INT && a.tag != SP_TAG_FLT && a.tag != SP_TAG_BIGINT && !sp_poly_is_rat_kind(a))
+        sp_raise_cls("TypeError", sp_sprintf("no implicit conversion to float from %s",
+                                             fx_is_string(a) ? "string" : sp_poly_class_name(a)));
+      double t = sp_poly_to_f_with_rational(a);
+      if (t <= 0.0) sp_raise_cls("ArgumentError", sp_sprintf("invalid timeout: %s", sp_poly_to_s(a)));
+      double ns = t * 1e9;
+      fx_re_timeout_ns = t != t ? 0 : ns >= 18446744073709551615.0 ? UINT64_MAX : (uint64_t)ns;
+    }
+    *out = a;
     return 1;
   }
   if (FX_IS("last_match") && argc <= 1) {
@@ -460,7 +534,7 @@ static int fx_re_subst_each(sp_RbVal r, const char *name, sp_RbVal pv, sp_RbVal 
     int b = caps[0], e = caps[1];
     fx_re_subst_piece(&st, acc, s + pos, (size_t)(b - pos), sbin);
     sp_re_set_last_match(pat, s, caps, n);
-    m = fx_new_string((const uint8_t *)s + b, (size_t)(e - b));
+    m = fx_new_string_like(s, (const uint8_t *)s + b, (size_t)(e - b));
     if (blk) v = fx_y1(blk, m);
     else v = fx_send(hash, "[]", 1, &m);
     FX_STOP();
@@ -523,13 +597,13 @@ static int fx_re_scan_each(sp_RbVal r, sp_RbVal pv, const FxBlock *blk, sp_RbVal
     sp_re_set_last_match(pat, s, caps, n);
     int pairs = (n > 64 ? 64 : n) / 2;
     if (pairs <= 1) {
-      v = fx_new_string((const uint8_t *)s + caps[0], (size_t)(caps[1] - caps[0]));
+      v = fx_new_string_like(s, (const uint8_t *)s + caps[0], (size_t)(caps[1] - caps[0]));
     } else {
       sp_PolyArray *row = sp_PolyArray_new();
       v = sp_box_poly_array(row);
       for (int g = 1; g < pairs; g++)
         sp_PolyArray_push(row, caps[g * 2] < 0 ? sp_box_nil()
-                                               : fx_new_string((const uint8_t *)s + caps[g * 2],
+                                               : fx_new_string_like(s, (const uint8_t *)s + caps[g * 2],
                                                                  (size_t)(caps[g * 2 + 1] - caps[g * 2])));
     }
     last = pos;
@@ -577,24 +651,12 @@ static int fx_re_string(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, 
     SP_GC_ROOT_RBVAL(strpat[0]);
     argv = strpat;
   }
-  if (argc < 1 || !fx_is_regexp(argv[0])) {
-    /* start_with?(a, re, ...) */
-    if (!FX_IS("start_with?")) return 0;
-    int any = 0;
-    for (int i = 0; i < argc; i++) any |= fx_is_regexp(argv[i]);
-    if (!any) return 0;
-  }
-  mrb_regexp_pattern *pat = argc >= 1 && fx_is_regexp(argv[0]) ? (mrb_regexp_pattern *)argv[0].v.p : NULL;
+  if (argc < 1 || !fx_is_regexp(argv[0])) return 0;
+  mrb_regexp_pattern *pat = (mrb_regexp_pattern *)argv[0].v.p;
   if (FX_IS("scan") && argc == 1 && blk) return fx_re_scan_each(r, argv[0], blk, out);
   if (blk) return 0;
   const char *s = fx_re_subject(r, name);
   SP_GC_ROOT_STR(s);
-  if (FX_IS("start_with?")) {
-    sp_bool hit = FALSE;
-    for (int i = 0; i < argc && !hit; i++) hit = sp_str_start_with_boxed(s, argv[i]);
-    *out = sp_box_bool(hit);
-    return 1;
-  }
   if (FX_IS("scan") && argc == 1) {
     *out = sp_box_poly_array(sp_re_scan_poly(pat, s));
     return 1;
@@ -633,6 +695,14 @@ static int fx_re_string(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, 
   }
   if (FX_IS("rindex") && argc == 2 && argv[1].tag == SP_TAG_INT) {
     *out = sp_box_oint(sp_re_rindex_from_opt(pat, s, argv[1].v.i));
+    return 1;
+  }
+  /* byteindex(re, pos) and byterindex(re, pos): a byte offset; with no
+     pos, byterindex starts at the end */
+  if ((FX_IS("byteindex") || FX_IS("byterindex")) && (argc == 1 || (argc == 2 && argv[1].tag == SP_TAG_INT))) {
+    int rev = name[4] == 'r';
+    sp_int from = argc == 2 ? argv[1].v.i : rev ? (sp_int)sp_str_byte_len(s) : 0;
+    *out = sp_box_oint(rev ? sp_re_byterindex_opt(pat, s, from) : sp_re_byteindex_opt(pat, s, from));
     return 1;
   }
   if ((FX_IS("partition") || FX_IS("rpartition")) && argc == 1) {
@@ -757,7 +827,7 @@ static int fx_re_grep(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, co
    handles the call. */
 static int fx_re_call(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk,
                         sp_RbVal *out) {
-  if (r.tag == SP_TAG_CLASS) return !blk && fx_re_class(r, name, argc, argv, out);
+  if (r.tag == SP_TAG_CLASS) return (!blk || FX_IS("try_convert")) && fx_re_class(r, name, argc, argv, out);
   /* obj !~ x is the negation of obj =~ x, for any receiver */
   if (FX_IS("!~") && argc == 1 && !blk) {
     *out = sp_box_bool(!sp_poly_truthy(fx_send(r, "=~", 1, argv)));
@@ -766,8 +836,7 @@ static int fx_re_call(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, co
   if (fx_is_regexp(r)) return fx_re_regexp(r, name, argc, argv, blk, out);
   if (fx_is_string(r)) return fx_re_string(r, name, argc, argv, blk, out);
   /* a Symbol matches as its name */
-  if (r.tag == SP_TAG_SYM && (FX_IS("=~") || FX_IS("match") || FX_IS("match?") || FX_IS("[]") ||
-                              FX_IS("slice") || FX_IS("start_with?"))) {
+  if (r.tag == SP_TAG_SYM && (FX_IS("=~") || FX_IS("match") || FX_IS("match?") || FX_IS("[]") || FX_IS("slice"))) {
     int any = 0;
     for (int i = 0; i < argc; i++) any |= fx_is_regexp(argv[i]);
     /* sym[i], sym[range] and sym[str] are the name's; the table has

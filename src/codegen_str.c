@@ -5,24 +5,18 @@
 #include "codegen_call_arms.h"
 #include "repr.h"
 
-/* Each helper answers 1 with the handle
-   rendered, or 0 with nothing emitted: a value that ran ahead of the
-   binding (the handle it took there); a route over a handle; a variable's
-   slot. */
-static int str_handle_ran_first(Compiler *c, int v, Buf *b) {
-  int ran = arg_ran_first(v, 0), late = ran && repr_var_read_kind(nt_kind(c->nt, v));
-  if (ran_first_handle(v) < 0 || (!late && !(ran))) return 0;
-  buf_printf(b, "_t%d", ran_first_handle(v));
-  return 1;
-}
-static int str_handle_slot(Compiler *c, int v, Buf *b) {
-  /* (one-String mode: a variable read that ran first holds the handle, or
-     a view of it, in its temp: the String the variable had) */
-  if (arg_ran_first(v, 0) && repr_var_read_kind(nt_kind(c->nt, v)))
-    for (int i = g_n_argov - 1; i >= 0; i--)
-      if (g_argov_node[i] == v) { buf_printf(b, "SP_STR_HDL(%s)", g_argov_text[i]); return 1; }
-  if ((arg_ran_first(v, 0) && repr_var_read_kind(nt_kind(c->nt, v))) || !strbuf_slot_text(c, v, b)) return 0;
-  return 1;
+/* The remaining source is either an untyped expression or a byte
+   producer. Untyped conditionals already yield a box. Otherwise the
+   boxer owns the program's nil arm and the effect-only fallback. */
+int emit_str_handle_direct(Compiler *c, int v, Buf *b) {
+  if (repr_of(c, v).kind == RK_NONE) {
+    buf_puts(b, "sp_strface_h_box(");
+    if (untyped_cond_node(c, v)) emit_expr(c, v, b);
+    else emit_boxed(c, v, b);
+    buf_puts(b, ")");
+    return 1;
+  }
+  return emit_frozen_literal_handle(c, v, b);
 }
 
 /* A boxed value carries the String object. For a byte producer, take
@@ -41,9 +35,10 @@ static void str_handle_value(Compiler *c, int v, Buf *b) {
     buf_printf(b, "sp_poly_nil_p(_t%d) ? NULL : sp_poly_arg_str_handle(_t%d); })", t, t);
     return;
   }
-  Buf e; memset(&e, 0, sizeof e);
+  if (emit_str_handle_direct(c, v, b)) return;
+  Buf e = {0};
   emit_str_expr(c, v, &e);
-  strbuf_new_of_text(c, v, e.p, b);
+  buf_printf(b, "sp_strface_h_bytes(%s)", e.p);
   free(e.p);
 }
 
@@ -53,10 +48,10 @@ static void str_handle_value(Compiler *c, int v, Buf *b) {
    nil). The handle's own text is the caller's: str_box_handle boxes text
    already written, str_box_handle_tmp a temp, and str_box_open /
    str_box_close wrap text the caller emits between them. */
-/* SP_STR_BOX accepts a handle or its byte view and boxes the handle. */
+/* Box a String handle (sp_String *): NULL boxes as nil. */
 void str_box_open(Buf *b, int nullable) {
   (void)nullable;
-  buf_puts(b, "SP_STR_BOX(");
+  buf_puts(b, "sp_strface_box_h(");
 }
 void str_box_close(Buf *b) {
   buf_puts(b, ")");
@@ -72,8 +67,13 @@ void str_box_handle_tmp(Buf *b, int tmp) {
   str_box_close(b);
 }
 
+/* Render a file-scope slot directly. The prefix and Ruby name together
+   can be longer than a fixed scratch buffer. */
+void str_read_named_handle(Buf *b, const char *prefix, const char *name) {
+  buf_printf(b, "sp_strbuf_read(%s%s)", prefix, name);
+}
 void str_read_handle(Buf *b, const char *h) {
-  buf_printf(b, "sp_strbuf_read(%s)", h ? h : "NULL");
+  str_read_named_handle(b, "", h ? h : "NULL");
 }
 void str_read_handle_tmp(Buf *b, int tmp) {
   buf_printf(b, "sp_strbuf_read(_t%d)", tmp);
@@ -84,45 +84,65 @@ void str_read_handle_tmp(Buf *b, int tmp) {
    names (sp_String_new_shared), as a route hands on where the String it
    converts has no handle. */
 void str_new_handle_open(Buf *b) {
-  /* (one representation: the operand may be of either face, SP_STR_HDL) */
-  buf_puts(b, "SP_STR_HDL(");
+  buf_puts(b, "sp_strface_h_bytes(");
 }
 void str_new_handle_close(Buf *b) {
   buf_puts(b, ")");
 }
 
 /* The box face of a String value by its representation (emit_boxed_impl's
-   TY_STRING arm): SP_STR_BOX of the value. A value that may allocate (a
-   call's answer, a new String) is boxed into a rooted temp first: the box
-   can go to a runtime call that allocates (an Array push, a Hash lookup).
-   Reserve the temp before emitting the operand. */
+   TY_STRING arm): sp_strface_box_h for a handle-face expression, else
+   sp_box_str_new. A value that may allocate (a call's answer, a new String)
+   is boxed into a rooted temp first: the box can go to a runtime call that
+   allocates (an Array push, a Hash lookup). Reserve the temp before emitting
+   the operand. */
 void emit_str_box_rooted(Compiler *c, int v, Buf *b) {
-  /* A reader whose read is a field holding the String's handle
-     (call_is_field_read, which says its plain read is the bytes): boxed, it
-     is that handle. Read as the bytes, SP_STR_BOX found their owner again,
-     and the read counted as one that allocates, held in a rooted temp
-     (`env[node.name]`). */
-  int fv = nt_paren_single(c->nt, v), falloc = 0, fd = -1;
-  if (fv >= 0 && nt_kind(c->nt, fv) == NK_CallNode && call_is_field_read(c, fv, &falloc) && falloc)
-    fd = view_push_native_handle(fv);
-  /* (the field's handle off a receiver that is a pure read allocates
-     nothing: no temp) */
-  int temp = (fd >= 0 && subtree_is_pure_read(c, fv)) ? 0 : operand_may_allocate(c, v) ? ++g_tmp : 0;
+  int fv = nt_paren_single(c->nt, v), fd = -1;
+  int slot = view_value_slot(c, v);
+  int ran = slot >= 0;
+  int ran_h = ran && g_argov.temps[slot].value >= 0 &&
+              g_argov.temps[slot].value == g_argov.temps[slot].handle;
+  int direct = !ran && repr_direct_box_handle(c, fv);
+  /* (an and/or whose value is a handle is read as one where its view asks for it: emitted plain, it is its bytes) */
+  int lv = !ran && !direct ? logic_value_handle_node(c, v) : -1;
+  if (direct) fd = view_push_native_handle(fv);
+  else if (lv >= 0) fd = view_push_native_handle(lv);
+  int is_h = ran_h || fd >= 0 || (ran && (g_argov.flag[slot] & ARGOV_HANDLE));
+  int temp = operand_may_allocate(c, v) ? ++g_tmp : 0;
   if (temp) buf_printf(b, "({ sp_RbVal _t%d = ", temp);
-  buf_puts(b, "SP_STR_BOX(");
-  emit_expr(c, v, b);
-  buf_puts(b, ")");
+  Buf eb; memset(&eb, 0, sizeof eb);
+  emit_expr(c, v, &eb);
+  emit_boxed_repr(c, repr_rendered(c, TY_STRING, is_h), eb.p, b);
+  free(eb.p);
   if (temp) buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); _t%d; })", temp, temp);
   if (fd >= 0) view_pop(c, fd);
 }
 
 void emit_str_form_handle(Compiler *c, int v, Buf *b) {
-  if (!arg_ran_first(v, 0) && repr_native_call_handle(c, v)) {
+  /* A value of another settled kind that ran ahead of the binding (an Array
+     a dispatch arm hands a String parameter) holds no String: its temp is
+     no handle. Converted, it raises the TypeError a read in place raises. */
+  int slot = view_value_slot(c, v);
+  if (slot >= 0 && repr_of(c, v).kind != RK_BOXED) {
+    TyKind t = repr_as_ty(c, v);
+    if (t != TY_NIL && !ty_is_string(t) && conv_wrong_cls_name(t)) { str_handle_value(c, v, b); return; }
+  }
+  if (slot < 0 && repr_native_call_handle(c, v)) {
     emit_native_string_handle(c, v, b);
     return;
   }
-  if (emit_strbuf_local_write_handle(c, v, b) || str_handle_ran_first(c, v, b)) return;
-  if (repr_of(c, v).kind != RK_BOXED && str_handle_slot(c, v, b)) return;
+  if (slot >= 0 && g_argov.temps[slot].handle >= 0) {
+    buf_printf(b, "_t%d", g_argov.temps[slot].handle);
+    return;
+  }
+  if (emit_strbuf_local_write_handle(c, v, b)) return;
+  if (repr_of(c, v).kind != RK_BOXED) {
+    if (slot >= 0 && repr_var_read_kind(nt_kind(c->nt, g_argov.node[slot]))) {
+      emit_argov_handle(slot, b);
+      return;
+    }
+    if (slot < 0 && strbuf_slot_text(c, v, b)) return;
+  }
   str_handle_value(c, v, b);
 }
 

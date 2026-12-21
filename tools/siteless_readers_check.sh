@@ -18,12 +18,10 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 2
 # Entries added by the S2-ASKS PR, in three groups. The program-level dispatchers, each emitted once per program for
 # every class (a switch on the class id): emit_user_coerce_dispatch and emit_obj_succ_dispatch (the numeric hooks),
-# hash_reader_ivar (the key hash of a class whose `hash` is a reader), emit_cls_answers_dispatch (Struct's members and
-# keyword_init?) and cls_record_obj_fallback (whether Object has a method of either name the other class values
-# answer), emit_exc_text_tail (the exception text hooks), emit_display_overrides
-# (the object display hooks), emit_obj_to_str_bridge (implicit String conversion),
-# emit_exc_reinit_dispatch (the initializer for errors the runtime raises), hook_op_scope (shared scope lookup for the
-# per-class operator/protocol hook switches), and user_aset_plain_nomm / user_aset_absent (the `[]=` hook's
+# emit_cls_answers_dispatch (Struct's members and keyword_init?) and cls_record_obj_fallback (whether Object has a
+# method of either name the other class values answer), emit_exc_text_tail (the exception text hooks),
+# emit_display_overrides (the object display hooks), emit_obj_to_str_bridge (implicit String conversion),
+# emit_exc_reinit_dispatch (the initializer for errors the runtime raises), and user_aset_absent (the `[]=` hook's
 # NoMethodError arm for a class with neither `[]=` nor method_missing). No call
 # stands behind an arm: the switch is the class's, so its question is the table's with no site, asked for every class
 # of the program, as the others of this list are. The readers of the compiler's own synthesized helpers: obj_each_elems_text,
@@ -33,28 +31,36 @@ cd "$ROOT" || exit 2
 # sg_override_ret and emit_method's early-call arm): the delegate they build answers a call that runs on an object
 # without the override (a dup, or the object before its def ran), after any later redefinition of the parent's method, so
 # no point of the load is that call's own; the table's method is the answer until the entries of step 4.
-# The stream writer's readers (user_write_scope and widen_stream_writer_params): the write of an object stored into
+# The stream writer's reader (widen_stream_writer_params): the write of an object stored into
 # $stdout or $stderr is reached by every bare puts or print, through the stream, at run time (sp_poly_puts_to and its
 # sp_user_write_hook), so its dispatch is one switch for every class, as emit_user_to_io_dispatch's is, and no call
 # names `write`; the widening of its parameters takes the same no-site answer, so the arm the switch emits finds the
 # slots it hands its boxed arguments to.
+# object_cmp_ops_dispatched: whether Object's reopening opens only the comparisons the binop table's Object arms
+# dispatch, a survey of the program's Object asked once per program with no call behind it.
+# pf_implied_version_wanted: a yielding deconstruct can also run through the program-wide array dispatcher
+# (user_deconstruct_scope). Hash patterns call deconstruct_keys at their own site with the requested keys.
+# cr_live_reach_as: the liveness survey's reach of the parent method a singleton class's method delegates to, the
+# same no-site ask sg_delegate_scope makes (the singleton-override readers above), so that the delegate it names is
+# emitted.
 FUNCS="
+src/analyze.c:cr_live_reach_as
 src/analyze_infer.c:class_any_cmethod_eqq
 src/analyze_util.c:class_coerce_emittable
-src/codegen.c:emit_cls_user_display_hooks
+src/codegen.c:emit_class_user_dispatch
 src/codegen.c:emit_builtin_cls_reopen_display
 src/codegen.c:emit_exc_reinit_dispatch
 src/codegen.c:emit_struct_default_inspect
-src/codegen.c:inspect_ivars_pick_scope
 src/codegen.c:obj_arm_calls_own_inspect1
-src/codegen.c:obj_deconstruct_keys_method
 src/codegen.c:pp_prints_by_rt
 src/codegen.c:user_deconstruct_scope
 src/compiler.c:prog_has_cls_user_display
 src/analyze.c:pdn_lookup
 src/analyze.c:synth_enum_to_a
 src/analyze.c:synth_enum_stream
+src/analyze.c:synth_state_dumps
 src/analyze.c:synth_struct_each
+src/analyze.c:struct_iter_written
 src/analyze.c:synth_to_enum_generators
 src/analyze.c:bsu_own_method
 src/analyze.c:desugar_builtin_method_obj
@@ -75,22 +81,13 @@ src/codegen.c:emit_obj_cmp_dispatch
 src/codegen.c:emit_class_cmp_user_dispatch
 src/codegen.c:prepare_obj_cmp_dispatch
 src/codegen.c:emit_struct_display_decls
-src/codegen.c:exc_text_method
 src/codegen.c:range_rat_walk_own_def
 src/codegen.c:user_aset_scope
-src/codegen.c:obj_to_ary_method
-src/codegen.c:obj_to_ary_needs
-src/codegen.c:obj_dig_method
-src/codegen.c:obj_to_a_method
-src/codegen.c:obj_to_a_needs
 src/codegen.c:class_is_hashkey
-src/codegen.c:class_to_io_dispatched
 src/codegen.c:emit_user_to_io_dispatch
-src/codegen.c:user_write_scope
 src/analyze_pass.c:widen_stream_writer_params
 src/codegen.c:class_is_hashonly_key
 src/codegen.c:class_is_valuekey
-src/codegen.c:hook_op_scope
 src/codegen.c:emit_user_op_dispatch
 src/codegen.c:program_has_user_eql
 src/codegen.c:emit_obj_valeq_dispatch
@@ -98,20 +95,14 @@ src/codegen.c:emit_obj_hashkey_dispatch
 src/codegen.c:emit_obj_inspect_dispatch
 src/codegen.c:emit_display_overrides
 src/codegen.c:emit_obj_to_str_bridge
-src/codegen.c:class_range_linear
-src/codegen.c:class_succ_dispatched
-src/codegen.c:class_opens_cmp
-src/codegen.c:conv_bridge_callee
 src/call_plan.c:root_reopen_defines
 src/compiler.c:mixin_answers_first
 src/compiler.c:toplevel_mod_method
 src/compiler.c:comp_poly_arm_reader_any
 src/codegen.c:emit_user_coerce_dispatch
 src/codegen.c:emit_obj_succ_dispatch
-src/codegen.c:hash_reader_ivar
 src/codegen.c:emit_cls_answers_dispatch
 src/codegen.c:cls_record_obj_fallback
-src/codegen.c:user_aset_plain_nomm
 src/codegen.c:user_aset_absent
 src/codegen.c:emit_exc_text_tail
 src/codegen.c:sg_delegate_scope
@@ -120,24 +111,23 @@ src/analyze_pass.c:sg_override_ret
 src/codegen.c:obj_each_elems_text
 src/codegen.c:obj_each_gen_text
 src/analyze.c:oa_copy_name
-src/codegen.c:obj_to_json_method
-src/codegen.c:obj_to_json_guarded
-src/codegen.c:obj_to_json_root
-src/codegen.c:obj_to_json_in_chain
-src/codegen.c:array_user_inspect_mi
-src/codegen.c:string_user_inspect_mi
-src/codegen.c:hash_user_inspect_mi
+src/codegen.c:builtin_display_mi
 src/codegen_call_class.c:emit_refl_im_params
 src/analyze_util.c:class_value_bind_call_target
+src/call_plan.c:cplan_bind_attr_helper
 src/call_plan.c:cplan_to_ary_entries
 src/call_plan.c:cplan_value_to_ary
 src/codegen.c:emit_kconv_bridge
+src/codegen.c:emit_kconv_row
 src/codegen_call.c:emit_poly_enum_for
 src/analyze.c:an_phase_procs
 src/analyze_desugar.c:send_split_by_owner
 src/analyze_desugar.c:reduce_sym_split_by_owner
 src/analyze_pass.c:bare_call_on_class
 src/analyze_desugar.c:dsend_class_names
+src/codegen.c:object_cmp_ops_dispatched
+src/analyze.c:pf_implied_version_wanted
+src/analyze_desugar.c:desugar_quant_callable_pattern
 "
 PRIM='comp_(method_in_class|cmethod_in_class|method_in_chain|cmethod_in_chain|self_method_in_chain|method_index|main_method|included_method_index|reader_in_chain|writer_in_chain|is_undeffed_in_chain|method_vis_in_chain)[[:space:]]*([(]|$)'
 bad=0

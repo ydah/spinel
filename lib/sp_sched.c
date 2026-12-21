@@ -1172,16 +1172,11 @@ static void sp_stw_collect_impl(int force) {
 }
 
 /* ---- scheduler state (single OS worker, so plain globals) ---- */
-/* The main thread is a STATIC, not a GC allocation -- but `Thread.current`
-   hands it to user code and to the runtime's own thread ops, and both the mark
-   and the write barrier decide what a pointer is from the byte in FRONT of it.
-   Without a guard that read is one byte before a global (ASAN reports it), and
-   the barrier goes further: it fabricates a header there and writes a dirty bit
-   into whatever .bss happens to precede this one. Lay the same 0xfd skip byte
-   the root fiber uses, exactly one alignment unit wide so no padding can slip
-   in between. */
-static struct { char guard[_Alignof(sp_thread)]; sp_thread t; } g_main_thread_box
-    = { .guard = { [_Alignof(sp_thread) - 1] = (char)SP_STATIC_GUARD }, .t = {0} };
+/* Thread.current can be frozen. Keep the static tag next to the thread
+   so marking and the write barrier still skip it. */
+typedef struct { sp_static_gc_hdr guard; sp_thread t; } sp_main_thread_box;
+_Static_assert(offsetof(sp_main_thread_box, t) == sizeof(sp_gc_hdr), "padding before the main thread");
+static sp_main_thread_box g_main_thread_box = { .guard = SP_STATIC_GC_HDR_INIT };
 #define g_main_thread (g_main_thread_box.t)   /* the main thread: runs on root, fiber == NULL */
 static SP_TLS sp_thread *g_current = NULL;   /* per-worker: the green thread this worker runs now */
 /* Run queues (design 3.1). A worker requeues a thread it just ran onto its OWN
@@ -1374,12 +1369,20 @@ static sp_thread *g_io_waiters = NULL;    /* threads parked on a fd, woken by th
    a thread per connection has one waiter per connection, and every readiness
    event took its thread off by walking the list from the head, under the
    scheduler lock -- at 2048 connections that walk was most of the run. */
+/* The runtime's own threads parked on I/O (the trap thread on its wake
+   pipe), on either list: they wait for as long as the program runs, so the
+   deadlock test leaves them out of the I/O it counts as outstanding
+   (sp_sched_pump), as CRuby's leaves a trap out. g_iow_own: the program's
+   threads on g_io_waiters. */
+static int g_nio_internal = 0, g_iow_own = 0;
 static void io_waiters_link(sp_thread *t) {
+  if (!t->internal) SP_ATOMIC_FETCH_ADD(&g_iow_own, 1, __ATOMIC_SEQ_CST);
   t->io_prev = NULL; t->wait_next = g_io_waiters;
   if (g_io_waiters) g_io_waiters->io_prev = t;
   g_io_waiters = t; t->wait_head = &g_io_waiters;
 }
 static void io_waiters_unlink(sp_thread *t) {
+  if (!t->internal) SP_ATOMIC_FETCH_ADD(&g_iow_own, -1, __ATOMIC_SEQ_CST);
   if (t->io_prev) t->io_prev->wait_next = t->wait_next; else g_io_waiters = t->wait_next;
   if (t->wait_next) t->wait_next->io_prev = t->io_prev;
   t->io_prev = NULL;
@@ -1597,6 +1600,7 @@ static void wio_link(int w, sp_thread *t) {   /* PRE: w's io_wl held */
   s->io_waiters = t;
   t->wait_head = &s->io_waiters;
   SP_ATOMIC_STORE(&t->wait_lock, &s->io_wl, __ATOMIC_RELEASE);
+  if (t->internal) SP_ATOMIC_FETCH_ADD(&g_nio_internal, 1, __ATOMIC_SEQ_CST);   /* before the count it is taken out of */
   NIO_INC();
 }
 static void wio_unlink(int w, sp_thread *t) {   /* PRE: w's io_wl held */
@@ -1606,6 +1610,7 @@ static void wio_unlink(int w, sp_thread *t) {   /* PRE: w's io_wl held */
   t->io_prev = NULL; t->wait_next = NULL; t->wait_head = NULL;
   SP_ATOMIC_STORE(&t->wait_lock, NULL, __ATOMIC_RELEASE);
   NIO_DEC();
+  if (t->internal) SP_ATOMIC_FETCH_ADD(&g_nio_internal, -1, __ATOMIC_SEQ_CST);
 }
 /* Arm `fd` in worker w's set for the union of what its waiters there want.
    Attempted on every park -- see the note above: never skipped on the belief
@@ -1985,8 +1990,11 @@ static void sp_sched_spawn_helper(void);
 static int sched_place_unstarted(int wid, sp_thread *t) {
   if (t->home_wid >= 0 || sp_active_workers <= 1) return 0;
   int best = -1, bestn = 0;
+  /* A helper joins sp_active_workers once pthread_create succeeds. We
+     can queue work for it before it publishes its tid and sets active,
+     just as we do for a helper spawned below. Skipping it can leave it
+     idle while two threads share another worker. */
   for (int i = 1; i < sp_active_workers; i++) {   /* worker 0 (main) runs no general thread */
-    if (!g_wslot[i].active) continue;
     /* (nor one in a blocking native call: a thread placed there could not run, and a thread
        left unstarted in a queue is one a steal or main's stranded sweep can still take) */
     if (SP_ATOMIC_LOAD(&g_native_out[i], __ATOMIC_RELAXED) == SP_OUT_NATIVE) continue;
@@ -2000,7 +2008,10 @@ static int sched_place_unstarted(int wid, sp_thread *t) {
     if (g_helpers_spawned > before) { best = g_helpers_spawned; bestn = 0; }
   }
   if (best == wid || (wid > 0 && SP_ATOMIC_LOAD(&g_wslot[wid].pinned, __ATOMIC_RELAXED) <= bestn)) return 0;   /* here is as good */
-  t->home_wid = (short)best; t->placed = 1; SP_ATOMIC_FETCH_ADD(&g_wslot[best].pinned, 1, __ATOMIC_RELAXED);
+  /* (the runtime's own thread is parked for the run: it is not counted among a worker's
+     pinned threads, so the program's threads are placed as they are without it) */
+  t->home_wid = (short)best; t->placed = 1;
+  if (!t->internal) SP_ATOMIC_FETCH_ADD(&g_wslot[best].pinned, 1, __ATOMIC_RELAXED);
   lrq_push(best, t);
   sched_wake_home(best);
   return 1;
@@ -2034,7 +2045,7 @@ static void sched_unplace_locked(int wid) {
   while (back) {
     sp_thread *t = back; back = t->rq_next; t->rq_next = NULL;
     t->placed = 0; t->home_wid = -1;
-    int np = SP_ATOMIC_LOAD(&g_wslot[wid].pinned, __ATOMIC_RELAXED);
+    int np = t->internal ? 0 : SP_ATOMIC_LOAD(&g_wslot[wid].pinned, __ATOMIC_RELAXED);
     while (np > 0 && !SP_ATOMIC_CAS(&g_wslot[wid].pinned, &np, np - 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
     RUNNABLE_DEC();
     runq_push(&g_grq, t);
@@ -2395,6 +2406,11 @@ static void reg_remove(sp_thread *t) {
    collected mid-run. Chained ahead of whatever globals hook was installed. */
 static void (*g_prev_globals_hook)(void) = NULL;
 static sp_Fiber *g_main_root = NULL;   /* worker 0's root fiber: the main thread's */
+static sp_thread *g_fork_heir = NULL;   /* (sp_sched_fork_heir) */
+#if defined(SP_THREADS) && !defined(_WIN32) && !defined(__wasi__)
+static void sp_sched_fork_heir_end(int locked, int raised, const char *ec, const char *em, void *eo);
+#endif
+extern int (*sp_at_exit_run_fn)(int);   /* lib/sp_exc.c */
 /* The fiber a #raise aimed at t is queued on: a spawned thread's own, and for
    the main thread the root fiber it runs on. */
 static sp_Fiber *sp_thread_inject_fiber(sp_thread *t) { return t == &g_main_thread ? g_main_root : t->fiber; }
@@ -2405,6 +2421,8 @@ static int sp_thread_inject_pending(sp_thread *t) {
 /* The same for the running thread, for a delivery inside a Fiber it resumed
    (sp_fiber_fire_inject_if_pending, lib/sp_fiber.c). */
 sp_Fiber *sp_thread_inject_home(void) { return g_current ? sp_thread_inject_fiber(g_current) : NULL; }
+/* The fiber a thread other than the main one keeps its handle_interrupt masks on (NULL: the main thread's) */
+sp_Fiber *sp_thread_imask_home(void) { return g_current && g_current != &g_main_thread ? g_current->fiber : NULL; }
 static void sp_sched_mark_fiber_injects(sp_Fiber *f) {
   if (!f) return;
   if (f->inj_obj) sp_gc_mark(f->inj_obj);
@@ -2445,6 +2463,10 @@ static void sp_sched_globals_mark(void) {
      collection freed the map while g_main_thread.tls still pointed at it,
      and the next Thread#[]= wrote into freed memory. */
   if (g_main_thread.tls) sp_gc_mark(g_main_thread.tls);
+  if (g_main_thread.tvars) sp_gc_mark(g_main_thread.tvars);
+  /* a fork child's main thread is the thread that forked: its body runs
+     on that thread's fiber (sp_sched_fork_heir), which nothing else holds */
+  if (g_fork_heir) sp_gc_mark(g_fork_heir);
   /* ...and so is its name: Thread#name= stores the String in the static
      struct, where sp_gc_wb cannot remember it, so a heap String (not a
      literal) was freed by the next collection and Thread#name read the
@@ -2457,6 +2479,8 @@ static void sp_sched_globals_mark(void) {
   if (g_main_root) {
     if (g_main_root->storage) sp_gc_mark(g_main_root->storage);
     if (g_main_root->attrs) sp_gc_mark(g_main_root->attrs);
+    /* and its `$~`, saved while a Fiber it resumed runs */
+    sp_re_slot_mark(g_main_root->re_slot);
     /* and any #raise queued on it from another thread, until main takes it */
     sp_sched_mark_fiber_injects(g_main_root);
   }
@@ -3031,6 +3055,8 @@ static void sp_thread_report(sp_thread *t) {
 /* Park/wake primitives (defined below; used by join here). */
 static void       sp_sched_block_wl(sp_waitq *waitq, sp_wlock *wl, int defer_inject, sp_mutex *release);
 static int        sched_main_leave_deadlocked_wait(sp_thread *self);
+/* every thread is waiting on another, which CRuby reports with its fatal */
+static void sp_sched_deadlock_raise(void) { sp_raise_cls("fatal", "No live threads left. Deadlock?"); }
 #ifdef SP_THREADS
 static int        sp_sched_block_timeout(sp_waitq *waitq, double deadline, sp_mutex *mutex, sp_wlock *wl, int (*no_wait)(void *), void *no_wait_arg);
 #endif
@@ -3143,7 +3169,7 @@ static void run_thread_once(sp_thread *t) { sp_gc_wb((void*)t);   /* PRE/POST: s
     if (!locked) SCHED_LOCK();
     t->home_wid = (short)sp_worker_id;
 #ifdef SP_THREADS
-    SP_ATOMIC_FETCH_ADD(&g_wslot[sp_worker_id].pinned, 1, __ATOMIC_RELAXED);
+    if (!t->internal) SP_ATOMIC_FETCH_ADD(&g_wslot[sp_worker_id].pinned, 1, __ATOMIC_RELAXED);
 #endif
     if (!locked) SCHED_UNLOCK();
   }
@@ -3207,13 +3233,16 @@ static void run_thread_once(sp_thread *t) { sp_gc_wb((void*)t);   /* PRE/POST: s
   }
 #endif
   if (t->fiber->state == 3) {   /* the body returned (terminated) */
+#if defined(SP_THREADS) && !defined(_WIN32) && !defined(__wasi__)
+    if (SP_UNLIKELY(t == g_fork_heir)) sp_sched_fork_heir_end(locked, raised, ec, em, eo);
+#endif
     /* death: the registry, the joiners and the pinned count each have a lock
        or an atomic of their own (#8702), so it takes the scheduler lock only
        to wake a main that joins t, or that waits for the last thread */
     t->retval = t->fiber->yielded_value;
     sp_mutex_release_held(t);   /* ahead of the joiners' wake, as CRuby's */
 #ifdef SP_THREADS
-    if (t->home_wid >= 0) {
+    if (t->home_wid >= 0 && !t->internal) {
       int np = SP_ATOMIC_LOAD(&g_wslot[t->home_wid].pinned, __ATOMIC_RELAXED);
       while (np > 0 && !SP_ATOMIC_CAS(&g_wslot[t->home_wid].pinned, &np, np - 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
     }
@@ -3484,7 +3513,12 @@ static void sp_sched_pump(sp_thread *target, int may_wait) {
     /* A timed wait or an I/O waiter is work that may yet become runnable, so an
        ordinary wait counts it. The exit drain does not: nothing is going to
        ask for it after main has returned. */
-    if (may_wait == 1) outstanding = outstanding || g_io_waiters || sum[2] != 0 || sum[3] != 0;
+    if (may_wait == 1) {
+      /* (the runtime's own waiter read ahead of the counts it is part of: one
+         that parks or leaves in between only makes the difference nonzero) */
+      long long own_io = sum[3] - SP_ATOMIC_LOAD(&g_nio_internal, __ATOMIC_SEQ_CST);
+      outstanding = outstanding || SP_ATOMIC_LOAD(&g_iow_own, __ATOMIC_SEQ_CST) != 0 || sum[2] != 0 || own_io != 0;
+    }
     if (may_wait && outstanding) {
       /* the exit drain with a thread past the spin limit: those keep the
          counts up and nobody signals quiescence, so look again shortly
@@ -3613,6 +3647,7 @@ static void sp_thread_scan(void *p) {
      not the object's own: a root until a join or value re-raises it */
   if (t->exc_msg) sp_mark_string(t->exc_msg);
   if (t->tls) sp_gc_mark(t->tls);
+  if (t->tvars) sp_gc_mark(t->tvars);
   for (int i = 0; i < t->nheld; i++) sp_gc_mark(t->held[i]);
 }
 
@@ -3645,6 +3680,12 @@ static sp_thread *thread_spawn(sp_Fiber *f, sp_RbVal arg, int internal) {
   }
 #endif
   SP_GC_ROOT(f);   /* root the freshly-built fiber across the allocation below */
+  /* A thread's fiber has `$~` of its own, apart from the scheduler home's
+     it is entered from, so a Fiber it resumes saves the thread's registers
+     in the thread's fiber, which no other thread's pause overwrites. The
+     runtime's own thread (the trap thread) runs in the registers of the
+     side that runs it (sp_thread_own_match). */
+  if (internal) f->re_shared = 1;
   SP_GC_ROOT_RBVAL(arg);
   f->owner = 0;   /* the thread's own fiber: the scheduler runs it on any worker */
   f->thread_main = 1;
@@ -3751,7 +3792,7 @@ static void sp_thread_await(sp_thread *t) {
     /* nothing can run and t is alive: a deadlock. A death in progress still
        counts as running, so the pump does not return for nothing while one is. */
     if (!woken && !raised && SP_TH_STATE(t) != SP_TH_DEAD)
-      sp_raise_cls("ThreadError", "deadlock detected: no runnable thread");
+      sp_sched_deadlock_raise();
     /* woken for a #raise a mask holds: t is waited for again */
     wl_lock(&t->join_wl);
     if (SP_TH_STATE(t) == SP_TH_DEAD) { wl_unlock(&t->join_wl); return; }
@@ -3863,6 +3904,9 @@ sp_Fiber *sp_thread_main_fiber(void) { return g_current ? g_current->fiber : NUL
 /* The current thread as a fiber owner. An id is never reused, so a fiber
    can't be taken over by a later thread at the same address. */
 unsigned sp_thread_owner_id(void) { return g_current ? g_current->id + 1 : 0; }
+/* The current thread's id, the main thread's (0) also before the first
+   Thread, when g_current is not set yet */
+unsigned sp_thread_cur_id(void) { return g_current ? g_current->id : 0; }
 
 sp_bool sp_Thread_alive(sp_thread *t) { return SP_TH_STATE(t) != SP_TH_DEAD; }
 
@@ -3954,17 +3998,18 @@ typedef struct { sp_sym *keys; sp_RbVal *vals; sp_int len, cap; } sp_tls_map;
 static void sp_tls_scan(void *p) { sp_tls_map *m = (sp_tls_map *)p; for (sp_int i = 0; i < m->len; i++) sp_mark_rbval(m->vals[i]); }
 static void sp_tls_fin(void *p)  { sp_tls_map *m = (sp_tls_map *)p; free(m->keys); free(m->vals); }
 
-sp_RbVal sp_Thread_tls_get(sp_thread *t, sp_sym k) {
-  sp_tls_map *m = (sp_tls_map *)t->tls;
+static sp_RbVal sp_tls_map_get(void *slot, sp_sym k) {
+  sp_tls_map *m = (sp_tls_map *)slot;
   if (m) for (sp_int i = 0; i < m->len; i++) if (m->keys[i] == k) return m->vals[i];
   return sp_box_nil();
 }
-sp_bool sp_Thread_tls_key(sp_thread *t, sp_sym k) {
+static sp_bool sp_tls_map_key(void *slot, sp_sym k, int non_nil_only) {
   /* A READ needs no barrier, and this one was pointed at the thread anyway --
      which for the main thread is a static struct, so the barrier read the byte
      in front of a global to decide whether it had a header. */
-  sp_tls_map *m = (sp_tls_map *)t->tls;
-  if (m) for (sp_int i = 0; i < m->len; i++) if (m->keys[i] == k) return 1;
+  sp_tls_map *m = (sp_tls_map *)slot;
+  if (m) for (sp_int i = 0; i < m->len; i++) if (m->keys[i] == k)
+    return non_nil_only ? (m->vals[i].tag != SP_TAG_NIL) : 1;
   return 0;
 }
 /* The barrier belongs on the MAP, which is the object that ends up holding the
@@ -3974,10 +4019,11 @@ sp_bool sp_Thread_tls_key(sp_thread *t, sp_sym k) {
    map was swept out from under it. `Thread.current[:slots] = {}` per request,
    on a main thread whose map has been alive since boot, is exactly that shape:
    the next read of the slot faulted in sp_PolyPolyHash_get (#4311). */
-sp_RbVal sp_Thread_tls_set(sp_thread *t, sp_sym k, sp_RbVal v) {
-  sp_tls_map *m = (sp_tls_map *)t->tls;
+static sp_RbVal sp_tls_map_set(sp_thread *t, void **slot, sp_sym k, sp_RbVal v, int delete_on_nil) {
+  if (sp_gc_is_frozen(t)) sp_raise_cls("FrozenError", "can't modify frozen thread locals");
+  sp_tls_map *m = (sp_tls_map *)*slot;
   if (m) for (sp_int i = 0; i < m->len; i++) if (m->keys[i] == k) {
-    if (v.tag == SP_TAG_NIL) {
+    if (delete_on_nil && v.tag == SP_TAG_NIL) {
       memmove(&m->keys[i], &m->keys[i + 1], sizeof(sp_sym) * (size_t)(m->len - i - 1));
       memmove(&m->vals[i], &m->vals[i + 1], sizeof(sp_RbVal) * (size_t)(m->len - i - 1));
       m->len--;
@@ -3985,7 +4031,7 @@ sp_RbVal sp_Thread_tls_set(sp_thread *t, sp_sym k, sp_RbVal v) {
     }
     m->vals[i] = v; sp_gc_wb((void *)m); return v;
   }
-  if (v.tag == SP_TAG_NIL) return v;
+  if (delete_on_nil && v.tag == SP_TAG_NIL) return v;
   if (!m) {
     SP_GC_ROOT(t); SP_GC_ROOT_RBVAL(v);
     m = (sp_tls_map *)sp_gc_alloc(sizeof(sp_tls_map), sp_tls_fin, sp_tls_scan);
@@ -3997,7 +4043,7 @@ sp_RbVal sp_Thread_tls_set(sp_thread *t, sp_sym k, sp_RbVal v) {
       m->keys = NULL; m->vals = NULL;
       sp_raise_cls("NoMemoryError", "failed to allocate thread storage");
     }
-    t->tls = m;
+    *slot = m;
     /* The map is a second reference store, into the THREAD, and the barrier
        below covers only the map. sp_gc_alloc above is what makes this needed:
        it can collect, which clears t's dirty bit, so a thread that was already
@@ -4018,14 +4064,24 @@ sp_RbVal sp_Thread_tls_set(sp_thread *t, sp_sym k, sp_RbVal v) {
   sp_gc_wb((void *)m);
   return v;
 }
-sp_PolyArray *sp_Thread_tls_keys(sp_thread *t) {
+static sp_PolyArray *sp_tls_map_keys(sp_thread *t, void *slot) {
   SP_GC_ROOT(t);
   sp_PolyArray *a = sp_PolyArray_new();
   SP_GC_ROOT(a);
-  sp_tls_map *m = (sp_tls_map *)t->tls;
+  sp_tls_map *m = (sp_tls_map *)slot;
   if (m) for (sp_int i = 0; i < m->len; i++) sp_PolyArray_push(a, sp_box_sym(m->keys[i]));
   return a;
 }
+
+sp_RbVal sp_Thread_tls_get(sp_thread *t, sp_sym k) { return sp_tls_map_get(t->tls, k); }
+sp_bool sp_Thread_tls_key(sp_thread *t, sp_sym k) { return sp_tls_map_key(t->tls, k, 0); }
+sp_RbVal sp_Thread_tls_set(sp_thread *t, sp_sym k, sp_RbVal v) { return sp_tls_map_set(t, &t->tls, k, v, 1); }
+sp_PolyArray *sp_Thread_tls_keys(sp_thread *t) { return sp_tls_map_keys(t, t->tls); }
+
+sp_RbVal sp_Thread_tvar_get(sp_thread *t, sp_sym k) { return sp_tls_map_get(t->tvars, k); }
+sp_bool sp_Thread_tvar_key(sp_thread *t, sp_sym k) { return sp_tls_map_key(t->tvars, k, 1); }
+sp_RbVal sp_Thread_tvar_set(sp_thread *t, sp_sym k, sp_RbVal v) { return sp_tls_map_set(t, &t->tvars, k, v, 0); }
+sp_PolyArray *sp_Thread_tvar_keys(sp_thread *t) { return sp_tls_map_keys(t, t->tvars); }
 
 #ifdef SP_THREADS
 /* ---- helper OS workers (design 3.2, Appendix B) ---- */
@@ -4401,9 +4457,15 @@ static int  sp_sched_unpark(sp_thread *t);   /* below */
 /* Kernel#sleep, Thread.stop and Mutex#sleep park here: on a list of their own, with a
    timer unless seconds < 0 (until #wakeup). Answers 1 when Thread#wakeup
    ended the sleep early, 0 when the time ran out, -1 when its timer could
-   not be allocated (the caller raises, after any cleanup of its own). */
-static int sp_sched_sleep_park(double seconds) {
+   not be allocated (the caller raises, after any cleanup of its own).
+   A sleep with no end in Thread.stop or Mutex#sleep waits on the program, as
+   a Queue#pop does, and not on time: it is not counted as a timed wait, so
+   when nothing else can run, main's sleep answers -2, the deadlock CRuby
+   reports, off the list and running again. Kernel#sleep stays a timed wait,
+   which CRuby does not count a deadlock either. */
+static int sp_sched_sleep_park(double seconds, int deadly) {
   if (!g_sysmon_started) {   /* the monitor was not started: plain blocking sleep */
+    sp_fiber_fire_inject_if_pending();
     /* nothing else could wake us; a trap delivered meanwhile runs */
     if (seconds < 0.0) for (;;) { pause(); sp_sig_run_if_pending(); }
     sp_sleep_plain(seconds, 0, sp_sig_run_if_pending_fn);
@@ -4430,7 +4492,8 @@ static int sp_sched_sleep_park(double seconds) {
     }
     else held = 1;
   }
-  NTIMED_INC();   /* before it stops running */
+  int timed = !(deadly && seconds < 0.0);
+  if (timed) NTIMED_INC();   /* before it stops running */
   SP_TH_SET_STATE(self, SP_TH_BLOCKED);
   SP_ATOMIC_STORE(&self->park, SP_PK_PARKING, __ATOMIC_SEQ_CST);   /* on a list, still on its stack */
   self->woken = 0;
@@ -4454,38 +4517,54 @@ static int sp_sched_sleep_park(double seconds) {
   int woken;
   if (self == &g_main_thread) {
     SCHED_LOCK();
-    sp_sched_pump(NULL, 1);   /* main waits (and pumps at N=1) until the monitor wakes it */
+    int deadlock = 0;
+    for (;;) {
+      sp_sched_pump(NULL, 1);   /* main waits (and pumps at N=1) until the monitor wakes it */
+      if (timed || SP_TH_STATE(self) == SP_TH_RUNNING) break;
+      wl_lock(&self->sleep_wl);
+      deadlock = self->wait_head == &self->sleep_slot;   /* else a wake is on the way */
+      if (deadlock) sleep_unlink(self);
+      wl_unlock(&self->sleep_wl);
+      if (deadlock) {
+        SP_ATOMIC_STORE(&self->park, SP_PK_RUN, __ATOMIC_SEQ_CST);
+        SP_TH_SET_STATE(self, SP_TH_RUNNING);
+        break;
+      }
+    }
     SCHED_UNLOCK();
     SP_ATOMIC_STORE(&self->wait_timer, 0, __ATOMIC_RELEASE);
-    NTIMED_DEC();   /* running again */
+    if (timed) NTIMED_DEC();   /* running again */
+    if (deadlock) return -2;
     woken = self->woken;
     sp_fiber_fire_inject_if_pending();   /* a #raise delivered while sleeping */
   }
   else {
     sp_sched_switch_out();
     SP_ATOMIC_STORE(&self->wait_timer, 0, __ATOMIC_RELEASE);
-    NTIMED_DEC();   /* running again */
+    if (timed) NTIMED_DEC();   /* running again */
     woken = self->woken;
     sp_fiber_fire_inject_if_pending();   /* a #kill/#raise delivered while sleeping */
   }
   return woken;
 }
 
-static void sp_sched_sleep_park_or_raise(double seconds) {
-  if (sp_sched_sleep_park(seconds) < 0) sp_raise_cls("NoMemoryError", "failed to schedule thread timer");
+static void sp_sched_sleep_park_or_raise(double seconds, int deadly) {
+  int r = sp_sched_sleep_park(seconds, deadly);
+  if (r == -2) sp_sched_deadlock_raise();
+  if (r < 0) sp_raise_cls("NoMemoryError", "failed to schedule thread timer");
 }
 
 void sp_sched_sleep(double seconds) {
   if (!(seconds > 0.0)) return;
-  sp_sched_sleep_park_or_raise(seconds);
+  sp_sched_sleep_park_or_raise(seconds, 0);
 }
 
-void sp_sched_sleep_forever(void) { sp_sched_sleep_park_or_raise(-1.0); }
+void sp_sched_sleep_forever(void) { sp_sched_sleep_park_or_raise(-1.0, 0); }
 
 void sp_Thread_stop(void) {
   if (sp_Thread_list_count() <= 1)
     sp_raise_cls("ThreadError", "stopping only thread\n\tnote: use sleep to stop forever");
-  sp_sched_sleep_park_or_raise(-1.0);
+  sp_sched_sleep_park_or_raise(-1.0, 1);
 }
 
 /* #wakeup ends a sleep (Kernel#sleep, Thread.stop, Mutex#sleep) early. A thread
@@ -4531,9 +4610,10 @@ sp_RbVal sp_Mutex_sleep(sp_mutex *m, int has_timeout, double timeout) {
   /* a #raise or #kill is held until we own the mutex again, which the
      contended lock path would otherwise fire before we get it */
   sp_fiber_defer_inject();
-  int woken = sp_sched_sleep_park(timeout);
+  int woken = sp_sched_sleep_park(timeout, 1);
   sp_mutex_relock(m, 1);
   sp_fiber_undefer_inject();
+  if (woken == -2) sp_sched_deadlock_raise();
   if (woken < 0) sp_raise_cls("NoMemoryError", "failed to schedule thread timer");
   sp_fiber_fire_inject_if_pending();
   if (!woken && has_timeout) return sp_box_nil();
@@ -4568,6 +4648,7 @@ static int sp_poll_plain(struct pollfd *pp, nfds_t np, double timeout_s) {
 static int sp_sched_wait_io_impl(int fd, short events, struct pollfd *set, int n, double timeout_s,
                                  const unsigned char *cancel) {
   if ((set ? n <= 0 : fd < 0) || !g_sysmon_started) {   /* no monitor: plain blocking poll */
+    sp_fiber_fire_inject_if_pending();
     struct pollfd pf; pf.fd = fd; pf.events = events; pf.revents = 0;
     return sp_poll_plain(set ? set : &pf, set ? (nfds_t)n : 1, timeout_s);
   }
@@ -5322,7 +5403,7 @@ static void sp_sched_block_wl(sp_waitq *waitq, sp_wlock *wl, int defer_inject, s
       if (SP_TH_STATE(self) == SP_TH_RUNNING) break;
       if (sched_main_leave_deadlocked_wait(self)) {
         SCHED_UNLOCK();
-        sp_raise_cls("ThreadError", "deadlock detected: all threads blocked");
+        sp_sched_deadlock_raise();
       }
     }
     SCHED_UNLOCK();
@@ -5427,7 +5508,7 @@ static int sp_sched_block_timeout(sp_waitq *waitq, double deadline, sp_mutex *mu
     SCHED_UNLOCK();
     SP_ATOMIC_STORE(&self->wait_timer, 0, __ATOMIC_RELEASE);
     NTIMED_DEC();   /* running again */
-    if (!running) sp_raise_cls("ThreadError", "deadlock detected: all threads blocked");
+    if (!running) sp_sched_deadlock_raise();
     /* a #raise that woke main fires here, or once its mutex is held again */
     if (mutex) sp_fiber_defer_inject();
     else sp_fiber_fire_inject_if_pending();
@@ -5576,12 +5657,17 @@ static void sp_thread_raise_main_locked(const char *cls, const char *msg, void *
 static void sp_thread_deliver(sp_thread *t, int is_kill,
                               const char *cls, const char *msg, void *obj) {
   if (t == g_current) {
-    if (t == &g_main_thread) return;   /* killing the main thread from itself: unsupported, no-op */
+    if (is_kill && t == &g_main_thread) return;   /* sp_Thread_kill_m raises SystemExit */
     /* a raise a Thread.handle_interrupt mask holds waits in the thread's own
        slot, raised where the mask lets it go (the block's end); a kill of
        itself is at once, as CRuby's is */
-    if (!is_kill && t->fiber && sp_fiber_imask_defers(0, cls)) {
-      sp_fiber_set_raise_inject(t->fiber, cls, msg, obj);
+    sp_Fiber *f = sp_thread_inject_fiber(t);
+    if (!is_kill && f && sp_fiber_imask_defers(0, cls, obj)) {
+      /* behind one it holds already, in the order they came */
+      if (!sp_fiber_set_raise_inject_behind_exit(f, cls, msg, obj)) {
+        fputs("unhandled exception: out of memory\n", stderr);
+        _exit(1);
+      }
       return;
     }
     if (is_kill) sp_fiber_raise_kill_self();   /* noreturn */
@@ -5593,8 +5679,8 @@ static void sp_thread_deliver(sp_thread *t, int is_kill,
      runs on, and fired where any thread's is, at main's next wait or
      Thread.pass; a main parked in one is woken for it, as #wakeup wakes it.
      It was dropped, and a main waiting on a Queue the raiser was never going
-     to fill then deadlocked. #kill of main is still a no-op: CRuby ends the
-     process for it (see the Thread row in docs/limitations.md). */
+     to fill then deadlocked. A #kill of main does not come here: it is an
+     exit in the thread that asks (sp_Thread_kill_m), as CRuby's is. */
   if (t == &g_main_thread) {
     if (!is_kill) sp_thread_raise_main_locked(cls, msg, obj);
     SCHED_UNLOCK();
@@ -6339,8 +6425,9 @@ const char *sp_Thread_inspect(sp_thread *t) {
    thread alone: the monitor, the helper workers, the collector's sweepers and
    the trimmer stay behind, a lock one of them held stays held, and the flags
    that say they run say so still -- a sleep then waited for a monitor that
-   was not there. CRuby's child keeps the thread that forked and no other;
-   here that is the main thread, which the child goes on running on worker 0.
+   was not there. CRuby's child keeps the thread that forked and no other,
+   as its main thread, which the child goes on running on worker 0
+   (sp_sched_fork_heir when it is not the main thread).
 
    The parent stops the world as a collection does, so no worker is inside
    the runtime's locks or the allocator, and waits out a concurrent sweep;
@@ -6348,6 +6435,32 @@ const char *sp_Thread_inspect(sp_thread *t) {
    green thread dead and off every queue, list and timer, and the pool, the
    monitor, the sweepers and their hooks unstarted, to come up again on the
    child's first Thread or wait as they did at boot. */
+/* A thread a fork child does not keep: its Mutexes are unlocked with no
+   waiter woken (the waiters are such threads too), as CRuby abandons them
+   in a fork child, its held array is freed (the thread has no finalizer),
+   and it is off whatever it waited on */
+static void sp_sched_fork_abandon(sp_thread *t) {
+  for (int i = 0; i < t->nheld; i++) {
+    sp_mutex *m = t->held[i];
+    m->depth = 0; m->nwaiters = 0; m->owner_fiber = 0; m->owner = NULL;
+  }
+  free(t->held);
+  t->held = NULL; t->nheld = 0; t->held_cap = 0;
+  if (t->wait_q) {
+    waitq_remove(t->wait_q, t);
+  }
+  else if (t->wait_head) {
+    sp_thread **pp = t->wait_head;
+    while (*pp && *pp != t) pp = &(*pp)->wait_next;
+    if (*pp) *pp = t->wait_next;
+  }
+  if (t->wait_lock) *t->wait_lock = 0;
+  t->wait_next = NULL; t->wait_prev = NULL; t->wait_q = NULL; t->wait_head = NULL; t->wait_lock = NULL;
+  while (t->joiners.head) waitq_pop_front(&t->joiners);
+  t->join_wl = 0; t->sleep_wl = 0; t->sleep_slot = NULL;
+  t->rq_next = NULL; t->tm_armed = 0; t->wait_timer = 0;
+  t->io_fd = -1; t->io_set = NULL; t->io_nset = 0;
+}
 static void sp_sched_fork_child(void) {
   pthread_mutex_init(&g_sched_lock, NULL);
   pthread_mutex_init(&g_reg_lock, NULL);
@@ -6366,29 +6479,7 @@ static void sp_sched_fork_child(void) {
   for (sp_thread *t = g_all, *nx; t; t = nx) {
     nx = t->all_next;
     if (t == self) continue;
-    /* its Mutexes are unlocked with no waiter woken (the waiters are these
-       threads too), as CRuby abandons them in a fork child, and its held
-       array is freed: the thread has no finalizer */
-    for (int i = 0; i < t->nheld; i++) {
-      sp_mutex *m = t->held[i];
-      m->depth = 0; m->nwaiters = 0; m->owner_fiber = 0; m->owner = NULL;
-    }
-    free(t->held);
-    t->held = NULL; t->nheld = 0; t->held_cap = 0;
-    if (t->wait_q) {
-      waitq_remove(t->wait_q, t);
-    }
-    else if (t->wait_head) {
-      sp_thread **pp = t->wait_head;
-      while (*pp && *pp != t) pp = &(*pp)->wait_next;
-      if (*pp) *pp = t->wait_next;
-    }
-    if (t->wait_lock) *t->wait_lock = 0;
-    t->wait_next = NULL; t->wait_prev = NULL; t->wait_q = NULL; t->wait_head = NULL; t->wait_lock = NULL;
-    while (t->joiners.head) waitq_pop_front(&t->joiners);
-    t->join_wl = 0; t->sleep_wl = 0; t->sleep_slot = NULL;
-    t->rq_next = NULL; t->tm_armed = 0; t->wait_timer = 0;
-    t->io_fd = -1; t->io_set = NULL; t->io_nset = 0;
+    sp_sched_fork_abandon(t);
     t->retval = sp_box_nil(); t->has_exc = 0;
     SP_ATOMIC_STORE(&t->park, SP_PK_RUN, __ATOMIC_RELAXED);
     SP_TH_SET_STATE(t, SP_TH_DEAD);
@@ -6405,6 +6496,7 @@ static void sp_sched_fork_child(void) {
     st->wl = 0; st->len = 0; st->ncancel = 0;
   }
   g_io_waiters = NULL;
+  g_nio_internal = 0; g_iow_own = 0;
   memset(g_cnt, 0, sizeof g_cnt);
   g_cnt_hi = 1;
   g_cnt_me = &g_cnt[0];
@@ -6462,6 +6554,61 @@ static void sp_sched_fork_child(void) {
 }
 #endif
 
+#if defined(SP_THREADS) && !defined(_WIN32) && !defined(__wasi__)
+/* The child of a fork made by a thread other than the main one: as in
+   CRuby, that thread goes on as the child's main thread, and the main
+   thread is gone with the rest. The child's one OS thread is the worker
+   that ran it, on the thread's own fiber; it becomes worker 0 and runs the
+   rest of the body as main does (its waits pump, a #raise or a signal aimed
+   at main is delivered on this fiber), with the thread's locals, name and
+   held Mutexes. Thread.current answers the main thread. When the body
+   ends, back in that worker's loop (run_thread_once), the child ends as the
+   program does (sp_sched_fork_heir_end). */
+static void sp_sched_fork_heir(sp_thread *self) {
+  sp_thread *m = &g_main_thread;
+  sp_sched_fork_abandon(m);
+  m->held = self->held; m->nheld = self->nheld; m->held_cap = self->held_cap;
+  self->held = NULL; self->nheld = 0; self->held_cap = 0;
+  for (int i = 0; i < m->nheld; i++) m->held[i]->owner = m;
+  m->tls = self->tls;
+  m->tvars = self->tvars;
+  m->name = self->name;
+  m->has_exc = 0; m->woken = 0; m->timer_expired = 0; m->in_trap = self->in_trap;
+  SP_ATOMIC_STORE(&m->preempt_request, 0, __ATOMIC_RELAXED);
+  SP_ATOMIC_STORE(&m->park, SP_PK_RUN, __ATOMIC_RELAXED);
+  SP_TH_SET_STATE(m, SP_TH_RUNNING);
+  SP_ATOMIC_STORE(&self->preempt_request, 0, __ATOMIC_RELAXED);
+  g_fork_heir = self;
+  g_main_root = sp_fiber_current;
+  g_current = m;
+  g_sched_home = NULL;
+  sp_worker_id = 0;
+  g_wslot[0].cur = m;
+}
+/* The forking thread's body ended in a fork child it is the main thread
+   of: the child ends there as the program does, through the at_exit hooks
+   with the status 0, or with the body's exception as an uncaught raise (an
+   `exit` names the status). */
+static void sp_sched_fork_heir_end(int locked, int raised, const char *ec, const char *em, void *eo) {
+  sp_thread *t = g_fork_heir;
+  if (locked) SCHED_UNLOCK();   /* (the worker loop's turn held it) */
+  g_current = &g_main_thread;
+  g_main_root = sp_fiber_current;
+  if (raised) {
+    /* the thread's own report first, as CRuby's thread still reports */
+    if (t->report_on_exception && !sp_exc_cls_matches(ec, "SystemExit")) {
+      t->has_exc = 1; t->exc_cls = ec; t->exc_msg = em; t->exc_obj = eo;
+      sp_thread_report(t);
+    }
+    sp_exc_top = 0;
+    sp_fiber_reraise(ec, em, eo);
+  }
+  sp_sched_drain_runnable();
+  int rc = sp_at_exit_run_fn ? sp_at_exit_run_fn(0) : 0;
+  sp_sched_drain();
+  exit(rc);
+}
+#endif
 void sp_sig_fork_child(void);   /* lib/sp_cold.c */
 #if !defined(_WIN32) && !defined(__wasi__)
 static int sp_fork_plain(void) {
@@ -6476,10 +6623,6 @@ int sp_sched_fork(void) {
   return -1;
 #elif defined(SP_THREADS)
   if (!g_workers_started && !g_sysmon_started) return sp_fork_plain();
-  /* the main thread goes on in the child; another thread has no worker 0
-     under it there to run on */
-  if (g_current != &g_main_thread || sp_worker_id != 0)
-    sp_raise_cls("NotImplementedError", "fork from a thread other than the main thread");
 #ifdef SP_CEXT
   sp_cext_lock();
 #endif
@@ -6500,8 +6643,11 @@ int sp_sched_fork(void) {
   pid_t pid = fork();
   int fork_errno = errno;
   if (pid == 0) {
+    sp_thread *self = g_current;
     sp_sig_fork_child();
     sp_sched_fork_child();
+    { extern void sp_sig_fork_child_threads(void); sp_sig_fork_child_threads(); }   /* lib/sp_cold.c */
+    if (self && self != &g_main_thread) sp_sched_fork_heir(self);
 #ifdef SP_CEXT
     sp_cext_unlock();
 #endif

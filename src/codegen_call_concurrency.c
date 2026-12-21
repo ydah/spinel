@@ -8,6 +8,7 @@
 #include "builtin_ops.h"
 #include "call_plan.h"
 #include "codegen_call_arms.h"
+#include "value_pos.h"
 
 int emit_op_thread_raise(Compiler *c, const BopCtx *x, Buf *b) {
   int recv = x->recv;
@@ -46,14 +47,13 @@ int emit_op_thread_tls(Compiler *c, const BopCtx *x, Buf *b) {
   if (((sp_streq(name, "[]") || sp_streq(name, "key?") || tv_get || tv_key) && argc == 1) ||
       ((sp_streq(name, "[]=") || tv_set) && argc == 2)) {
     int tt = ++g_tmp, tk = ++g_tmp, tv = ++g_tmp;
-    buf_printf(b, "({ sp_thread *_t%d = ", tt); emit_expr(c, recv, b);
-    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_RbVal _t%d = ", tt, tk); emit_boxed(c, argv[0], b);
-    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d);", tk);
+    buf_puts(b, "({ "); emit_root_ptr_node(c, "sp_thread", recv, tt, " ", b);
+    emit_root_boxed_node(c, argv[0], tk, "", b);
     if (argc == 2) {
-      buf_printf(b, " sp_RbVal _t%d = ", tv); emit_boxed(c, argv[1], b);
-      buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d);", tv);
+      buf_puts(b, " "); emit_root_boxed_node(c, argv[1], tv, "", b);
     }
-    buf_printf(b, " sp_Thread_tls_%s(_t%d, sp_thread_local_key(_t%d)",
+    buf_printf(b, " sp_Thread_%s_%s(_t%d, sp_thread_local_key(_t%d)",
+               (tv_get || tv_set || tv_key) ? "tvar" : "tls",
                argc == 2 ? "set" : (sp_streq(name, "[]") || tv_get) ? "get" : "key", tt, tk);
     if (argc == 2) buf_printf(b, ", _t%d", tv);
     buf_puts(b, "); })"); return 1;
@@ -68,20 +68,19 @@ int emit_op_mutex_sleep(Compiler *c, const BopCtx *x, Buf *b) {
   const int *argv = call_args(c->nt, x->id, &argc);
   TyKind st = argc == 1 ? repr_as_ty(c, argv[0]) : TY_NIL;
   int tm = ++g_tmp;
-  buf_printf(b, "({ sp_mutex *_t%d = ", tm); emit_expr(c, recv, b);
-  buf_printf(b, "; SP_GC_ROOT(_t%d); ", tm);   /* it may be the only reference while we park */
-  if (argc == 0) buf_printf(b, "sp_Mutex_sleep(_t%d, 0, 0.0); })", tm);
+  buf_puts(b, "({ "); emit_root_ptr_node(c, "sp_mutex", recv, tm, " ", b);   /* it may be the only reference while we park */
+  if (argc == 0) buf_printf(b, "sp_Mutex_sleep(_t%d, 0, SP_FLT(0.0)); })", tm);
   else if (ty_is_int_or_float(st)) {
-    buf_printf(b, "sp_Mutex_sleep(_t%d, 1, (double)(", tm); emit_expr(c, argv[0], b); buf_puts(b, ")); })");
+    buf_printf(b, "sp_Mutex_sleep(_t%d, 1, (sp_float)(", tm); emit_expr(c, argv[0], b); buf_puts(b, ")); })");
   }
   else if (st == TY_NIL) {
     buf_puts(b, "(void)("); emit_expr_for_effect(c, argv[0], b);
-    buf_printf(b, "); sp_Mutex_sleep(_t%d, 0, 0.0); })", tm);
+    buf_printf(b, "); sp_Mutex_sleep(_t%d, 0, SP_FLT(0.0)); })", tm);
   }
   else {   /* a boxed timeout: nil means none */
     int ta = ++g_tmp;
     buf_printf(b, "sp_RbVal _t%d = ", ta); emit_boxed(c, argv[0], b);
-    buf_printf(b, "; _t%d.tag == SP_TAG_NIL ? sp_Mutex_sleep(_t%d, 0, 0.0)"
+    buf_printf(b, "; _t%d.tag == SP_TAG_NIL ? sp_Mutex_sleep(_t%d, 0, SP_FLT(0.0))"
                   " : sp_Mutex_sleep(_t%d, 1, sp_poly_time_interval(_t%d)); })", ta, tm, tm, ta);
   }
   return 1;
@@ -149,12 +148,12 @@ int emit_op_condvar_wait(Compiler *c, const BopCtx *x, Buf *b) {
         TyKind tk = tr.as_ty;
         buf_printf(b, "; %s _timeout%d = ", oint_ctype(tk), timeout); emit_oint_expr(c, to_arg, tk, b);
         buf_printf(b, "; _timeout%d.nil ? sp_CondVar_wait(_t%d, _m%d) "
-                      ": sp_CondVar_wait_timeout(_t%d, _m%d, (double)_timeout%d.v); })",
+                      ": sp_CondVar_wait_timeout(_t%d, _m%d, (sp_float)_timeout%d.v); })",
                    timeout, t, m, t, m, timeout);
       }
       else {
         int timeout = ++g_tmp;
-        buf_printf(b, "; double _timeout%d = ", timeout); emit_float_expr(c, to_arg, b);
+        buf_printf(b, "; sp_float _timeout%d = ", timeout); emit_float_expr(c, to_arg, b);
         buf_printf(b, "; sp_CondVar_wait_timeout(_t%d, _m%d, _timeout%d); })",
                    t, m, timeout);
       }
@@ -330,18 +329,14 @@ int emit_poly_queue_timeout(Compiler *c, int id, Buf *b, const NodeTable *nt, co
   int push = !is_pop_shift(name) && !sp_streq(name, "deq");
   int pos = argc - 1, has_nb = pos == (push ? 2 : 1);
   int tr = ++g_tmp, tx = push ? ++g_tmp : -1, tn = has_nb ? ++g_tmp : -1, tt = ++g_tmp;
-  buf_printf(b, "({ sp_RbVal _t%d = ", tr); emit_boxed(c, recv, b);
-  buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); ", tr);
+  buf_puts(b, "({ "); emit_root_boxed_node(c, recv, tr, " ", b);
   if (push) {
-    buf_printf(b, "sp_RbVal _t%d = ", tx); emit_boxed(c, argv[0], b);
-    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); ", tx);
+    emit_root_boxed_node(c, argv[0], tx, " ", b);
   }
   if (has_nb) {
-    buf_printf(b, "sp_RbVal _t%d = ", tn); emit_boxed(c, argv[pos - 1], b);
-    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); ", tn);
+    emit_root_boxed_node(c, argv[pos - 1], tn, " ", b);
   }
-  buf_printf(b, "sp_RbVal _t%d = ", tt); emit_boxed(c, kwh >= 0 ? kwh : to_arg, b);
-  buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); ", tt);
+  emit_root_boxed_node(c, kwh >= 0 ? kwh : to_arg, tt, " ", b);
   char nbv[32];
   if (has_nb) snprintf(nbv, sizeof nbv, "_t%d", tn); else snprintf(nbv, sizeof nbv, "sp_box_nil()");
   Buf qv; memset(&qv, 0, sizeof qv);
@@ -392,7 +387,7 @@ static void emit_fiber_pass_rooted(Compiler *c, const char *fn, int recv, int ar
   else {
     int tf = ++g_tmp;
     char ft[32]; snprintf(ft, sizeof ft, "_t%d", tf);
-    buf_printf(b, "({ sp_Fiber *_t%d = %s; SP_GC_ROOT(_t%d); ", tf, rb.p ? rb.p : "NULL", tf);
+    buf_puts(b, "({ "); emit_root_ptr(b, "sp_Fiber", tf, rb.p, " ");
     emit_fiber_pass_call(c, fn, ft, argc, argv, b);
     buf_puts(b, "; })");
   }
@@ -454,7 +449,7 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
        raises CRuby's NoMethodError for a value that is not a Mutex. */
     Repr rtyr = repr_of(c, recv >= 0 ? recv : -1);
     TyKind rty = recv >= 0 ? rtyr.as_ty : TY_UNKNOWN;
-    int is_mx = recv >= 0 && (rty == TY_MUTEX || rty == TY_POLY) && g_ensure_depth < MAX_ENSURE_DEPTH;
+    int is_mx = recv >= 0 && (rty == TY_MUTEX || rty == TY_POLY) && g_cg.fn.ensure_depth < MAX_ENSURE_DEPTH;
     int mtmp = 0, eid = 0, has_retval = 0;
     buf_puts(b, "({ ");
     /* result temp is declared before the setjmp so it survives the block scope;
@@ -489,32 +484,38 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
          epilogue named fields this frame did not have (#7342) */
       buf_printf(b, "int _nxtf%d = 0; (void)_nxtf%d; void *_excobj%d = NULL; ", eid, eid, eid);
       emit_redo_region_open(b, eid, 0);
-      if (g_c_loop_depth > 0) buf_printf(b, "int _brkf%d = 0; (void)_brkf%d; ", eid, eid);
-      if (has_retval) {
-        /* a number slot holding its nil beside the value is the oint */
-        if (oint_kind(g_ret_type) && g_ret_oint) buf_printf(b, "%s _retv%d = %s; ", oint_ctype(g_ret_type), eid, oint_nil(g_ret_type));
-        else { emit_ctype_h(c, g_ret_type, g_ret_handle, b); buf_printf(b, " _retv%d = %s; ", eid, default_value_from_compiler(c, g_ret_type)); }
-      }
-      g_ensure_stack[g_ensure_depth++] = (EnsureCtx){ .lid = eid, .has_retval = has_retval, .exc_base = g_exc_frame_depth,
-                                                      .retv_ty = g_ret_type, .retv_h = g_ret_handle, .rescue_base = g_rescue_save_depth,
-                                                      .retv_o = g_ret_oint, .pr_track = 1, .pr_label = g_method_pr_label };
+      if (g_cg.loop.c_depth > 0) buf_printf(b, "int _brkf%d = 0; (void)_brkf%d; ", eid, eid);
+      emit_ensure_push(c, eid, has_retval, b, 0);
       buf_puts(b, "sp_exc_check_depth(); sp_exc_rootmark[sp_exc_top] = sp_gc_nroots; ");
       buf_puts(b, "sp_exc_msg[sp_exc_top] = 0; sp_exc_obj[sp_exc_top] = 0; sp_exc_top++; if (setjmp(sp_exc_stack[sp_exc_top-1]) == 0) { ");
-      g_exc_frame_depth++;
+      g_cg.fn.exc_frame_depth++;
+    }
+    /* (any other receiver is still evaluated: `Monitor.new` with monitor not required raises NameError there; and
+       a builtin value has no synchronize, NoMethodError before the block) */
+    else if (recv >= 0) {
+      int novalue = rty == TY_INT || rty == TY_FLOAT || rty == TY_STRING || rty == TY_SYMBOL || rty == TY_NIL ||
+                    rty == TY_BOOL || rty == TY_RANGE || ty_is_array(rty) || ty_is_hash(rty);
+      Buf rb = {0};
+      CgPre sv_pre = cg_pre_enter(b, 0);
+      if (novalue) emit_nomethod_raise(c, recv, 0, NULL, "synchronize", "0", NULL, &rb);
+      else if (!nt_is_lvar_or_ivar_read_kind(nt_kind(nt, recv)) && nt_kind(nt, recv) != NK_SelfNode) emit_expr_for_effect(c, recv, &rb);
+      cg_pre_leave(sv_pre);
+      if (rb.p && rb.p[0]) buf_printf(b, "(void)(%s); ", rb.p);
+      free(rb.p);
     }
     /* A `next` in the block answers synchronize's value and leaves the
        block, not the loop around it: the body runs in the do{}while(0) a
        collecting block's does, its value into the result temp (#8205).
        A body with a break of its own keeps the plain shape, whose break
        is the enclosing loop's. */
-    int via_next = fold_body_has_next(c, bdy) && !block_has_top_break(c, bdy);
+    int via_next = vp_first_jump(c->nt, bdy, VJ_NEXT) >= 0 && vp_first_jump(c->nt, bdy, VJ_BREAK) < 0;
     if (via_next) {
       char dest[32];
       int dv = rv;
       if (!scalar) { dv = ++g_tmp; buf_printf(b, "sp_RbVal _t%d = sp_box_nil(); (void)_t%d; ", dv, dv); }
       snprintf(dest, sizeof dest, "_t%d", dv);
       CgPre sv_pre = cg_pre_enter(b, 0);
-      emit_block_value_into(c, blk, dest, !scalar || rr.kind == RK_BOXED, 0);
+      emit_block_value_into(c, blk, dest, !scalar || rr.kind == RK_BOXED, BV_DEST_DEFAULT, 0);
       cg_pre_leave(sv_pre);
     }
     if (!via_next) emit_block_lead(c, bdy, bbn - 1, b, 0);
@@ -558,8 +559,8 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
       }
     }
     if (is_mx) {
-      EnsureCtx region = g_ensure_stack[--g_ensure_depth];
-      g_exc_frame_depth--;
+      EnsureCtx region = g_eh.ensure[--g_cg.fn.ensure_depth];
+      g_cg.fn.exc_frame_depth--;
       buf_printf(b, "sp_exc_top--; }\nelse { sp_exc_top--; sp_gc_nroots = sp_exc_rootmark[sp_exc_top]; if (sp_unwind_kind == SP_UNWIND_NONE) { _excf%d = 1; _excmsg%d = sp_exc_msg[sp_exc_top]; _exccls%d = sp_exc_cls[sp_exc_top]; _excobj%d = sp_exc_caught_obj(); } } ",
                  eid, eid, eid, eid);
       buf_printf(b, "_ensure%d: ; sp_Mutex_unlock(_t%d); ", eid, mtmp);
@@ -567,49 +568,29 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
       emit_redo_region_close(b, &region, 0);
       /* a deferred `next` or `break` a nested ensure handed up, passed on the
          way an ordinary ensure frame passes its own (codegen_stmt.c) */
-      if (g_ensure_depth > g_loop_ensure_base) {
-        EnsureCtx *o2 = &g_ensure_stack[g_ensure_depth - 1];
-        int fp2 = g_exc_frame_depth - o2->exc_base;
+      if (g_cg.fn.ensure_depth > g_cg.loop.ensure_base) {
+        EnsureCtx *o2 = &g_eh.ensure[g_cg.fn.ensure_depth - 1];
+        int fp2 = g_cg.fn.exc_frame_depth - o2->exc_base;
         buf_printf(b, "if (_nxtf%d) { _nxtf%d = 1; ", eid, o2->lid);
         if (fp2 > 0) buf_printf(b, "sp_exc_top -= %d; ", fp2);
         emit_rescue_pops_to(b, o2->rescue_base);
         buf_printf(b, "goto _ensure%d; } ", o2->lid);
       }
-      else if (g_c_loop_depth > 0) { buf_printf(b, "if (_nxtf%d) { ", eid); emit_loop_unwind(b); buf_puts(b, "continue; } "); }
-      if (g_c_loop_depth > 0 && g_ensure_depth > g_loop_ensure_base) {
-        EnsureCtx *o3 = &g_ensure_stack[g_ensure_depth - 1];
-        int fp3 = g_exc_frame_depth - o3->exc_base;
+      else if (g_cg.loop.c_depth > 0) { buf_printf(b, "if (_nxtf%d) { ", eid); emit_loop_unwind(b); buf_puts(b, "continue; } "); }
+      if (g_cg.loop.c_depth > 0 && g_cg.fn.ensure_depth > g_cg.loop.ensure_base) {
+        EnsureCtx *o3 = &g_eh.ensure[g_cg.fn.ensure_depth - 1];
+        int fp3 = g_cg.fn.exc_frame_depth - o3->exc_base;
         buf_printf(b, "if (_brkf%d) { _brkf%d = _brkf%d; ", eid, o3->lid, eid);
         if (fp3 > 0) buf_printf(b, "sp_exc_top -= %d; ", fp3);
         buf_printf(b, "goto _ensure%d; } ", o3->lid);
       }
-      else if (g_c_loop_depth > 0) {
-        int fpl = g_exc_frame_depth - g_loop_exc_base;
+      else if (g_cg.loop.c_depth > 0) {
+        int fpl = g_cg.fn.exc_frame_depth - g_cg.loop.exc_base;
         buf_printf(b, "if (_brkf%d) { ", eid);
         if (fpl > 0) buf_printf(b, "sp_exc_top -= %d; ", fpl);
         buf_printf(b, "sp_rescue_sp -= _brkf%d - 1; break; } ", eid);
       }
-      /* the deferred return, as a begin..ensure hands it on (codegen_stmt.c): to an
-         enclosing ensure of the method, else out through the method's exit, which
-         for a yielding method spliced at its call is the splice's, not the caller's */
-      emit_ensure_return(c, &region, eid, has_retval, b, 0);
-      if (g_ensure_depth > 0) {
-        /* nested inside another begin..ensure / synchronize: hand the unhandled
-           exception to the enclosing ensure. */
-        EnsureCtx *outer = &g_ensure_stack[g_ensure_depth - 1];
-        /* An intervening rescue owns the exception after the unlock, as
-           in the begin..ensure epilogue. Its still-live frame distinguishes
-           it from a direct handoff to the enclosing ensure. */
-        if (g_exc_frame_depth > outer->exc_base + 1 || outer->catches)
-          buf_printf(b, "if (_excf%d) { sp_pending_exc_obj = _excobj%d; sp_reraise_continues = 1; sp_raise_cls(_exccls%d, _excmsg%d); } ",
-                     eid, eid, eid, eid);
-        else
-          buf_printf(b, "if (_excf%d) { _excf%d = 1; _excmsg%d = _excmsg%d; _exccls%d = _exccls%d; _excobj%d = _excobj%d; sp_exc_top--; goto _ensure%d; } ",
-                     eid, outer->lid, outer->lid, eid, outer->lid, eid, outer->lid, eid, outer->lid);
-      }
-      else {
-        buf_printf(b, "if (_excf%d) { sp_pending_exc_obj = _excobj%d; sp_reraise_continues = 1; sp_raise_cls(_exccls%d, _excmsg%d); } ", eid, eid, eid, eid);
-      }
+      emit_ensure_exit(c, &region, b, 0);
     }
     if (scalar) buf_printf(b, "_t%d; })", rv);
     else buf_puts(b, "0; })");

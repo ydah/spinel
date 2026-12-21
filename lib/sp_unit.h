@@ -11,7 +11,7 @@
 
 #include "sp_gc.h"
 
-#define SP_UNIT_NHOOKS 64   /* (at least SP_UH_N in lib/sp_unit.c) */
+#define SP_UNIT_NHOOKS 96   /* (at least SP_UH_N in lib/sp_unit.c) */
 
 typedef struct sp_unit_rec {
   const char *name;

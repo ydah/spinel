@@ -105,10 +105,18 @@ static TyKind single_kind(BopKinds ks) {
   return k;
 }
 
+/* BOPE_TEMPLATE reads String receivers and $e operands as bytes, even
+   when a String slot stores a handle. Keep the declaration and unbox
+   together. BOPF_RET_HANDLE describes results independently. */
+static const TyTraits *template_input(TyKind k) {
+  static const TyTraits bytes = { .ctype = "const char *", .unbox = "sp_poly_unbox_s($e)" };
+  return k == TY_STRING ? &bytes : ty_traits_of(k);
+}
+
 /* Renders the unbox of `expr` into kind k. Answers 0 when k has no row. */
 static int unbox(Str *s, TyKind k, const char *expr) {
   if (k == TY_POLY) { str_puts(s, expr); return 1; }
-  const TyTraits *tr = ty_traits_of(k);
+  const TyTraits *tr = template_input(k);
   if (!tr || !tr->unbox) return 0;
   render(s, tr->unbox, expr);
   return 1;
@@ -171,6 +179,13 @@ static const char *expand(Str *s, const BuiltinOp *op, const Variant *v, int *oi
        raises the TypeError of CRuby, where the unbox of the compiler reads
        a String or a Symbol as a number */
     case 'i': case 'o': str_printf(s, "sp_poly_arg_int_chk(%s)", arg); break;
+    /* an Array mutator's index: the receiver in _t$t raises FrozenError
+       before the index converts */
+    case 'k':
+      if (!tn[0]) return "$k without _t$t";
+      str_printf(s, "({ if (_t%d && _t%d->frozen) sp_raise_frozen_array_at(_t%d, (int)recv.cls_id); "
+                 "sp_poly_arg_int_chk(%s); })", tn[0], tn[0], tn[0], arg);
+      break;
     case 'f': unbox(s, TY_FLOAT, arg); break;
     case 's': str_printf(s, "fx_bop_str(%s)", arg); break;
     case 'c': str_printf(s, "sp_poly_as_complex(%s)", arg); break;
@@ -271,7 +286,7 @@ static int parks(const char *body) {
   static const char *const names[] = {
     "sp_File_gets", "sp_File_getc", "sp_File_getbyte", "sp_File_readbyte", "sp_File_readchar",
     "sp_File_eof_p", "sp_File_read", "sp_File_flock", "sp_File_write", "sp_File_puts", "sp_File_putc",
-    "sp_File_syswrite", "sp_File_fcntl",
+    "sp_File_syswrite", "sp_File_fcntl", "sp_File_close(", "sp_File_close_half",
     "sp_File_pread", "sp_File_pwrite", "sp_File_open", "sp_io_copy_stream", "sp_io_select", "sp_io_wait",
     "sp_net_", "sp_sock_", "sp_addrinfo_",
     "sp_Thread_join", "sp_Thread_value", "sp_Thread_run", "sp_Thread_pass", "sp_Mutex_lock", "sp_Mutex_sleep",
@@ -338,7 +353,7 @@ int main(int argc, char **argv) {
       const Variant *v = &vs[j];
       const char *vname = ty_name(v->recv);
       const char *rname = (int)op->recv < 0 ? (op->recv == BOP_ANY_ARRAY ? "ANY_ARRAY" : "ANY_HASH") : vname;
-      const TyTraits *rt = ty_traits_of(v->recv);
+      const TyTraits *rt = template_input(v->recv);
       Str body = { 0 }, boxed = { 0 }, recv = { 0 };
       g_temp = 0;
       g_arg_kinds[0] = op->arg0;

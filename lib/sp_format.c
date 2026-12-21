@@ -119,8 +119,8 @@ sp_Complex sp_complex_polar(sp_float m, sp_float a, int m_is_f) {
   sp_Complex c;
   int mf = m_is_f ? 1 : 0;
   if (a == 0)      { c.re = m;  c.im = 0.0; c.fl = (unsigned char)((mf ? SP_CPLX_RE_F : 0) | SP_CPLX_IM_F); return c; }
-  if (a == M_PI_2) { c.re = 0.0; c.im = m;  c.fl = (unsigned char)(SP_CPLX_RE_F | (mf ? SP_CPLX_IM_F : 0)); return c; }
-  if (a == M_PI)   { c.re = -m; c.im = 0.0; c.fl = (unsigned char)((mf ? SP_CPLX_RE_F : 0) | SP_CPLX_IM_F); return c; }
+  if (a == (sp_float)M_PI_2) { c.re = 0.0; c.im = m;  c.fl = (unsigned char)(SP_CPLX_RE_F | (mf ? SP_CPLX_IM_F : 0)); return c; }
+  if (a == (sp_float)M_PI)   { c.re = -m; c.im = 0.0; c.fl = (unsigned char)((mf ? SP_CPLX_RE_F : 0) | SP_CPLX_IM_F); return c; }
   c.re = m * cos(a); c.im = m * sin(a); c.fl = SP_CPLX_RE_F | SP_CPLX_IM_F;
   return c;
 }
@@ -424,9 +424,9 @@ sp_Complex sp_complex_fdiv(sp_Complex a, sp_Complex b) {
 static sp_Complex sp_complex_polar_ff(sp_float x, sp_float y) {
   sp_Complex c; c.fl = SP_CPLX_RE_F | SP_CPLX_IM_F;
   if (x == 0.0 || y == 0.0) { c.re = x; c.im = 0.0; }
-  else if (y == M_PI) { c.re = -x; c.im = 0.0; }
-  else if (y == M_PI_2) { c.re = 0.0; c.im = x; }
-  else if (y == M_PI_2 + M_PI) { c.re = 0.0; c.im = -x; }
+  else if (y == (sp_float)M_PI) { c.re = -x; c.im = 0.0; }
+  else if (y == (sp_float)M_PI_2) { c.re = 0.0; c.im = x; }
+  else if (y == (sp_float)M_PI_2 + (sp_float)M_PI) {   /* (pi as Math::PI is, a float under SP_USE_FLOAT32) */ c.re = 0.0; c.im = -x; }
   else { c.re = x * cos(y); c.im = x * sin(y); }
   return c;
 }
@@ -751,7 +751,10 @@ sp_Rational sp_rational_new_i64(int64_t n, int64_t d) { return sp_rational_new_w
    zero: 0/<huge> is 0/1 and <huge>/0 is a ZeroDivisionError. */
 #define SP_RATW_TOP ((sp_rat_wide)1 << (sizeof(sp_rat_wide) * 8 - 2))
 #define SP_RATW_MAX (SP_RATW_TOP - 1 + SP_RATW_TOP)
-typedef struct { sp_rat_wide m; sp_rat_wide e; int ovf; } sp_str_to_r_q;
+/* (ib..ie, fb..fe and eb..ee are the text of the integer digits, the fraction
+   digits and the signed exponent, each NULL when the number has none; huge is
+   an exponent past the wide type) */
+typedef struct { sp_rat_wide m; sp_rat_wide e; int ovf, huge; const char *ib, *ie, *fb, *fe, *eb, *ee; } sp_str_to_r_q;
 static sp_rat_wide sp_str_to_r_step(sp_rat_wide m, sp_int add, sp_int mul, int *ovf) {
   if (*ovf) return m;
   if (m > (SP_RATW_MAX - add) / mul) { *ovf = 1; return m; }
@@ -801,17 +804,23 @@ static int sp_str_to_r_number(const char **pp, sp_str_to_r_q *q) {
   sp_int z = 0, nd = 0, fd = 0;
   sp_rat_wide e = 0;
   int ovf = 0, eneg = 0, ehuge = 0;
+  q->ib = q->ie = q->fb = q->fe = q->eb = q->ee = NULL;
   if (*p != '.') {
+    q->ib = p;
     p = sp_str_to_r_run(p, &m, &z, &nd, &ovf);
     if (!nd) return 0;
+    q->ie = p;
   }
   if (*p == '.') {
     p++;
+    q->fb = p;
     p = sp_str_to_r_run(p, &m, &z, &fd, &ovf);
-    if (!fd) goto scaled;
+    if (!fd) { q->fb = NULL; goto scaled; }
+    q->fe = p;
   }
   if ((*p == 'e' || *p == 'E') && p[1]) {
     p++;
+    const char *es = p;
     if (*p == '+') p++;
     else if (*p == '-') { eneg = 1; p++; }
     sp_rat_wide ev = 0;
@@ -819,6 +828,7 @@ static int sp_str_to_r_number(const char **pp, sp_str_to_r_q *q) {
     int eovf = 0;
     const char *t = sp_str_to_r_run(p, &ev, &ez, &ed, &eovf);
     if (ed) {
+      q->eb = es; q->ee = t;
       p = t;
       for (; ez > 0 && !eovf; ez--) ev = sp_str_to_r_step(ev, 0, 10, &eovf);
       if (eovf || ev > (SP_RATW_TOP >> 1)) {
@@ -831,14 +841,40 @@ static int sp_str_to_r_number(const char **pp, sp_str_to_r_q *q) {
   }
 scaled:
   *pp = p;
-  q->m = 0; q->e = 0; q->ovf = 0;
+  q->m = 0; q->e = 0; q->ovf = 0; q->huge = ehuge;
   if (m == 0 && !ovf) return 1;
   if (ovf || ehuge) { q->ovf = 1; return 1; }
   q->m = m;
   q->e = (sp_rat_wide)z - fd + (eneg ? -e : e);
   return 1;
 }
-sp_Rational sp_str_to_r(const char *s) {SP_GC_ROOT_STR(s);
+/* a number's text with no `_`, digits[.digits][e[sign]digits], at *o */
+static char *sp_str_to_r_q_text(const sp_str_to_r_q *q, char *o) {
+  const char *p;
+  if (!q->ib) *o++ = '0';
+  for (p = q->ib; p && p < q->ie; p++) if (*p != '_') *o++ = *p;
+  if (q->fb) { *o++ = '.'; for (p = q->fb; p < q->fe; p++) if (*p != '_') *o++ = *p; }
+  if (q->eb) { *o++ = 'e'; for (p = q->eb; p < q->ee; p++) if (*p != '_') *o++ = *p; }
+  return o;
+}
+/* The text String#to_r read, as the strict reader takes it ([-]number[/number]),
+   for a value past sp_int: --int-overflow=promote reads it into a big Rational
+   (sp_str_to_r_v). NULL for an exponent past the wide type, which stays the
+   RangeError. */
+static char *sp_str_to_r_text(const char *s, int neg, const sp_str_to_r_q *a, const sp_str_to_r_q *b) {
+  if (a->huge || (b && b->huge)) return NULL;
+  /* (the text of s less its `_`s, with a sign and a leading 0 a side may lack) */
+  char *t = sp_str_alloc(strlen(s) + 8), *o = t;
+  if (neg) *o++ = '-';
+  o = sp_str_to_r_q_text(a, o);
+  if (b) { *o++ = '/'; o = sp_str_to_r_q_text(b, o); }
+  *o = 0;
+  sp_str_set_len(t, (size_t)(o - t));
+  return t;
+}
+/* With `big`, a value past sp_int sets *big to its text (sp_str_to_r_text)
+   and answers 0/1, where sp_str_to_r raises RangeError. */
+sp_Rational sp_str_to_r_ex(const char *s, char **big) {SP_GC_ROOT_STR(s);
   if (!s) return sp_rational_new(0, 1);
   const char *p = s;
   while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v') p++;
@@ -851,7 +887,11 @@ sp_Rational sp_str_to_r(const char *s) {SP_GC_ROOT_STR(s);
   if (*p == '/') { const char *t = p + 1; hb = sp_str_to_r_number(&t, &b); }
   if (hb && !b.ovf && b.m == 0) sp_raise_cls("ZeroDivisionError", "divided by 0");
   if (!a.ovf && a.m == 0) return sp_rational_new(0, 1);
-  if (a.ovf || (hb && b.ovf)) sp_raise_cls("RangeError", "Rational out of sp_int range");
+#define SP_STR_TO_R_BIG() do { \
+    if (big && (*big = sp_str_to_r_text(s, neg, &a, hb ? &b : NULL)) != NULL) return sp_rational_new(0, 1); \
+    sp_raise_cls("RangeError", "Rational out of sp_int range"); \
+  } while (0)
+  if (a.ovf || (hb && b.ovf)) SP_STR_TO_R_BIG();
   sp_rat_wide n = a.m, d = 1;
   sp_rat_wide k = a.e;
   if (hb) {
@@ -875,18 +915,20 @@ sp_Rational sp_str_to_r(const char *s) {SP_GC_ROOT_STR(s);
     for (sp_rat_wide i = c2; i < kk && !ovf; i++) d = sp_str_to_r_step(d, 0, 2, &ovf);
     for (sp_rat_wide i = c5; i < kk && !ovf; i++) d = sp_str_to_r_step(d, 0, 5, &ovf);
   }
-  if (ovf) sp_raise_cls("RangeError", "Rational out of sp_int range");
+  if (ovf) SP_STR_TO_R_BIG();
   /* -INTPTR_MAX - 1 fits sp_int but not sp_rat_fit's symmetric range */
   sp_Rational r;
   if (sizeof(sp_rat_wide) > sizeof(sp_int) && neg && n - 1 == (sp_rat_wide)INTPTR_MAX) {
-    if (d > (sp_rat_wide)INTPTR_MAX) sp_raise_cls("RangeError", "Rational out of sp_int range");
+    if (d > (sp_rat_wide)INTPTR_MAX) SP_STR_TO_R_BIG();
     r.num = (sp_int)(-INTPTR_MAX - 1); r.den = (sp_int)d;
     return r;
   }
-  if (n > (sp_rat_wide)INTPTR_MAX || d > (sp_rat_wide)INTPTR_MAX) sp_raise_cls("RangeError", "Rational out of sp_int range");
+  if (n > (sp_rat_wide)INTPTR_MAX || d > (sp_rat_wide)INTPTR_MAX) SP_STR_TO_R_BIG();
+#undef SP_STR_TO_R_BIG
   r.num = neg ? -(sp_int)n : (sp_int)n; r.den = (sp_int)d;
   return r;
 }
+sp_Rational sp_str_to_r(const char *s) { return sp_str_to_r_ex(s, NULL); }
 sp_Rational sp_rational_add(sp_Rational a, sp_Rational b) {
   return sp_rational_new_wide(SP_RAT_ADD(SP_RAT_MUL(a.num, b.den), SP_RAT_MUL(b.num, a.den)),
                               SP_RAT_MUL(a.den, b.den));
@@ -937,7 +979,7 @@ sp_bool sp_rational_eq(sp_Rational a, sp_Rational b) {
   return a.num == b.num && a.den == b.den;
 }
 sp_float sp_rational_to_f(sp_Rational a) {
-  return (sp_float)a.num / (sp_float)a.den;
+  return (sp_float)((double)a.num / (double)a.den);   /* (a float's terms past 2**24 would round apart) */
 }
 /* 2^e as a wide integer, raising RangeError past the sp_int range. */
 static sp_rat_wide sp_rat_pow2(int e) {
@@ -958,8 +1000,11 @@ static sp_rat_wide sp_rat_pow2(int e) {
    answered a nearby fraction (1.0e-23 read 0). A magnitude past sp_int raises
    RangeError too, as the Integer it would be does. */
 sp_Rational sp_float_to_rational(sp_float f) {
-  if (isnan(f) || isinf(f)) sp_raise_cls("FloatDomainError", isnan(f) ? "NaN" : "Infinity");
+  /* (CRuby names the sign: -Infinity; Float#rationalize does not) */
+  if (isnan(f) || isinf(f)) sp_raise_cls("FloatDomainError", isnan(f) ? "NaN" : f < 0 ? "-Infinity" : "Infinity");
   if (f == 0.0) { sp_Rational z; z.num = 0; z.den = 1; return z; }
+  /* the one magnitude past sp_int whose negative fits */
+  if (f == (sp_float)INTPTR_MIN) { sp_Rational z; z.num = INTPTR_MIN; z.den = 1; return z; }
   int e;
   double m = frexp((double)f, &e);          /* f = m * 2^e, 0.5 <= |m| < 1 */
   for (int i = 0; i < 53 && m != floor(m); i++) { m *= 2.0; e--; }
@@ -994,23 +1039,47 @@ static void sp_simplest_pos(double lo, double hi, sp_rat_wide *np, sp_rat_wide *
   }
   *np = (sp_rat_wide)fl + 1; *dp = 1;                          /* fl+1 lies in [lo,hi] */
 }
-static sp_Rational sp_rationalize_interval(double lo, double hi) {
-  if (lo > hi) { double t = lo; lo = hi; hi = t; }
-  if (lo <= 0.0 && hi >= 0.0) { sp_Rational z; z.num = 0; z.den = 1; return z; }
-  int neg = 0;
-  if (hi < 0.0) { double t = -lo; lo = -hi; hi = t; neg = 1; } /* fold to positives */
-  /* Any p/q in [lo,hi] has p >= lo*q >= lo, so lo past sp_int can't fit and
-     floor(lo) would also overflow the (double->sp_rat_wide) cast below. */
-  if (lo > (double)INTPTR_MAX) sp_raise_cls("RangeError", "Rational out of sp_int range");
-  sp_rat_wide n, d;
-  sp_simplest_pos(lo, hi, &n, &d);
-  if (neg) n = -n;
-  return sp_rational_new_wide(n, d);
-}
+/* Float#rationalize(eps), as CRuby's float_rationalize and
+   rb_flt_rationalize_with_prec: on the magnitude x of f, the ends are
+   a = x - |eps| and b = x + |eps|. Equal ends answer x's exact value (to_r);
+   otherwise nurat_rationalize_internal starts from ceil(a), so an a that is
+   not finite raises FloatDomainError, and an a at or below 0 answers
+   ceil(a) itself (1.5.rationalize(10) is (-8/1), not 0). */
 sp_Rational sp_float_rationalize(sp_float f, sp_float eps) {
   if (isnan(f) || isinf(f)) sp_raise_cls("FloatDomainError", isnan(f) ? "NaN" : "Infinity");
+  int neg = f < 0.0;
+  double x = neg ? -(double)f : (double)f;
   double e = eps < 0 ? -eps : eps;
-  return sp_rationalize_interval((double)f - e, (double)f + e);
+  double a = x - e, b = x + e;
+  if (a == b) return sp_float_to_rational(f);
+  if (isnan(a) || isinf(a)) sp_raise_cls("FloatDomainError", isnan(a) ? "NaN" : "-Infinity");
+  sp_rat_wide n, d;
+  if (a <= 0.0) {
+    /* ceil(a) < b, as b > 0 */
+    double c = ceil(a);
+    if (c < (double)INTPTR_MIN) sp_raise_cls("RangeError", "Rational out of sp_int range");
+    n = (sp_rat_wide)c; d = 1;
+  }
+  else {
+    /* Any p/q in [a,b] has p >= a*q >= a, so a past sp_int can't fit and
+       floor(a) would also overflow the (double->sp_rat_wide) cast. */
+    if (a > (double)INTPTR_MAX) sp_raise_cls("RangeError", "Rational out of sp_int range");
+    sp_simplest_pos(a, b, &n, &d);
+  }
+  if (neg && n == (sp_rat_wide)INTPTR_MIN) sp_raise_cls("RangeError", "Rational out of sp_int range");
+  return sp_rational_new_wide(neg ? -n : n, d);
+}
+/* Rational#rationalize(eps) on the Float path: CRuby answers self when the
+   ends are equal. A Float eps makes the ends Floats, equal when eps is too
+   small to move self's Float value. An exact eps (Integer, Rational) leaves
+   them equal only at 0; one too small for a Float interval answers the
+   simplest rational with self's Float value, not that Float's exact value. */
+sp_Rational sp_rational_rationalize(sp_Rational r, sp_float eps, int exact_eps) {
+  sp_float f = sp_rational_to_f(r);
+  double x = fabs(f), e = fabs((double)eps);
+  if (exact_eps && e == 0.0) return r;
+  if (x - e == x + e) return exact_eps ? sp_float_rationalize0(f) : r;
+  return sp_float_rationalize(f, eps);
 }
 /* No-arg rationalize: simplest rational that round-trips to this exact double,
    i.e. lying in the half-ulp interval around f. */
@@ -1025,15 +1094,15 @@ sp_Rational sp_float_rationalize0(sp_float f) {
   if (isnan(f) || isinf(f)) sp_raise_cls("FloatDomainError", isnan(f) ? "NaN" : "Infinity");
   if (f == 0.0) { sp_Rational z; z.num = 0; z.den = 1; return z; }
   int neg = f < 0.0;
-  double x = neg ? -(double)f : (double)f;
-  double v = x;
+  sp_float x = neg ? -(sp_float)f : (sp_float)f;
+  double v = x;   /* (the convergents of the float itself, worked out in double) */
   sp_rat_wide h0 = 1, h1 = 0, k0 = 0, k1 = 1;  /* convergent num/den recurrences */
   sp_rat_wide num = 0, den = 1;
   int found = 0;
   for (int i = 0; i < 64 && !found; i++) {
     /* floor(v) out of sp_rat_wide range would make the cast below UB; any such
        convergent exceeds INTPTR_MAX anyway, so bail to the exact-ratio fallback. */
-    if (v > (double)INTPTR_MAX) break;
+    if (v >= -(double)INTPTR_MIN) break;
     sp_rat_wide a = (sp_rat_wide)floor(v);
     /* guard the convergent against sp_int overflow before forming it (all in
        integer arithmetic: a*h0 + h1 <= INTPTR_MAX). */
@@ -1043,7 +1112,7 @@ sp_Rational sp_float_rationalize0(sp_float f) {
     sp_rat_wide h = a * h0 + h1;
     sp_rat_wide k = a * k0 + k1;
     num = h; den = k;
-    if (k != 0 && (double)h / (double)k == x) { found = 1; break; }
+    if (k != 0 && (sp_float)((double)h / (double)k) == x) { found = 1; break; }   /* (a float's h and k past 2**24 would round apart) */
     h1 = h0; h0 = h; k1 = k0; k0 = k;
     double frac = v - a;
     if (frac == 0.0) break;

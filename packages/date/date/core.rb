@@ -12,6 +12,10 @@ class Date
   class << self
     # Same as Date.new.
     def civil(year = -4712, month = 1, day = 1, start = ITALY)
+      civil_date(year, month, day, validated_start(start), true)
+    end
+
+    private def civil_date(year, month, day, start, keep_fraction)
       if Integer === year && Integer === month && Integer === day &&
          month >= 1 && month <= 12 && day >= 1 && day <= 28
         # Days 1..28 exist in every month of both the Julian and Gregorian
@@ -34,7 +38,7 @@ class Date
           # civil_fallback, which raises "invalid date".
         end
       end
-      civil_fallback(year, month, day, start)
+      civil_fallback(year, month, day, start, keep_fraction)
     end
 
     # call-seq:
@@ -58,7 +62,9 @@ class Date
     # See argument {start}[rdoc-ref:language/calendars.rdoc@Argument+start].
     #
     # Related: Date.jd.
-    alias_method :new, :civil
+    def new(year = -4712, month = 1, day = 1, start = ITALY)
+      civil_date(year, month, day, validated_start(start), false)
+    end
 
     # call-seq:
     #   Date.valid_civil?(year, month, mday, start = Date::ITALY) -> true or false
@@ -75,9 +81,13 @@ class Date
     # Related: Date.jd, Date.new.
     def valid_civil?(year, month, day, start = ITALY)
       return false unless year.is_a?(Numeric) && month.is_a?(Numeric) && day.is_a?(Numeric)
-      !!internal_valid_civil?(year, month, day, start)
+      !!internal_valid_civil?(year, month, day, predicate_start(start, year))
     end
-    alias_method :valid_date?, :valid_civil?
+
+    def valid_date?(year, month, day, start = ITALY)
+      return false unless year.is_a?(Numeric) && month.is_a?(Numeric) && day.is_a?(Numeric)
+      !!internal_valid_civil?(year, month, day, predicate_start(start, year))
+    end
 
     # call-seq:
     #   Date.jd(jd = 0, start = Date::ITALY) -> date
@@ -104,10 +114,11 @@ class Date
     #
     # Related: Date.new.
     def jd(jd = 0, start = ITALY)
-      jd = convert_numeric_to_int(jd, "jd")
+      jd, fraction = split_fractional_day(jd, "jd")
+      start = validated_start(start)
       obj = allocate
       obj.__send__(:initialize, jd, start)
-      obj
+      fraction ? obj.__send__(:_plus_fraction, fraction) : obj
     end
 
     # call-seq:
@@ -121,8 +132,10 @@ class Date
     # See argument {start}[rdoc-ref:language/calendars.rdoc@Argument+start].
     #
     # Related: Date.jd.
-    def valid_jd?(jd, _start = ITALY)
-      jd.is_a?(Numeric)
+    def valid_jd?(jd, start = ITALY)
+      return false unless jd.is_a?(Numeric)
+      validated_start(start)
+      true
     end
 
     # call-seq:
@@ -185,6 +198,7 @@ class Date
     #
     # Related: Date.jd, Date.new.
     def ordinal(year = -4712, yday = 1, start = ITALY)
+      start = validated_start(start)
       if Integer === year && Integer === yday && yday >= 1 && yday <= 365
         jd1 = civil_to_jd(year, 1, 1, start)
         jd = jd1 + yday - 1
@@ -194,11 +208,12 @@ class Date
           return new_from_jd(jd, start)
         end
       end
-      yday = convert_numeric_to_int(yday, "yday")
+      yday, fraction = split_fractional_day(yday, "yday")
       year = convert_numeric_to_int(year, "year")
       jd = internal_valid_ordinal?(year, yday, start)
       raise Date::Error, "invalid date" unless jd
-      new_from_jd(jd, start)
+      date = new_from_jd(jd, start)
+      fraction ? date.__send__(:_plus_fraction, fraction) : date
     end
 
     # call-seq:
@@ -215,7 +230,7 @@ class Date
     # Related: Date.jd, Date.ordinal.
     def valid_ordinal?(year, day, start = ITALY)
       return false unless year.is_a?(Numeric) && day.is_a?(Numeric)
-      !!internal_valid_ordinal?(year, day, start)
+      !!internal_valid_ordinal?(year, day, predicate_start(start, year))
     end
 
     # call-seq:
@@ -261,6 +276,7 @@ class Date
     #
     # Related: Date.jd, Date.new, Date.ordinal.
     def commercial(cwyear = -4712, cweek = 1, cwday = 1, start = ITALY)
+      start = validated_start(start)
       if Integer === cwyear && Integer === cweek && Integer === cwday &&
          cweek >= 1 && cweek <= 52 && cwday >= 1 && cwday <= 7
         # ISO 8601: every normal year has at least 52 weeks, but the
@@ -269,12 +285,13 @@ class Date
         jd = commercial_to_jd(cwyear, cweek, cwday, start)
         return new_from_jd(jd, start) if jd < commercial_to_jd(cwyear + 1, 1, 1, start)
       end
-      cwday  = convert_numeric_to_int(cwday, "cwday")
+      cwday, fraction = split_fractional_day(cwday, "cwday")
       cweek  = convert_numeric_to_int(cweek, "cweek")
       cwyear = convert_numeric_to_int(cwyear, "year")
       jd = internal_valid_commercial?(cwyear, cweek, cwday, start)
       raise Date::Error, "invalid date" unless jd
-      new_from_jd(jd, start)
+      date = new_from_jd(jd, start)
+      fraction ? date.__send__(:_plus_fraction, fraction) : date
     end
 
     # call-seq:
@@ -293,7 +310,7 @@ class Date
     # Related: Date.jd, Date.commercial.
     def valid_commercial?(year, week, day, start = ITALY)
       return false unless year.is_a?(Numeric) && week.is_a?(Numeric) && day.is_a?(Numeric)
-      !!internal_valid_commercial?(year, week, day, start)
+      !!internal_valid_commercial?(year, week, day, predicate_start(start, year))
     end
 
     # call-seq:
@@ -306,6 +323,7 @@ class Date
     # See argument {start}[rdoc-ref:language/calendars.rdoc@Argument+start].
     #
     def today(start = ITALY)
+      start = validated_start(start)
       t = Time.now
       jd = civil_to_jd(t.year, t.mon, t.mday, start)
       new_from_jd(jd, start)
@@ -322,6 +340,31 @@ class Date
 
     private
 
+    def validated_start(start)
+      raise TypeError, "no implicit conversion to float from string" if start.is_a?(String)
+      sg = Float(start)
+      return sg if sg.infinite? || (sg >= 2298874 && sg <= 2426355)
+
+      warn("invalid start is ignored", uplevel: 2) if $VERBOSE
+      2299161.0
+    end
+
+    # The start a valid_* predicate uses: an invalid start is ignored with the
+    # warning, and the year decides the calendar as date_core.c guess_style does
+    # (Julian before 1582, proleptic Gregorian after).
+    def predicate_start(start, year)
+      raise TypeError, "no implicit conversion to float from string" if start.is_a?(String)
+      sg = Float(start)
+      return sg if sg.infinite? || (sg >= 2298874 && sg <= 2426355)
+
+      warn("invalid start is ignored", uplevel: 2) if $VERBOSE
+      if Integer === year && year.abs < 4611686018427387904
+        year < 1582 ? Float::INFINITY : -Float::INFINITY
+      else
+        year > 0 ? -Float::INFINITY : Float::INFINITY
+      end
+    end
+
     # Convert a Numeric argument to an Integer. Rejects non-Numeric input up
     # front: a bare Integer() conversion would coerce numeric-looking strings
     # such as "0xa", so require a Numeric here and raise TypeError otherwise.
@@ -332,13 +375,39 @@ class Date
       Integer(obj)
     end
 
-    def civil_fallback(year, month, day, start)
-      day   = convert_numeric_to_int(day, "day")
+    def split_fractional_day(day, field)
+      return [day, nil] if Integer === day
+      raise TypeError, "invalid #{field} (not numeric)" unless Numeric === day
+      if Float === day
+        whole = day.floor
+        nanos = float_fraction_nanos(day - whole)
+        return [whole, Rational(1)] if nanos >= 86_400_000_000_000
+        return [whole, nanos == 0 ? nil : Rational(nanos, 86_400_000_000_000)]
+      end
+      rational = day.to_r
+      whole = rational.floor
+      fraction = rational - whole
+      [whole, fraction.zero? ? nil : fraction]
+    end
+
+    # The whole nanoseconds of the day for the Float fraction fr (0 <= fr < 1),
+    # as the C extension computes them: the seconds in a Float, then the
+    # nanoseconds of the remainder rounded half away from zero.
+    def float_fraction_nanos(fr)
+      secs = fr * 86400.0
+      whole = secs.floor
+      whole * 1_000_000_000 + ((secs - whole) * 1e9).round
+    end
+
+    def civil_fallback(year, month, day, start, keep_fraction)
+      day, fraction = split_fractional_day(day, "day")
       month = convert_numeric_to_int(month, "month")
       year  = convert_numeric_to_int(year, "year")
       jd = internal_valid_civil?(year, month, day, start)
       raise Date::Error, "invalid date" unless jd
-      new_from_jd(jd, start)
+      date = new_from_jd(jd, start)
+      return date.__send__(:_plus_fraction, fraction) if fraction && keep_fraction
+      date
     end
 
     # ---------------------------------------------------------------------------
@@ -567,15 +636,6 @@ class Date
       obj = allocate
       obj.__send__(:initialize, jd, sg, year, month, day, df)
       obj
-    end
-
-    # Parse offset string like "+09:00", "-07:30", "Z" to seconds.
-    def offset_str_to_sec(str)
-      # Use the full date_zone_to_diff port so named zones (JST, PST, ...),
-      # hour-only forms (+09, +9) and the out-of-range check are handled; an
-      # unrecognized or out-of-range zone yields 0, which the C extension
-      # treats as no offset.
-      sp_zone_to_diff(str) || 0
     end
 
   end
@@ -845,7 +905,8 @@ class Date
     obj = self.class.allocate
     # Store the cutover as a Float so #start/#hash/marshal stay consistent
     # (see #initialize).
-    obj.set_jd_start(@jd, Float(start.to_f))
+    obj.set_jd_start(@jd, self.class.__send__(:validated_start, start))
+    obj.__send__(:set_day_fraction, @day_fraction)
     obj
   end
 
@@ -977,10 +1038,10 @@ class Date
   def <=>(other)
     case other
     when Date
-      d = @jd <=> other.jd
-      d != 0 ? d : day_fraction <=> other.day_fraction
+      utc_parts <=> other.__send__(:utc_parts)
     when Numeric
-      ajd <=> other
+      cmp = ajd <=> other
+      cmp <=> 0 unless cmp.nil?
     else
       nil
     end
@@ -990,11 +1051,17 @@ class Date
   # and #=== are defined explicitly.
 
   def eql?(other)
-    other.is_a?(Date) && @jd == other.jd && day_fraction == other.day_fraction
+    other.is_a?(Date) && utc_parts == other.__send__(:utc_parts)
+  end
+
+  private def utc_parts
+    seconds = day_fraction * 86400
+    whole = seconds.floor
+    [@jd, whole, Rational(seconds - whole)]
   end
 
   def hash
-    [@jd, @start].hash
+    utc_parts.hash
   end
 
   # call-seq:
@@ -1150,7 +1217,7 @@ class Date
   #   d2 = d1 >> -1 # => #<Date: 2001-01-28>
   #
   def >>(n)
-    self.class.__send__(:new_from_jd, month_shifted_jd(n), @start)
+    self.class.__send__(:new_from_jd, month_shifted_jd(n), @start, nil, nil, nil, @day_fraction)
   end
 
   # Julian Day number of the date +n+ months from self, clamping the day to the
@@ -1297,7 +1364,7 @@ class Date
   # Returns an Enumerator if no block is given.
   def step(limit, step = 1)
     return to_enum(:step, limit, step) unless block_given?
-    if Integer === step && instance_of?(Date) && limit.instance_of?(Date)
+    if Integer === step && instance_of?(Date) && limit.instance_of?(Date) && !@day_fraction && limit.day_fraction == 0
       raise ArgumentError, "step can't be 0" if step == 0
       limit_jd = limit.jd
       sg = @start
@@ -1345,7 +1412,7 @@ class Date
   # Equivalent to #step with arguments +max+ and +1+.
   def upto(max, &block)
     return to_enum(:upto, max) unless block_given?
-    if instance_of?(Date) && max.instance_of?(Date)
+    if instance_of?(Date) && max.instance_of?(Date) && !@day_fraction && max.day_fraction == 0
       jd = @jd
       max_jd = max.jd
       sg = @start
@@ -1366,7 +1433,7 @@ class Date
   # Equivalent to #step with arguments +min+ and <tt>-1</tt>.
   def downto(min, &block)
     return to_enum(:downto, min) unless block_given?
-    if instance_of?(Date) && min.instance_of?(Date)
+    if instance_of?(Date) && min.instance_of?(Date) && !@day_fraction && min.day_fraction == 0
       jd = @jd
       min_jd = min.jd
       sg = @start
@@ -1401,7 +1468,7 @@ class Date
   #   Date.new(2001, 2, 3).to_datetime # => #<DateTime: 2001-02-03T00:00:00+00:00>
   #
   def to_datetime
-    DateTime.new(year, month, day, 0, 0, 0, 0, @start)
+    DateTime.__send__(:_new_dt_from_jd_time, @jd, 0, 0, 0, 0, 0, @start)
   end
 
   # call-seq:
@@ -1439,6 +1506,7 @@ class Date
     @year          = other.copied_year
     @month         = other.copied_month
     @day           = other.copied_day
+    internal_civil
   end
 
   protected
@@ -1461,19 +1529,27 @@ class Date
     self
   end
 
+  # Sets the fraction of the day of a Date allocate made.
+  def set_day_fraction(fraction)
+    @day_fraction = fraction
+    self
+  end
+
   public
 
   # :nodoc:
   def marshal_dump
     # 6-element format: [nth, jd, df, sf, of, sg]
-    # df = seconds into day (Integer), sf = sub-second fraction (Rational)
+    # df = seconds into day (Integer), sf = sub-second fraction in nanoseconds
+    nth, jd = @jd.divmod(CM_PERIOD)
     if @day_fraction
       total_sec = @day_fraction * 86400
       df_int = total_sec.floor
-      sf = total_sec - df_int
-      [0, @jd, df_int, sf, 0, @start]
+      sf = (total_sec - df_int) * 1_000_000_000
+      sf = sf.numerator if sf.denominator == 1
+      [nth, jd, df_int, sf, 0, @start]
     else
-      [0, @jd, 0, 0, 0, @start]
+      [nth, jd, 0, 0, 0, @start]
     end
   end
 
@@ -1495,10 +1571,16 @@ class Date
       initialize(jd, sg, nil, nil, nil, df == 0 ? nil : df)
     when 6
       # Current format: [nth, jd, df, sf, of, sg]
-      _nth, jd, df, sf, _of, sg = array
+      nth, jd, df, sf, _of, sg = array
+      jd = if nth < 0
+             (nth + 1) * CM_PERIOD + (jd - CM_PERIOD)
+           else
+             nth * CM_PERIOD + jd
+           end
       sg = normalize_start(sg)
       if df != 0 || sf != 0
-        initialize(jd, sg, nil, nil, nil, (Rational(df) + sf) / 86400)
+        sf_r = sf.is_a?(Rational) ? (sf / 1_000_000_000) : Rational(sf.to_i, 1_000_000_000)
+        initialize(jd, sg, nil, nil, nil, (Rational(df) + sf_r) / 86400)
       else
         initialize(jd, sg)
       end
@@ -1630,7 +1712,7 @@ class Date
       "#{ABBR_DAYNAMES[w]}, #{@day} #{ABBR_MONTHNAMES[@month]} #{y_s} 00:00:00 +0000"
     else
       pad2 = Date.__send__(:sp_pad2)
-      "#{ABBR_DAYNAMES[w]}, #{@day} #{ABBR_MONTHNAMES[@month]} #{y_s} #{pad2[internal_hour]}:#{pad2[internal_min]}:#{pad2[internal_sec]} +0000"
+      "#{ABBR_DAYNAMES[w]}, #{@day} #{ABBR_MONTHNAMES[@month]} #{y_s} #{pad2[internal_hour]}:#{pad2[internal_min]}:#{pad2[internal_sec]} #{strftime_zoff}"
     end
   end
   alias_method :rfc822, :rfc2822
@@ -1644,16 +1726,18 @@ class Date
   #   Date.new(2001, 2, 3).httpdate # => "Sat, 03 Feb 2001 00:00:00 GMT"
   #
   def httpdate
+    return new_offset(0).__send__(:format_httpdate) if of_seconds != 0
+
+    format_httpdate
+  end
+
+  private def format_httpdate
     internal_civil unless @year
     w = (@jd + 1) % 7
     y = @year
     y_s = y >= 1000 ? y.to_s : (y >= 0 ? format('%04d', y) : format('-%04d', -y))
     pad2 = Date.__send__(:sp_pad2)
-    if instance_of?(Date)
-      "#{ABBR_DAYNAMES[w]}, #{pad2[@day]} #{ABBR_MONTHNAMES[@month]} #{y_s} 00:00:00 GMT"
-    else
-      "#{ABBR_DAYNAMES[w]}, #{pad2[@day]} #{ABBR_MONTHNAMES[@month]} #{y_s} #{pad2[internal_hour]}:#{pad2[internal_min]}:#{pad2[internal_sec]} GMT"
-    end
+    "#{ABBR_DAYNAMES[w]}, #{pad2[@day]} #{ABBR_MONTHNAMES[@month]} #{y_s} #{strftime_hms} GMT"
   end
 
   # call-seq:
@@ -1672,7 +1756,7 @@ class Date
     pad2 = Date.__send__(:sp_pad2)
     md = "#{pad2[m]}.#{pad2[d]}"
     if jd >= 2458605       # Reiwa (2019-05-01)
-      "R#{pad2[@year - 2018]}.#{md}"
+      "R#{format('%02d', @year - 2018)}.#{md}"
     elsif jd >= 2447535    # Heisei (1989-01-08)
       "H#{pad2[@year - 1988]}.#{md}"
     elsif jd >= 2424875    # Showa (1926-12-25)
@@ -1731,7 +1815,12 @@ class Date
   #   # => "#<Date: 2001-02-03 ((2451944j,0s,0n),+0s,2299161j)>"
   #
   def inspect
-    "#<Date: #{to_s} ((#{@jd}j,0s,0n),+0s,#{inspect_sg}j)>"
+    seconds = day_fraction * 86400
+    whole = seconds.floor
+    nanos = (seconds - whole) * 1_000_000_000
+    nanos = nanos.numerator if nanos.denominator == 1
+    nanos = "(#{nanos})" if Rational === nanos
+    "#<Date: #{to_s} ((#{@jd}j,#{whole}s,#{nanos}n),+0s,#{inspect_sg}j)>"
   end
 
   # Format the start (cutover) for #inspect: "Inf"/"-Inf" for the infinite
@@ -1774,9 +1863,9 @@ class Date
   end
 
   def initialize(jd, sg, year = nil, month = nil, day = nil, df = nil)
-    jd = Integer(jd)
+    jd_i = Integer(jd)
     start = Float(sg.to_f)
-    @jd            = jd
+    @jd            = jd_i
     # Store the cutover as a Float. Keeps #start, #hash and marshal output
     # consistent regardless of whether the caller passed an Integer (e.g. ITALY)
     # or a Float sentinel.

@@ -58,10 +58,6 @@ typedef struct {
   unsigned char frozen;        /* Object#freeze; kept here, not in the GC header,
                                   because the standard streams are static storage
                                   with no header to flip (sp_io_stdout) */
-  unsigned char wnonblock;     /* the descriptor is O_NONBLOCK: a pipe's write
-                                  end, as the runtime set it; with own_buf, as
-                                  last found (sp_io_own_nb). 0 not asked,
-                                  1 yes, 2 no or could not (#4307) */
   unsigned char wown;          /* the program made this write end (IO.pipe), so
                                   its open file is the program's own: only then
                                   does sp_sock_write set O_NONBLOCK on it, as an
@@ -109,10 +105,13 @@ typedef struct {
                                   of fd so close/fin never touch the caller's
                                   descriptor; this carries the ORIGINAL fd (+1,
                                   0 = unset) so #fileno answers it (#4208) */
-  unsigned int wgen;           /* sp_io_child_fds_gen when wnonblock was last
-                                  asked: a spawn since then may have handed
-                                  the descriptor to a child and cleared the
-                                  flag (give_blocking, sp_process.c) */
+  unsigned int wown_gen;       /* sp_io_child_fds_gen when this wown pipe write
+                                  end was created (0 when !wown) */
+  unsigned int wnb_gen;        /* packed (sp_io_nb_clear_gen << 2) | state,
+                                  accessed atomically: low 2 bits are 0 not
+                                  asked, 1 O_NONBLOCK, 2 blocking (#4307);
+                                  upper 30 bits are sp_io_nb_clear_gen when
+                                  the flag was last checked or made */
   unsigned int uses;           /* the threads inside a descriptor read or write
                                   of this handle right now, with the top bit set
                                   once #close has begun. The FILE and its
@@ -127,6 +126,8 @@ typedef struct {
                                   describes the open file after the path
                                   names another and after the stream closes
                                   (sp_io_stat_handle, sp_cold.c) */
+  int popen_pid;               /* IO.popen without a block: the child the
+                                  close reaps, setting $? (0 for none) */
 } sp_File;
 
 sp_RbVal sp_File_timeout(sp_File *f);
@@ -318,6 +319,31 @@ static inline size_t sp_io_pending(sp_File *f) {
   if (fp->_ub._base && fp->_ur > 0) n += (size_t)fp->_ur;
 #endif
   return n;
+#elif defined(__ANDROID__)
+  /* bionic's FILE is opaque, but it is BSD stdio's, with a layout bionic
+     keeps for the NDK (libc/stdio/local.h): as on NetBSD, _ext points to the
+     ungetc buffer _ub, and while it is in use _r counts its bytes and _ur
+     the buffered bytes after them */
+  struct sp_sbuf { unsigned char *_base; size_t _size; };
+  const struct {
+    unsigned char *_p;
+    int _r, _w;
+#if defined(__LP64__)
+    int _flags, _file;
+#else
+    short _flags, _file;
+#endif
+    struct sp_sbuf _bf;
+    int _lbfsize;
+    void *_cookie, *_close, *_read, *_seek, *_write;
+    struct sp_sbuf _ext;
+    unsigned char *_up;
+    int _ur;
+  } *bsd = (const void *)fp;
+  size_t n = bsd->_r > 0 ? (size_t)bsd->_r : 0;
+  const struct sp_sbuf *ub = (const struct sp_sbuf *)bsd->_ext._base;
+  if (ub && ub->_base && bsd->_ur > 0) n += (size_t)bsd->_ur;
+  return n;
 #else
   return __freadahead(fp);   /* musl */
 #endif
@@ -377,8 +403,11 @@ sp_oint sp_sock_connect_nb(sp_File *f, const char *host, sp_int port, sp_bool ex
 sp_oint sp_sock_connect_nb_sa(sp_File *f, const char *sa, sp_int salen,
                                  sp_bool exc);
 sp_bool sp_io_is_a(sp_File *f, const char *cls);
+/* A removed entry passes lookup on. An undef stops it, including
+   builtin fallback. Other keys name the selected class. */
+enum { SP_IO_PICK_REMOVED = -2, SP_IO_PICK_INHERIT = -1, SP_IO_PICK_UNDEF = 0x7ffffffe, SP_IO_PICK_MISS = 0x7fffffff };
 /* Of the reopened IO classes names[] (NULL-ended), the one nearest the
-   handle's kind up its class chain: its idx[] entry, or 0x7fffffff. */
+   handle's kind up its class chain: its idx[] entry, or SP_IO_PICK_MISS. */
 int sp_io_pick_class(sp_File *f, const char *const *names, const int *idx);
 sp_bool sp_io_instance_of(sp_File *f, const char *cls);
 sp_File *sp_sock_udp_new(sp_int family);
@@ -427,6 +456,7 @@ sp_int sp_sock_send(sp_File *f, const char *data, sp_int len, sp_int flags, cons
 sp_int sp_sock_send_sa(sp_File *f, const char *data, sp_int len, sp_int flags, const char *sa);
 sp_int sp_sock_shutdown(sp_File *f, sp_int how);
 sp_int sp_sock_const(const char *n);
+sp_int sp_sock_const_get(const char *name);
 sp_bool sp_sock_const_defined(const char *n);
 const char *sp_sock_recv(sp_File *f, sp_int len);
 sp_PolyArray *sp_sock_recvfrom(sp_File *f, sp_int len);
@@ -458,6 +488,7 @@ static inline sp_bool sp_File_reads_binary(sp_File *f) {
 /* File.open(path, encoding: e): 1 UTF-8, 2 ASCII-8BIT */
 sp_File *sp_File_with_enc(sp_File *f, int e);
 sp_File *sp_File_with_enc_val(sp_File *f, sp_RbVal v);
+sp_File *sp_File_for_fd_path(sp_int fd, const char *mode, sp_bool autoclose, const char *path);   /* File.new(fd, path:) */
 sp_File *sp_File_reopen_io(sp_File *f, sp_File *other);
 sp_File *sp_File_dup(sp_File *f, int keep_frozen);
 const char *sp_io_fd_mode(int fd);
@@ -469,6 +500,12 @@ sp_int sp_File_pwrite_bin(sp_File *f, const char *s, sp_int off);
 sp_int sp_File_pwrite_n(sp_File *f, const char *s, size_t n, sp_int off);
 void sp_File_advise(sp_File *f, const char *kind, sp_int off, sp_int len);
 void sp_File_close_half(sp_File *f, sp_bool reading);
+/* IO.popen without a block (builtins/io_popen.rb): the child a handle's
+   close reaps, and the two ends of a pipe that both reads and writes */
+sp_File *sp_io_popen_attach(sp_File *f, sp_int pid);
+sp_RbVal sp_io_popen_pid(sp_File *f);
+void sp_io_popen_duplex_pair(int fds[2]);
+sp_File *sp_io_popen_duplex_end(int fds[2], int i);
 sp_File *sp_File_reopen(sp_File *f, const char *path, const char *mode);
 sp_int sp_File_seek(sp_File *f, sp_int off, sp_int whence); /* #seek -- whence: 0=SET 1=CUR 2=END */
 sp_int sp_File_tell(sp_File *f);       /* #tell / #pos -- ftello, -1 on closed */
@@ -488,6 +525,7 @@ sp_IntArray *sp_File_set_winsize(sp_File *f, sp_IntArray *size); /* #winsize= [r
 sp_File *sp_io_stdout(void);
 sp_File *sp_io_stderr(void);
 sp_File *sp_io_stdin(void);
+sp_File *sp_io_argf(FILE *fp);
 sp_File *sp_io_console(void);   /* IO.console: the controlling terminal, or NULL */
 
 /* File metadata predicates (libc/WinAPI only; defined in sp_io.c). */

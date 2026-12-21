@@ -35,6 +35,16 @@ typedef struct {
   int slot;
 } FxIvarCache;
 
+/* The classes and modules around a place of the code, the innermost
+   first: the lexical scopes of the place. A constant as a bare name comes
+   from each of them. A node never changes, and it stays for the run:
+   fx_nest answers one node for one pair of a class and the nodes around
+   it. */
+typedef struct FxNest {
+  struct FxClass *klass;
+  const struct FxNest *outer;   /* NULL: the top level is around */
+} FxNest;
+
 typedef struct {
   sp_sym name;
   FxMethodKind kind;
@@ -45,6 +55,8 @@ typedef struct {
   struct FxClass *owner;    /* the class or module that defines it */
   struct FxClass *lexical;  /* FX_M_DEF: the cref where the def is written, for
                                  the constants of the body; NULL for owner */
+  const FxNest *nest;       /* FX_M_DEF: the lexical scopes where the def is
+                                 written; NULL for those of lexical (fx_frame_nest) */
   int matches;                /* whether the body can set $~: 0 not known yet, 1 no, 2 yes */
   struct FxFfi *ffi;        /* FX_M_FFI: what ffi_func and its kin declared */
   int entry;                  /* FX_M_ENTRY: the row of fx_kernel_entries (host.c) */
@@ -54,7 +66,18 @@ typedef struct {
                                  (an alias of one); 0 for the method of its own name */
   sp_sym orig;                /* an alias: the name of the method it copies
                                  (Method#original_name); 0 for a method of its own name */
+  unsigned char *r2k;         /* FX_M_DEF, FX_M_PROC: the ruby2_keywords flag, shared by the copies of the
+                                 definition (an alias, a module_function copy); NULL for another kind */
+  unsigned char single;       /* a class method of owner: its entry in the ancestors
+                                 is that of the singleton class of owner. An alias
+                                 keeps the answer of the method it copies. */
+  unsigned char data_to_h;    /* an alias of to_h of a Data: FX_DATA_TO_H_ENUM when
+                                 the class included Enumerable when the alias was
+                                 made, FX_DATA_TO_H_DATA when it did not; 0 otherwise */
 } FxMethod;
+
+#define FX_DATA_TO_H_DATA 1
+#define FX_DATA_TO_H_ENUM 2
 
 typedef struct {
   FxMethod **items;
@@ -66,9 +89,34 @@ typedef struct {
   sp_RbVal value;         /* marked by the globals hook */
   const char *autoload;   /* the file that defines it, until a read loads it */
   int loading;            /* the file runs now: the constant is not defined yet */
+  int internal;           /* preloaded runtime constant: loads without Ruby Kernel#require */
   const pm_node_t *at;    /* the node that ran when the constant was made, or NULL
                              (Module#const_source_location) */
 } FxConst;
+
+/* One place in the ancestors of a class or a module. The entries of a
+   class are a list: the class, the modules that it prepends, the class
+   again as the entry with its methods (its origin, there only once it
+   prepends a module), and the modules that it includes. The list of a
+   class goes on with that of its superclass (fx_entry_up).
+
+   An include or a prepend puts the entries of the module in the list at
+   that time, and an entry then keeps its place, as an iclass of CRuby
+   does. So a module can be in the ancestors two times, and a super goes
+   on from the entry where its method was found. */
+typedef struct FxEntry {
+  struct FxClass *mod;      /* the class or module that the entry stands for */
+  struct FxEntry *next;     /* the next entry of the same holder; NULL at the end */
+  struct FxEntry *origin;   /* the entry with the methods of mod: the entry
+                                 itself, or the one after the modules that mod
+                                 prepends */
+  struct FxClass *holder;   /* the class or module whose list has the entry */
+  unsigned born;              /* fx_methods_gen when the entry was made: a frame
+                                 of an older lookup did not see it (fx_find_super) */
+  unsigned char bare;         /* the entry before the prepended modules of mod: it
+                                 has no method and is not among the ancestors */
+  unsigned char is_origin;    /* an entry that the origin of another one names */
+} FxEntry;
 
 /* A class or a module. A builtin class (Integer, Object, ...) gets one
    too, on first use, so that a program can reopen it and so that constant
@@ -80,21 +128,35 @@ typedef struct FxClass {
   const char *name;                 /* "A::B" */
   int is_module;
   struct FxClass *super;          /* NULL for BasicObject and for a module */
-  struct FxClass *lexical;        /* the enclosing class or module, for constants */
+  struct FxClass *lexical;        /* the class or module around the first body: the
+                                       lexical scope of a frame that has no nest of
+                                       its own (fx_frame_nest) */
+  const FxNest **nests;           /* the nodes of fx_nest with this class */
+  int nnests, nests_cap;
   FxMethodTable methods;          /* instance methods */
   FxMethodTable smethods;         /* singleton methods (class methods) */
-  struct FxClass **includes;      /* in include order */
-  int nincludes, includes_cap;
-  struct FxClass **prepends;      /* in prepend order */
-  int nprepends, prepends_cap;
-  struct FxClass **extends;       /* modules extended into the singleton */
-  int nextends, extends_cap;
+  struct FxEntry *chain;          /* the first entry of the class: the ancestors
+                                       (fx_anc_first) and the method lookup */
+  struct FxEntry **uses;          /* a module: its entries in the lists of the
+                                       classes and modules that have it, for an
+                                       include or a prepend into it afterwards */
+  int nuses, uses_cap;
   FxConst *consts;
   int nconsts, consts_cap;
   FxConst *cvars;                   /* the class variables (@@x) of this class */
   int ncvars, cvars_cap;
   sp_sym *ivars;                    /* the slot names of an instance */
   int nivars, ivars_cap;
+  int qkind;                        /* 0 not known yet, 1 no Queue among the ancestors, 2 a subclass of
+                                       Thread::Queue, 3 of Thread::SizedQueue (fx_queue_kind) */
+  int tmpname;                      /* anon, and set_temporary_name or a constant of an
+                                       anonymous module gave it the name */
+  int name_walk;                    /* the fx_name_nested walk that renamed it last */
+  const char *mask_key;             /* a class of the program's key of a
+                                       Thread.handle_interrupt mask (fx_class_key) */
+  const char **old_names;           /* the names it had before name, which an exception
+                                       built under one carries (fx_class_named_any) */
+  int nold_names;
   int anon;                         /* made by Class.new or Struct.new and not yet
                                        assigned to a constant: name is "#<Class:0x...>" */
   int record;                       /* a class that Struct.new or Data.define made:
@@ -123,7 +185,8 @@ typedef struct FxClass {
    first), so the runtime reads its class id as it reads an AOT object's. */
 typedef struct {
   sp_int cls_id;
-  sp_PolyArray *iv;   /* slot i holds the ivar cls->ivars[i] */
+  sp_PolyArray *iv;        /* slot i holds the ivar cls->ivars[i] */
+  sp_IntArray *iv_order;   /* slot indices in insertion order when it differs from 0..len-1 */
 } FxObject;
 
 /* The slot of an ivar that remove_instance_variable took: a nil whose class
@@ -153,6 +216,8 @@ typedef struct {
   uint8_t kind;                   /* FX_TR_* */
   uint8_t singleton;              /* the method runs on a class: "A.m", not "A#m" */
   uint8_t levels;                 /* a block: how many blocks deep in its method */
+  uint64_t call;                  /* the serial of the call of the frame that has a
+                                     block literal now (FxBlock.call); 0 for none */
 } FxTrace;
 
 typedef struct FxFrameStack {
@@ -173,8 +238,11 @@ typedef struct FxBlock {
   int depth;                      /* home->depth; the home is live while
                                      fs->serial[depth] == serial */
   const struct FxBlock *site;   /* the call that break leaves; NULL for none */
+  uint64_t call;                  /* the serial of that call; the call runs while
+                                     fs->tr[depth].call == call */
   sp_sym sym;                     /* &:sym */
   int lambda;
+  struct sp_re_home_box *re_home; /* sp_re_home() where the block was written ($~) */
   void *proc;                     /* the FxProc that carries the block, or NULL */
   /* a block of C: a yield calls cfn(ctx, argc, argv). It stops the call
      that it was given to with fx_cblock_stop. */
@@ -202,8 +270,12 @@ typedef struct {
   sp_BoundMethod bm;
   sp_RbVal recv;          /* nil when unbound */
   const FxMethod *m;
+  const struct FxEntry *at; /* the entry of the ancestors where method() found m:
+                               a super in m goes on after it; NULL for none */
   sp_sym name;
   const FxClass *klass;   /* unbound: the class or module that gave it */
+  const FxClass *bowner;  /* a builtin method: the owner that the lookup found when the value was made, or NULL */
+  int sing;               /* a class method of klass (def self.name): only klass and its subclasses take it */
   FxProc *proc;           /* the Proc of to_proc and of `&m`, made at the first */
 } FxMethodValue;
 
@@ -215,9 +287,19 @@ typedef struct FxFrame {
   const pm_constant_id_list_t *names;
   sp_RbVal self;              /* rooted by the caller */
   FxClass *cref;            /* the lexical class: def target and constant scope */
+  const FxNest *nest;       /* the lexical scopes, cref first: the scopes of a
+                                 bare constant, of a class variable and of
+                                 Module.nesting. NULL: the top level for a cref
+                                 of Object, else the scopes that the classes
+                                 keep (fx_frame_nest) */
   FxClass *definee;         /* the def target when it is not cref: the class of
                                  class_eval or instance_eval; NULL for cref */
   const FxMethod *method;   /* the running method, for super; NULL outside one */
+  const FxEntry *entry;     /* the entry of the ancestors where a super found
+                                 the method; NULL for a method of a call, whose
+                                 entry is the first one of its owner that was
+                                 there at the call (gen) */
+  unsigned gen;               /* fx_methods_gen at the call of the method */
   int singleton_defs;         /* 1: inside class << self; 2: after module_function;
                                  3: instance_eval of an object, whose singleton
                                  methods Fluxpinel does not model; 4: instance_eval
@@ -272,8 +354,10 @@ typedef struct {
   pm_node_t *root;
   uint8_t file;              /* the text is a file's: an error in it has the mark under its
                                 source (fx_mark_text), as error_highlight reads a file back */
-  uint8_t loaded;            /* a require ran it, or runs it now: a require of the same real path
-                                answers false (fx_load_once). A file that raised is not loaded. */
+  uint8_t loaded;            /* 1: a require runs it now; 2: a require ran it, and it is loaded
+                                while $LOADED_FEATURES names its real path (fx_source_held).
+                                3: a library CRuby has before the program, loaded while the list
+                                was frozen. A file that raised is not loaded. */
   struct {                   /* the refinements that `using` made active in this
                                 file, newest last: a call at a byte in
                                 [from, to) sees r */
@@ -445,6 +529,7 @@ static sp_RbVal fx_yield(const FxBlock *b, int argc, sp_RbVal *argv);
 static sp_RbVal fx_block_proc(const FxBlock *b);
 static __attribute__((noreturn)) void fx_arity_error(int argc, int nreq, int nopt, int rest);
 static int fx_iter(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk, sp_RbVal *out);
+static int fx_proc_frozen(sp_RbVal r);
 static int fx_proc_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk,
                         sp_RbVal *out);
 static int fx_range_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp_RbVal *out);
@@ -458,6 +543,8 @@ static int fx_string_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
 static int fx_builtin_call(sp_RbVal recv, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk,
                              sp_RbVal *out);
 static FxClass *fx_class_named(const char *name);
+static FxClass *fx_class_named_any(const char *name);
+static const char *fx_class_key(const FxClass *c);
 static int fx_prelude_call(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk,
                            sp_RbVal *out);   /* prelude.c */
 static int fx_prelude_has(sp_RbVal r, const char *name);
@@ -608,6 +695,10 @@ static int fx_struct_class(FxFrame *f, FxClass *k, const char *name, int argc, s
                              const FxBlock *blk, sp_RbVal *out);
 static int fx_record_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk,
                             sp_RbVal *out);
+static int fx_record_enum(const char *name);
+static int fx_data_enum_to_h(sp_RbVal r, const char *name);
+static int fx_record_own(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk, sp_RbVal *out);
+static int fx_record_first(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk, sp_RbVal *out);
 static int fx_record_responds(sp_RbVal r, const char *name);
 
 /* fiber.c */
@@ -615,6 +706,9 @@ static int fx_fiber_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv,
                            sp_RbVal *out);
 static int fx_fiber_kernel(const char *name, int argc, sp_RbVal *argv, sp_RbVal *out);
 static sp_RbVal fx_to_enum(sp_RbVal recv, int argc, sp_RbVal *argv);
+static sp_RbVal fx_to_enum_b(sp_RbVal recv, int argc, sp_RbVal *argv, const FxBlock *blk);
+static int fx_toenum_size(sp_RbVal r, sp_RbVal *out);
+static void fx_regroup_size_attach(sp_Enumerator *res, sp_Enumerator *src, sp_int n, int cons);
 static int fx_toenum_each(sp_RbVal r, const FxBlock *blk, sp_RbVal *out);
 static void fx_sched_end(void);
 static sp_RbVal fx_fork(const FxBlock *blk);   /* process.c: Kernel#fork and Process.fork */
@@ -683,6 +777,9 @@ static int fx_encoding_const(FxClass *enc, sp_sym name, sp_RbVal *out);
 static int fx_encoding_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp_RbVal *out);
 static int fx_encoding_class(const FxClass *k, const char *name, int argc, sp_RbVal *argv, sp_RbVal *out);
 
+/* main.c */
+static void fx_start(void);
+
 /* host.c */
 static void fx_host_init(void);
 static sp_RbVal fx_entry_invoke(int i, int argc, sp_RbVal *argv);
@@ -693,6 +790,7 @@ static int fx_load_call(const pm_node_t *n, sp_RbVal self, int on_kernel, const 
                           sp_RbVal *argv, sp_RbVal *out);
 static sp_RbVal fx_require_lib(const char *name);
 static sp_RbVal fx_require(const pm_node_t *n, const char *arg, int rel);
+static void fx_require_exact(const char *path);
 
 /* RUBY_DESCRIPTION of Fluxpinel, which `fluxpinel -v` prints: the version
    of Fluxpinel, the commit of spinel and the version of Ruby that spinel
@@ -702,28 +800,31 @@ static sp_RbVal fx_require(const pm_node_t *n, const char *arg, int rel);
 
 /* responds.c */
 static int fx_rs_responds(sp_RbVal r, const char *mn);
+static int fx_rs_singleton(const char *cls, const char *mn);
 static int fx_rs_known(sp_RbVal r, const char *mn);
 static int fx_rs_lacks(sp_RbVal r, const char *mn);
 static int fx_rs_errno_name(const char *name);
 static void fx_rs_errno_names_push(sp_PolyArray *a);
 static int fx_rs_own(sp_RbVal r, const char *mn);
 static int fx_rs_own_of(const char *cls, const char *mn);
+static int fx_rs_own_private_of(const char *cls, const char *mn);
 static const char *fx_rs_owner(const char *cls, const char *mn);
 static const char *fx_rs_sing_owner(const char *cls, const char *mn);
 static int fx_bt_builtin_enter(const char *cls, const char *name, int singleton);
 static void fx_bt_builtin_exit(int *d);
 static int fx_rs_instance(const char *cls, const char *mn);
+static int fx_rs_class_own(const char *cls, const char *mn);
+static int fx_rs_private(const char *cls, const char *mn);
+static int fx_rs_private_defined(const FxClass *k, const char *mn, int inherit);
+static void fx_rs_private_names(sp_PolyArray *a, const char *cls);
 static int fx_rs_defined(const FxClass *k, const char *mn, int inherit);
 static void fx_rs_own_names(sp_PolyArray *a, const char *cls);
 static void fx_rs_singleton_names(sp_PolyArray *a, const char *cls);
 static void fx_names_push(sp_PolyArray *a, sp_sym s);   /* object.c */
-/* A function with an array for the ancestors of a class (128 pointers) is
-   not inline. clang puts such an array in the frame of each caller, with
-   no limit as gcc has one: the functions of a call of the program
-   (fx_eval, fx_call, fx_send_v) then take three times the stack for each
-   level of a recursion. */
-#define FX_ANC_FN SP_NOINLINE
-static int fx_ancestors(const FxClass *c, const FxClass **out, int cap);
+/* The ancestors of a class, one entry for each: the first one of c, and
+   the one after e (object.c). The count of the ancestors has no limit. */
+static const FxEntry *fx_anc_first(const FxClass *c);
+static const FxEntry *fx_anc_next(const FxEntry *e);
 static sp_RbVal fx_global_names(void);   /* global.c */
 
 /* global.c */
@@ -751,6 +852,7 @@ static int fx_env_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, c
 static int fx_is_proc(sp_RbVal v);
 static int fx_is_range(sp_RbVal v);
 static int fx_is_hash(sp_RbVal v);
+static sp_RbVal fx_clone_kwargs(sp_RbVal h);
 static int fx_kernel(const char *name, int argc, sp_RbVal *argv, sp_RbVal *out);
 static void fx_trace_missing(const char *owner, const char *name, int argc);
 static int fx_builtin_responds(sp_RbVal r, const char *name);
@@ -763,6 +865,7 @@ static int fx_gap_raises;
 /* The real path of this binary (fx_exe_path of main.c): RbConfig.ruby. */
 static const char *fx_exe_real;
 static void fx_autoload_ran(const char *path);
+static int fx_autoload_provided(const char *path);
 /* The features of --enable and --disable (fx_options of main.c), as ruby
    names them: gems is on unless --disable-gems (then RbConfig and Gem are
    not defined before the program, and a require of rbconfig or rubygems
@@ -771,6 +874,7 @@ static void fx_autoload_ran(const char *path);
    is frozen, as in the code that spinel emits. A host build keeps these
    defaults. */
 static int fx_gems = 1;
+static int fx_lib_exists(const char *name);
 static int fx_frozen_literals = 1;
 static __attribute__((noreturn)) void fx_unsupported(const pm_node_t *n, const char *what);
 static __attribute__((noreturn)) void fx_gap(const char *what);
@@ -785,17 +889,21 @@ static FxClass *fx_class_value(sp_RbVal v);
 static sp_RbVal fx_class_box(const FxClass *c);
 static FxMethod *fx_find_method(const FxClass *c, sp_sym name);
 static FxMethod *fx_find_smethod(const FxClass *c, sp_sym name);
-static FxMethod *fx_find_super(const FxClass *c, const FxMethod *m);
+static FxMethod *fx_find_super(const FxClass *c, const FxMethod *m, const FxEntry *at, unsigned gen,
+                                   const FxEntry **found);
 static sp_RbVal fx_invoke(const FxMethod *m, sp_RbVal self, int argc, sp_RbVal *argv);
 static sp_RbVal fx_invoke_b(const FxMethod *m, sp_RbVal self, int argc, sp_RbVal *argv, const FxBlock *blk);
 static int fx_object_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp_RbVal *out);
 static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_RbVal *argv,
                            const FxBlock *blk, sp_RbVal *out);
 static int fx_is_fx_object(sp_RbVal v);
+static sp_RbVal fx_bsub_unview(sp_RbVal v);
 static int fx_is_kernel_object(sp_RbVal v);
 static int fx_basic_only(sp_RbVal r, const char *name);
 static int fx_unknown_builtin(const char *name);
 static void fx_autoload_set(FxClass *c, sp_sym name, const char *path);
+static int fx_const_autoload_dead(const FxClass *c, sp_sym name);
+static void fx_autoload_builtin(FxClass *c, sp_sym name, const char *path);
 /* An instance of a class of the program under Array, Hash or String: its
    Array, Hash or String handle, with the class and its ivars after it
    (object.c). */
@@ -863,10 +971,30 @@ static const FxMethod *fx_frame_method(const FxFrame *f);
 static void fx_marshal_init(void);
 static int fx_marshal_fn(const char *name, int argc, sp_RbVal *argv, sp_RbVal *out);
 static int fx_marshal_responds(const char *name);
+/* The role of a source at its run (load.c). A source of the API
+   (Fluxpinel.eval, host.c) has the frame of a main program, but it is not
+   the main program: it can run before that one. */
+enum { FX_RUN_REQUIRED, FX_RUN_MAIN, FX_RUN_API };
 static sp_RbVal fx_run_source_as(const FxSource *s, int main);
+
+/* fiber.c */
+static int fx_queue_kind(FxClass *k);
+static void fx_queue_init(sp_RbVal self, int argc, sp_RbVal *argv);
+static int fx_queue_delegate(sp_RbVal self, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk,
+                             sp_RbVal *out);
 
 /* hash.c */
 static sp_RbVal fx_hash_box(sp_PolyPolyHash *h);
 static sp_PolyPolyHash *fx_hash_dup(sp_PolyPolyHash *h);
+static void fx_block_parts(const pm_node_t *n, const pm_constant_id_list_t **locals, const pm_node_t **params,
+                           const pm_node_t **body);
+static int fx_r2k_flagged(sp_RbVal v);
+static sp_RbVal fx_r2k_flag_copy(sp_PolyPolyHash *h);
+static sp_RbVal fx_r2k_flag(sp_RbVal v);
+/* whether a Hash was flagged or a method ruby2_keywords, so a call checks for the flag */
+static int fx_r2k_used;
+
+/* array.c */
+static FxMethod *fx_hook_method(sp_RbVal v, const char *name);
 
 #endif

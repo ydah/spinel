@@ -1,11 +1,12 @@
 /* sp_proc.c -- cold sp_Proc/sp_Curry ops (see sp_proc.h). 0 optcarrot uses. */
 #include "sp_proc.h"
 #include "sp_exc.h"   /* sp_arity_check */
+const char *sp_sym_inspect_name(const char *name);   /* lib/sp_str_cold.c */
 
 /* A dup or clone keeps its lineage root (origin) for Proc#== and the hash,
    which compare roots by address: the root must live as long as any copy of
    it, or a new Proc allocated at the freed address would equal the copy. */
-void sp_Proc_scan(void *p) { sp_Proc *pr = (sp_Proc *)p; if (pr->cap && pr->cap_scan) pr->cap_scan(pr->cap); if (pr->origin) sp_gc_mark(pr->origin); if (pr->self_set) sp_mark_rbval(pr->self_rb); }
+void sp_Proc_scan(void *p) { sp_Proc *pr = (sp_Proc *)p; if (pr->cap && pr->cap_scan) pr->cap_scan(pr->cap); if (pr->origin) sp_gc_mark(pr->origin); if (pr->self_set) sp_mark_rbval(pr->self_rb); if (pr->shape_of) sp_gc_mark(pr->shape_of); }
 sp_Proc *sp_proc_new_meta(void *fn, void *cap, void (*cap_scan)(void *), sp_int arity, sp_bool lambda_p, sp_int param_count, const sp_sym *param_kinds, const sp_sym *param_names) { sp_Proc *p = (sp_Proc *)sp_gc_alloc(sizeof(sp_Proc), NULL, sp_Proc_scan); p->fn = fn; p->cap = cap; p->cap_scan = cap_scan; p->arity = arity; p->lambda_p = lambda_p; p->param_count = param_count; p->param_kinds = param_kinds; p->param_names = param_names; return p; }
 /* Proc#dup / #clone: a fresh shallow copy (distinct identity; the capture
    environment is shared, like CRuby). dup drops the frozen flag, clone keeps
@@ -20,13 +21,31 @@ sp_Proc *sp_proc_dup(sp_Proc *p, int keep_frozen) {
   return r;
 }
 sp_Proc *sp_proc_new(void *fn, void *cap, void (*cap_scan)(void *)) { return sp_proc_new_meta(fn, cap, cap_scan, 0, FALSE, 0, NULL, NULL); }
+sp_Proc *sp_proc_shape_from(sp_Proc *p, sp_RbVal v) {
+  if (!p || v.tag != SP_TAG_OBJ || !v.v.p) return p;
+  if (v.cls_id == SP_BUILTIN_PROC) { p->shape_of = (sp_Proc *)v.v.p; sp_gc_wb((void *)p); return p; }
+  if (v.cls_id != SP_BUILTIN_METHOD) return p;
+  SP_GC_ROOT(p);
+  sp_BoundMethod *m = (sp_BoundMethod *)v.v.p; SP_GC_ROOT(m);
+  /* (p is held by nothing but the caller's temp while this allocates) */
+  p->shape_of = sp_proc_new_meta(NULL, m, sp_method_proc_scan, m->arity, TRUE, 0, NULL, NULL);
+  sp_gc_wb((void *)p);
+  return p;
+}
 sp_int sp_proc_arity(sp_Proc *p) { return p ? p->arity : 0; }
 sp_bool sp_proc_lambda_p(sp_Proc *p) { return p ? p->lambda_p : FALSE; }
-/* Proc#inspect: CRuby prints "#<Proc:0xADDR file:line (lambda)>"; the
-   source location is not tracked, so the address form (+ lambda marker) is
-   the best-effort rendering. */
+/* Proc#inspect: CRuby prints "#<Proc:0xADDR file:line (lambda)>", the file
+   and line of the block or lambda it was built from (sp_proc_at), a
+   Symbol's to_proc its name; one with neither (a Method's to_proc, a
+   curry) prints the address alone */
 const char *sp_proc_inspect(sp_Proc *p) {SP_GC_ROOT(p);
   if (!p) return SPL("nil");
+  /* (a Symbol's to_proc: its name, line -1, `#<Proc:0x...(&:upcase) (lambda)>`) */
+  if (p->src_file && p->src_line < 0)
+    return sp_sprintf("#<Proc:0x%016llx(&%s) (lambda)>", (unsigned long long)(uintptr_t)p, sp_sym_inspect_name(p->src_file));
+  if (p->src_file && !(p->cap_scan == sp_method_proc_scan && p->cap))
+    return sp_sprintf(p->lambda_p ? "#<Proc:0x%016llx %s:%lld (lambda)>" : "#<Proc:0x%016llx %s:%lld>",
+                      (unsigned long long)(uintptr_t)p, p->src_file, (long long)p->src_line);
   return sp_sprintf(p->lambda_p ? "#<Proc:0x%016llx (lambda)>" : "#<Proc:0x%016llx>",
                     (unsigned long long)(uintptr_t)p);
 }
@@ -59,6 +78,48 @@ sp_PolyArray *sp_proc_parameters_ids(sp_Proc *p, int mode, sp_sym req_id, sp_sym
   return r;
 }
 sp_PolyArray *sp_proc_parameters(sp_Proc *p) { return sp_proc_parameters_ids(p, 1, 0, 0); }
+/* (sp_proc.h) A lambda's arity off the stored kinds: its requireds and
+   posts, one more for required keywords, negative where an optional, a rest
+   or optional keywords alone widen it */
+static const char *sp_proc_sym_text(sp_sym s) { return sp_sym_name_fn ? sp_sym_name_fn(s) : NULL; }
+sp_int sp_proc_lambda_arity(sp_Proc *p) {
+  if (!p || p->lambda_p || p->param_count <= 0 || !p->param_kinds) return p ? p->arity : 0;
+  sp_int req = 0; int var = 0, kreq = 0, kopt = 0;
+  for (sp_int i = 0; i < p->param_count; i++) {
+    const char *k = sp_proc_sym_text(p->param_kinds[i]);
+    if (!k) continue;
+    if (!strcmp(k, "req")) req++;
+    else if (!strcmp(k, "opt") || !strcmp(k, "rest")) var = 1;
+    else if (!strcmp(k, "keyreq")) kreq = 1;
+    else if (!strcmp(k, "key") || !strcmp(k, "keyrest")) kopt = 1;
+  }
+  req += kreq;
+  return var || (kopt && !kreq) ? -(req + 1) : req;
+}
+/* (sp_proc.h) Kept per Proc for the life of the run: a Method holds the
+   text it was given (sp_bm_parameters reads it), and a define_method's Proc
+   is one value of the program's */
+const char *sp_proc_lambda_params_text(sp_Proc *p) {
+  static struct { sp_Proc *p; char *t; } memo[64];
+  static int nmemo;
+  for (int i = 0; i < nmemo; i++) if (memo[i].p == p) return memo[i].t;
+  size_t cap = 1, len = 0;
+  for (sp_int i = 0; p && i < p->param_count && p->param_kinds; i++) {
+    const char *k = sp_proc_sym_text(p->param_kinds[i]);
+    const char *n = p->param_names && p->param_names[i] >= 0 ? sp_proc_sym_text(p->param_names[i]) : NULL;
+    cap += (k ? strlen(k) : 0) + (n ? strlen(n) + 1 : 0) + 1;
+  }
+  char *t = (char *)malloc(cap);
+  if (!t) { fprintf(stderr, "spinel: out of memory\n"); abort(); }
+  t[0] = 0;
+  for (sp_int i = 0; p && i < p->param_count && p->param_kinds; i++) {
+    const char *k = sp_proc_sym_text(p->param_kinds[i]);
+    const char *n = p->param_names && p->param_names[i] >= 0 ? sp_proc_sym_text(p->param_names[i]) : NULL;
+    len += (size_t)snprintf(t + len, cap - len, "%s%s%s%s", len ? " " : "", k ? k : "", n ? ":" : "", n ? n : "");
+  }
+  if (nmemo < 64) { memo[nmemo].p = p; memo[nmemo].t = t; nmemo++; }
+  return t;
+}
 void sp_curry_scan(void *p) { sp_Curry *c = (sp_Curry *)p; if (c->target) sp_gc_mark(c->target); for (sp_int i = 0; i < c->nargs; i++) sp_mark_rbval(c->args[i]); }
 sp_Curry *sp_curry_new(sp_Proc *p) {
   SP_GC_ROOT(p);  /* the target proc has no other root across this alloc */
@@ -334,6 +395,9 @@ void *sp_proc_bound_method(sp_Proc *p) { return p && p->fn == (void *)sp_method_
    the collector should follow, and of which kind. */
 void sp_BoundMethod_scan(void *p) {
   sp_BoundMethod *m = (sp_BoundMethod *)p;
+  /* A boxed receiver can supply the class name at run time. The
+     description survives unbind, even when there is no self to mark. */
+  sp_mark_string(m->desc);
   if (!m->self) return;
   if (m->self_kind == SP_BM_SELF_OBJ || m->self_kind == SP_BM_SELF_RBVAL) sp_gc_mark(m->self);
   else if (m->self_kind == SP_BM_SELF_STR || m->self_kind == SP_BM_SELF_CLASS) sp_mark_string((const char *)m->self);

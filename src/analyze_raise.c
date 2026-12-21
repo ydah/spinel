@@ -600,16 +600,10 @@ static int rf_node(RF *f, int from_scope, int id, int in_block, int depth) {
       return rf_store_may_raise(c, repr_of_ivar(c, sc->class_id, iv), repr_of(c, val), val);
     }
 
-    case NK_ConstantReadNode: {
-      if (!an_const_effect_runs_nothing(an_const_read_effect(c, id))) return 1;
-      if (const_path_is_private(c, id)) return 1;
-      const char *nm = nt_str(nt, id, "name");
-      if (!nm) return 1;
-      if (comp_const_at(c, id) != NULL) return 0;
-      if (const_node_class_index(c, id) >= 0 || is_builtin_class_name(nm) || is_builtin_module_name(nm))
-        return 0;
-      return 1;
-    }
+    /* (a path keeps the default: the emitter answers some members of a
+       builtin scope at run time, which the facts need not show) */
+    case NK_ConstantReadNode:
+      return an_const_read_may_raise(c, id);
 
     case NK_LocalVariableWriteNode:
     case NK_LocalVariableOrWriteNode:
@@ -908,31 +902,44 @@ static void rf_collect_yield_sites(RF *f) {
   Compiler *c = f->c;
   const NodeTable *nt = f->nt;
   int dyn_all = 0;
-  NT_FOREACH_KIND(nt, NK_CallNode, id) {
-    const char *nm = nt_str(nt, id, "name");
-    if (nm && (is_send_family(nm) ||
-               sp_streq(nm, "method") || sp_streq(nm, "public_method") ||
-               sp_streq(nm, "instance_method") || sp_streq(nm, "eval")))
-      dyn_all = 1;
-    CallPlan pl = cplan_user(c, id);
-    int blk = nt_ref(nt, id, "block");
-    /* a builtin `new` enters the initialize methods it runs (rf_note_entries) */
-    if (nm && sp_streq(nm, "new")) rf_note_entries(f, id);
-    if (pl.dispatch == CP_DIRECT && pl.mi >= 0 && pl.mi < f->ns)
-      rf_note_yield_site(f, pl.mi, blk);
-    else if (pl.dispatch == CP_SWITCH || pl.dispatch == CP_PER_ARM) {
-      int tg[CPT_MAX];
-      int ntg = cplan_targets(c, id, tg, CPT_MAX);
-      if (ntg == CPT_UNKNOWN) { dyn_all = 1; continue; }
-      for (int i = 0; i < ntg; i++) rf_note_yield_site(f, tg[i], blk);
+  /* Once dyn_all is set, every yielding scope gets yield_unk[s] = 1, and the
+     sole reader ignores yblk[s] whenever yield_unk[s] != 0. Check for dynamic
+     dispatch names in O(1) first to avoid scanning every CallNode via cplan. */
+  static const char *const dyn_names[7] = {
+    "send", "__send__", "public_send",
+    "method", "public_method", "instance_method", "eval" };
+  for (int i = 0; i < 7 && !dyn_all; i++) {
+    for (int id = an_calls_named_first(c, dyn_names[i]); id >= 0; id = an_calls_named_next(id)) {
+      if (nt_kind(nt, id) != NK_CallNode) continue;
+      const char *nm = nt_str(nt, id, "name");
+      if (nm && sp_streq(nm, dyn_names[i])) { dyn_all = 1; break; }
     }
   }
-  for (int k = 0; k < 2; k++)
-    for (int id = comp_kind_first(c, k ? NK_ForwardingSuperNode : NK_SuperNode); id >= 0; id = comp_kind_next(c, id)) {
-      rf_note_entries(f, id);
-      Scope *s = comp_scope_of(c, id);
-      if (s && s->class_id >= 0 && s->name) rf_note_yield_site(f, cplan_super_target(c, id, s, NULL), -1);
+  if (!dyn_all) {
+    NT_FOREACH_KIND(nt, NK_CallNode, id) {
+      const char *nm = nt_str(nt, id, "name");
+      CallPlan pl = cplan_user(c, id);
+      int blk = nt_ref(nt, id, "block");
+      /* a builtin `new` enters the initialize methods it runs (rf_note_entries) */
+      if (nm && sp_streq(nm, "new")) rf_note_entries(f, id);
+      if (pl.dispatch == CP_DIRECT && pl.mi >= 0 && pl.mi < f->ns)
+        rf_note_yield_site(f, pl.mi, blk);
+      else if (pl.dispatch == CP_SWITCH || pl.dispatch == CP_PER_ARM) {
+        int tg[CPT_MAX];
+        int ntg = cplan_targets(c, id, tg, CPT_MAX);
+        if (ntg == CPT_UNKNOWN) { dyn_all = 1; break; }
+        for (int i = 0; i < ntg; i++) rf_note_yield_site(f, tg[i], blk);
+      }
     }
+  }
+  if (!dyn_all) {
+    for (int k = 0; k < 2; k++)
+      for (int id = comp_kind_first(c, k ? NK_ForwardingSuperNode : NK_SuperNode); id >= 0; id = comp_kind_next(c, id)) {
+        rf_note_entries(f, id);
+        Scope *s = comp_scope_of(c, id);
+        if (s && s->class_id >= 0 && s->name) rf_note_yield_site(f, cplan_super_target(c, id, s, NULL), -1);
+      }
+  }
   if (dyn_all)
     for (int s = 0; s < f->ns; s++)
       if (c->scopes[s].yields) f->yield_unk[s] = 1;

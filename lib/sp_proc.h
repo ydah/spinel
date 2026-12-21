@@ -23,7 +23,7 @@
 #include "sp_alloc.h"   /* sp_PolyArray, sp_box_sym, sp_box_poly_array, sp_raise_cls */
 #include "sp_string.h"  /* sp_box_str_new */
 
-typedef struct sp_Proc { void *fn; void *cap; void (*cap_scan)(void *); sp_int arity; sp_bool lambda_p; sp_int param_count; const sp_sym *param_kinds; const sp_sym *param_names; sp_bool frozen; /* Object#freeze observed (sp_gc_alloc zero-fills) */ void *origin; /* dup/clone lineage root for Proc#== (NULL: self is the root) */ sp_int ie_cls; const char *src_file; /* #source_location of the block or lambda it was built from (sp_proc_at), NULL: none */ sp_int src_line; sp_RbVal self_rb; /* the self its block was made in, for #binding.receiver */ sp_bool self_set; /* 0: no block of the program made it */ } sp_Proc;
+typedef struct sp_Proc { void *fn; void *cap; void (*cap_scan)(void *); sp_int arity; sp_bool lambda_p; sp_int param_count; const sp_sym *param_kinds; const sp_sym *param_names; sp_bool frozen; /* Object#freeze observed (sp_gc_alloc zero-fills) */ void *origin; /* dup/clone lineage root for Proc#== (NULL: self is the root) */ sp_int ie_cls; const char *src_file; /* #source_location of the block or lambda it was built from (sp_proc_at), NULL: none */ sp_int src_line; sp_RbVal self_rb; /* the self its block was made in, for #binding.receiver */ sp_bool self_set; /* 0: no block of the program made it */ struct sp_Proc *shape_of; /* the proc whose shape this one took (sp_proc_take_shape): #parameters read through it, so a Method's proc answers the Method's, which its capture holds; NULL: its own */ } sp_Proc;
 /* arity: the count this accumulator realizes at -- Proc#curry(n)'s n, else
    the target's required-parameter count (CRuby's min arity, so a variadic
    base realizes on its first call). Carried here so a curry that travels
@@ -53,6 +53,16 @@ extern SP_TLS sp_ProcWide *_sp_proc_poly_wide;                   /* defined in t
 /* The lineage root of a proc: dups/clones of one proc share it, so Proc#== /
    #eql? compare roots (a dup == its original) while distinct literals differ. */
 static inline sp_Proc *sp_proc_root(sp_Proc *p) { return (p && p->origin) ? (sp_Proc *)p->origin : p; }
+/* The proc whose shape p answers for: p itself, or the end of its shape_of
+   chain (a generator's trampoline over a forward over the block given). */
+static inline sp_Proc *sp_proc_shape_root(sp_Proc *p) { while (p && p->shape_of) p = p->shape_of; return p; }
+/* A forward's shape source: `&v` forwarded as `{ |*r| v.call(*r) }`
+   (analyze_desugar's fwd_made) remembers v when it is a Proc or a Method,
+   for #parameters and for a generator's trampoline (sp_proc_take_shape); its
+   own fields stay, so the spreading of a yield to it does not change. A
+   Method's is a call-less proc carrying the Method, which
+   sp_proc_parameters_of reads as a Method proc's. Anything else: no source. */
+sp_Proc *sp_proc_shape_from(sp_Proc *p, sp_RbVal v);
 
 void sp_Proc_scan(void *p);
 sp_Proc *sp_proc_new_meta(void *fn, void *cap, void (*cap_scan)(void *), sp_int arity, sp_bool lambda_p, sp_int param_count, const sp_sym *param_kinds, const sp_sym *param_names);
@@ -71,6 +81,10 @@ const char *sp_proc_inspect(sp_Proc *p);
 const char *sp_curry_inspect(sp_Curry *c);
 sp_PolyArray *sp_proc_parameters_ids(sp_Proc *p, int mode, sp_sym req_id, sp_sym opt_id);
 sp_PolyArray *sp_proc_parameters(sp_Proc *p);
+/* A Proc as the body of a define_method, which runs it as a lambda: the
+   method's #arity, and its #parameters as a Method's text ("req:a rest:r") */
+sp_int sp_proc_lambda_arity(sp_Proc *p);
+const char *sp_proc_lambda_params_text(sp_Proc *p);
 void sp_curry_scan(void *p);
 sp_Curry *sp_curry_new(sp_Proc *p);
 sp_Curry *sp_curry_new_n(sp_Proc *p, sp_int n, sp_int max);
@@ -109,7 +123,6 @@ sp_Curry *sp_curry_apply(sp_Curry *c, sp_RbVal arg);
 #define SP_BM_PROC_PARAMS_ARITY 1   /* none (a builtin written in C, an attribute accessor, a Struct member): the unnamed list of its arity, in either view */
 #define SP_BM_PROC_PARAMS_PLAIN 2   /* the bind site cannot tell which method it stands for (a builtin or a reopen's def): a plain proc's answer */
 #define SP_BM_RET_INT       0
-#define SP_BM_RET_STR       1
 #define SP_BM_RET_INT_ARRAY 2
 #define SP_BM_RET_STR_ARRAY 3
 /* A void C return (a Ruby method whose value is nil, or unused): the cast
@@ -135,13 +148,12 @@ sp_Curry *sp_curry_apply(sp_Curry *c, sp_RbVal arg);
 /* A Bigint return: a nullable `sp_Bigint *` riding the register, boxed into
    the Ruby value it points at (NULL boxes as nil). */
 #define SP_BM_RET_BIGINT   10
-/* Native Ruby methods return String handles. The typed-array adapter still
-   returns a byte view under SP_BM_RET_STR. */
+/* Native Ruby methods and typed-array adapters return String handles. */
 #define SP_BM_RET_STRBUF   11
 #define SP_BM_RET_KIND(r)   ((r) & 0xff)
 #define SP_BM_RET_OBJ_OF(cls) (SP_BM_RET_OBJ | ((sp_int)(cls) << 8))
 typedef struct sp_BoundMethod { void *self; sp_int fn; const char *name; sp_int arity;
-  const char *desc;   /* compile-time #inspect rendering ("#<Method: Owner#name(params)>"), or NULL */
+  const char *desc;   /* #inspect rendering: a literal, a string formatted at capture, or NULL */
   const char *params; /* compile-time #parameters list, "kind[:name]" entries
                          separated by spaces ("req:a opt:b rest:* req"), or
                          NULL where the bind site knows no target: what
@@ -299,7 +311,6 @@ static inline sp_RbVal sp_bm_box_ret(sp_BoundMethod *m, sp_int raw) {
   sp_int r = m ? m->legacy_ret : SP_BM_RET_INT;
   switch (SP_BM_RET_KIND(r)) {
     case SP_BM_RET_STRBUF:    return sp_box_nullable_obj((void *)(uintptr_t)raw, SP_BUILTIN_STRBUF);
-    case SP_BM_RET_STR:       return sp_box_str_new((const char *)(uintptr_t)raw);
     case SP_BM_RET_INT_ARRAY: return sp_box_nullable_obj((void *)(uintptr_t)raw, SP_BUILTIN_INT_ARRAY);
     case SP_BM_RET_STR_ARRAY: return sp_box_nullable_obj((void *)(uintptr_t)raw, SP_BUILTIN_STR_ARRAY);
     case SP_BM_RET_NIL:       return sp_box_nil();
@@ -446,6 +457,23 @@ static inline sp_bool sp_bm_held_alias_same(const sp_BoundMethod *x, const sp_Bo
   const char *xc = sp_bm_held_canon(x->aliases, cls, &xn), *yc = sp_bm_held_canon(y->aliases, cls, &yn);
   return xc && yc && xn == yn && memcmp(xc, yc, xn) == 0;
 }
+/* The key an UnboundMethod of m keeps (its ident): m's own, or for a held
+   Method the "Owner#canonical" its map lists for the receiver's class, so
+   two names of one builtin method unbind to equal UnboundMethods
+   (`a.method(:size).unbind == a.method(:length).unbind` for a boxed a).
+   The text lives as long as the program, as a literal ident does. */
+static inline const char *sp_bm_unbind_ident(const sp_BoundMethod *m) {
+  if (!m || m->ident || !m->held || !m->aliases) return m ? m->ident : NULL;
+  const char *cls = sp_poly_class_name(sp_bm_held_recv(m->self));
+  size_t n;
+  const char *cn = cls ? sp_bm_held_canon(m->aliases, cls, &n) : NULL;
+  if (!cn) return NULL;
+  char *s = (char *)malloc(n + 1);
+  if (!s) return NULL;
+  memcpy(s, cn, n);
+  s[n] = 0;
+  return s;
+}
 /* Method#== / #eql? / #equal? and the Hash-key compare: the same bound receiver
    and the same target -- one fn, or one builtin method (ident). A class
    method has no fn (0), so its name tells it apart; an alias of a def shares
@@ -567,6 +595,20 @@ static inline sp_bool sp_bm_legacy_abi_ok(sp_BoundMethod *m, sp_int argc, const 
     if (!sp_bm_sig_pos_match(arg_sig + 8 * k, m->legacy_sig + 8 * k)) return FALSE;
   return TRUE;
 }
+/* The function a builtin's private method's Method binds (initialize,
+   initialize_copy ... of a builtin class, which a compiled program has no
+   route to call): its call, by whatever ABI the call site casts it to, raises
+   NotImplementedError before it reads an argument. */
+static SP_UNUSED sp_int sp_bm_private_builtin_call(void) {
+  sp_raise_cls("NotImplementedError", "spinel: a call through a Method of a builtin's private method (initialize, "
+               "initialize_copy, initialize_dup, initialize_clone, respond_to_missing?) is not supported");
+  return 0;
+}
+/* ...and the thunk such a Method takes for a call of any count */
+static SP_UNUSED sp_int sp_bm_private_builtin_thunk(void *cap, sp_int argc, sp_int *args) {
+  (void)cap; (void)argc; (void)args;
+  return sp_bm_private_builtin_call();
+}
 static inline sp_BoundMethod *sp_bound_method_new_d(void *self, sp_int self_kind, sp_int fn, const char *name, sp_int arity, const char *desc, const char *params, sp_Class owner, const char *src_file, sp_int src_line) { sp_BoundMethod *m = sp_bound_method_new(self, self_kind, fn, name, arity); m->desc = desc; m->params = params; m->owner = owner; m->src_file = src_file; m->src_line = src_line; return m; }
 /* Method#unbind on a BOXED method: the same target with the receiver dropped.
    A boxed value carries no syntax for the compile-time unbound rendering, so
@@ -580,7 +622,7 @@ static inline sp_BoundMethod *sp_bm_unbind(sp_BoundMethod *m) {
   u->src_file = m->src_file;
   u->src_line = m->src_line;
   u->proc_params = m->proc_params;
-  u->ident = m->ident; u->aliases = m->aliases; u->hkey = m->hkey;
+  u->ident = sp_bm_unbind_ident(m); u->aliases = m->aliases; u->hkey = m->hkey;
   u->unbound = 1;
   u->legacy_int_abi = m->legacy_int_abi;
   u->legacy_sig = m->legacy_sig;
