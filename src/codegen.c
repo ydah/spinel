@@ -10210,7 +10210,10 @@ static void unit_check(Compiler *c) {
         while (*dp == ' ') dp++;
         while (*gp == ' ') gp++;
       }
-      if (unit_slot_checked(dt) && !sp_streq(dt, gt)) {
+      /* (an object that may be nil is the same pointer: master's RBS marks it `T?`) */
+      size_t dl = strlen(dt);
+      int nil_obj = unit_class_index_named(dt) && strncmp(gt, dt, dl) == 0 && sp_streq(gt + dl, "?");
+      if (unit_slot_checked(dt) && !sp_streq(dt, gt) && !nil_obj) {
         char slot[64];
         if (last) snprintf(slot, sizeof slot, "the return");
         else snprintf(slot, sizeof slot, "parameter %d", i + 1);
