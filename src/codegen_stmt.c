@@ -21042,8 +21042,7 @@ static const char *bake_static_refusal(Mv v, TyKind t, char *why, size_t n) {
 /* the C text of a Float: one that reads back as the same double */
 static void emit_float_c(double f, Buf *b) {
   if (f != f) buf_puts(b, "__builtin_nan(\"\")");
-  else if (f > 1e308 * 10) buf_puts(b, "__builtin_inf()");
-  else if (f < -1e308 * 10) buf_puts(b, "(-__builtin_inf())");
+  else if (__builtin_isinf(f)) buf_puts(b, f > 0 ? "__builtin_inf()" : "(-__builtin_inf())");
   else {
     char t[40];
     snprintf(t, sizeof t, "%.17g", f);
