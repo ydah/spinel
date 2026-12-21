@@ -125,6 +125,11 @@ static const char *sp_unit_d_exc_parent(const char *name) {
   X(class_is_module,   sp_class_is_module_fn,    int,            (sp_Class c),                                    (c),                     K, (sp_int)c.cls_id) \
   X(class_user_inspect, sp_class_user_inspect_fn, sp_RbVal,      (sp_Class c, int *f),                            (c, f),                  K, (sp_int)c.cls_id) \
   X(class_user_to_s,   sp_class_user_to_s_fn,    sp_RbVal,       (sp_Class c, int *f),                            (c, f),                  K, (sp_int)c.cls_id) \
+  X(class_user_to_str, sp_class_user_to_str_fn,  sp_RbVal,       (sp_Class c, int *f),                            (c, f),                  K, (sp_int)c.cls_id) \
+  X(class_user_to_hash, sp_class_user_to_hash_fn, sp_RbVal,      (sp_Class c, int *f),                            (c, f),                  K, (sp_int)c.cls_id) \
+  X(class_inspect_name, sp_class_inspect_name_fn, const char *,  (sp_Class c),                                    (c),                     K, (sp_int)c.cls_id) \
+  X(bivar_nstatic,     sp_bivar_nstatic_fn,      int64_t,        (const void *p, int id),                         (p, id),                 K, id) \
+  X(builtin_display,   sp_builtin_display_fn,    sp_RbVal,       (sp_RbVal v, int i, int *f),                     (v, i, f),               K, SP_UNIT_VKEY(v)) \
   X(user_exc_layout,   sp_user_exc_layout_fn,    size_t,         (const char *nm, void (**i)(void *)),            (nm, i),                 E, nm) \
   X(user_exc_mod_match, sp_user_exc_mod_match_fn, int,           (const char *nm, const char *md),                (nm, md),                E, nm) \
   X(user_exc_modules,  sp_user_exc_modules_fn,   const char *const *, (const char *nm),                           (nm),                    E, nm) \
