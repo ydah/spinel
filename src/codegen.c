@@ -24219,6 +24219,11 @@ static int program_needs_class_machinery(Compiler *c) {
   for (int i = 0; i < nt->count && !need; i++) {
     const char *ty = nt_type(nt, i);
     NodeKind ty_k = nt_kind(nt, i);
+    /* a baked constant that holds an object: Marshal.load answers it boxed,
+       unboxed into the class's slot through sp_poly_unbox_cls (bake.h) */
+    if (ty_k == NK_ConstantWriteNode && comp_const_at(c, i) && ty_is_object(comp_const_at(c, i)->type) &&
+        bake_find(nt_file_path(nt, (int)nt_int(nt, i, "node_file", -1)), (int)nt_int(nt, i, "node_line", 0)))
+      need = 1;
     if (!ty || (dsl && dsl[i]) || node_scope_unemitted(c, i) || cg_const_node_pruned(i)) continue;
     if (ty_k == NK_CallNode) {
       const char *nm = nt_str(nt, i, "name");
