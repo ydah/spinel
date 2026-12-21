@@ -22537,9 +22537,15 @@ static void emit_stmt_node(Compiler *c, int id, Buf *b, int indent) {
   /* `spinel bake --suggest` (A11): a timer around each constant write */
   int sg = g_bake_suggest && ty_k == NK_ConstantWriteNode
          ? bake_suggest_index(nt_file_path(nt, (int)nt_int(nt, id, "node_file", -1)), (int)nt_int(nt, id, "node_line", 0)) : -1;
+  /* stage 0: the guard (lib/spinel_bake_guard.c) is told which marked
+     constant is being computed, by the magic paths it answers */
+  int mk = g_bake_stage0 && ty_k == NK_ConstantWriteNode
+         ? bake_stage0_mark(nt_file_path(nt, (int)nt_int(nt, id, "node_file", -1)), (int)nt_int(nt, id, "node_line", 0)) : -1;
   if (sg >= 0) { emit_indent(b, indent); buf_printf(b, "{ extern void sp_bk_sg_begin(int); sp_bk_sg_begin(%d); }\n", sg); }
+  if (mk >= 0) { emit_indent(b, indent); buf_printf(b, "{ extern int access(const char *, int); (void)access(\"/__spinel_bake_guard__/const/%d\", 0); }\n", mk); }
   int cw = emit_attr_global_const_write_stmt(c, id, b, indent, nt, ty_k);
   if (sg >= 0) { emit_indent(b, indent); buf_printf(b, "{ extern void sp_bk_sg_end(int); sp_bk_sg_end(%d); }\n", sg); }
+  if (mk >= 0) { emit_indent(b, indent); buf_puts(b, "{ extern int access(const char *, int); (void)access(\"/__spinel_bake_guard__/end\", 0); }\n"); }
   if (cw) return;
   if (emit_multi_write_stmt(c, id, b, indent, nt, ty_k)) return;
   if (ty_k == NK_SingletonClassNode) {

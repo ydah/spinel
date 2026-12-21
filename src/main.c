@@ -517,9 +517,9 @@ static void usage(void) {
     "               NotImplementedError when reached (a refusal outside any\n"
     "               statement of a method, when the method is called)\n"
     "  --bake-input=GLOB  A file the constants marked `# spinel: bake` read at\n"
-    "              build time (from the entry's directory); repeatable\n"
+    "              build time (from the root: spin.toml's directory); repeatable\n"
     "  --bake-allow=WHAT  Let those constants read ENV:NAME, time or random\n"
-    "  --bake-verify  Run stage 0 twice and stop when the values differ\n"
+    "  --bake-verify  Run stage 0 even when the cache holds its values\n"
     "  bake --suggest FILE [OPTS] [-- ARGS]  Run FILE once and list the\n"
     "              constants worth `# spinel: bake` (docs/bake.md)\n"
     "  --bake-mode=MODE  How a baked value is written: marshal (loaded at\n"
@@ -1228,6 +1228,11 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     /* build-time constant initialization (src/bake.c, docs/bake.md) */
     else if (sp_streq(a, "--bake-stage0"))  { g_bake_stage0 = 1; i++; }
     else if (sp_streq(a, "--bake-verify"))  { g_bake_verify = 1; i++; }
+    else if (!strncmp(a, "--bake-mark=", 12)) {
+      g_bake_marks = realloc(g_bake_marks, (size_t)(g_bake_nmarks + 1) * sizeof *g_bake_marks);
+      g_bake_marks[g_bake_nmarks++] = (char *)(a + 12);
+      i++;
+    }
     else if (!strncmp(a, "--bake-suggest-build=", 21)) { g_bake_suggest = a + 21; i++; }
     else if (!strncmp(a, "--bake-mode=", 12)) {
       const char *m = a + 12;
@@ -2274,11 +2279,14 @@ int main(int argc, char **argv) {
   if (g_bake_stage0 && bake_stage0_refusals(nt)) { nt_free(nt); return 1; }
   if (g_bake_suggest && bake_suggest_write_list()) { nt_free(nt); return 1; }
   /* (stage 0 runs here: for a board or wasm, the host's compiler builds it) */
-  if (!g_bake_suggest && !o.emit_rbs && !o.emit_symbol_map && g_nbake &&
-      bake_stage0(argv[0], o.source, o.int_overflow,
-                  o.target_wasi || (!sp_streq(o.cc_cmd, "cc") && probe_newlib(o.cc_cmd)) ? "cc" : o.cc_cmd)) {
-    nt_free(nt);
-    return 1;
+  if (!g_bake_suggest && !o.emit_rbs && !o.emit_symbol_map && g_nbake) {
+    char bake_lib[4096];
+    resolve_lib_dir(argv[0], bake_lib, sizeof bake_lib);
+    if (bake_stage0(argv[0], bake_lib, o.source, o.int_overflow,
+                    o.target_wasi || (!sp_streq(o.cc_cmd, "cc") && probe_newlib(o.cc_cmd)) ? "cc" : o.cc_cmd)) {
+      nt_free(nt);
+      return 1;
+    }
   }
 
   /* the CRuby shim's feature name (Init_<feature>, the require name) derives
@@ -2301,8 +2309,8 @@ int main(int argc, char **argv) {
   nt_free(nt);
   decide_write_log();
   if (!csrc) { fprintf(stderr, "spinel: codegen failed\n"); return 1; }
-  if (g_bake_stage0 || g_bake_suggest) {
-    const char *gd = g_bake_stage0 ? bake_stage0_guards() : bake_suggest_runtime();
+  if (g_bake_suggest) {
+    const char *gd = bake_suggest_runtime();
     size_t cl = strlen(csrc), gl = strlen(gd);
     csrc = realloc(csrc, cl + gl + 1);
     if (!csrc) { fprintf(stderr, "spinel: out of memory\n"); return 1; }

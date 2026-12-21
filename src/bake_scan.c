@@ -17,6 +17,8 @@ int g_bake_stage0;
 char **g_bake_allow, **g_bake_inputs;
 int g_bake_nallow, g_bake_ninputs;
 int g_bake_verify;
+char **g_bake_marks;
+int g_bake_nmarks;
 int g_bake_mode;
 BakeSgConst *g_bake_sg;
 int g_nbake_sg;
@@ -190,4 +192,17 @@ int sp_bake_scan(const void *parser, const void *root, const char *path, const c
     g_bake[g_nbake++] = (BakeConst){ abs ? abs : strdup(path), strdup(shown), line, strdup(name), NULL, 0, NULL };
   }
   return 1;
+}
+
+int bake_stage0_mark(const char *shown, int line) {
+  if (!g_bake_nmarks || !shown) return -1;
+  char *abs = realpath(shown, NULL);
+  int at = -1;
+  for (int i = 0; abs && at < 0 && i < g_bake_nmarks; i++) {
+    const char *colon = strrchr(g_bake_marks[i], ':');
+    if (colon && atoi(colon + 1) == line && strlen(abs) == (size_t)(colon - g_bake_marks[i]) &&
+        strncmp(abs, g_bake_marks[i], (size_t)(colon - g_bake_marks[i])) == 0) at = i;
+  }
+  free(abs);
+  return at;
 }

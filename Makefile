@@ -4188,6 +4188,7 @@ install: all bin/spin
 	  echo "note: spinel_rbs_extract not built (RBS parser absent via 'make deps'); --rbs seeds will be unavailable in this install"; \
 	fi
 	install -m 644 lib/libspinel_rt.a    $(SPNLDIR)/lib/
+	install -m 644 lib/spinel_bake_guard.c $(SPNLDIR)/lib/
 	install -m 644 lib/sp_bigint_none.o $(SPNLDIR)/lib/
 	install -m 644 lib/libspinel_rt_mt.a $(SPNLDIR)/lib/
 	install -m 644 lib/libspinel_rt_nogc.a lib/libspinel_rt_mt_nogc.a $(SPNLDIR)/lib/

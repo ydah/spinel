@@ -42,13 +42,20 @@ extern int g_bake_mode;
    error it reported. parser and root are Prism's. */
 int sp_bake_scan(const void *parser, const void *root, const char *path, const char *shown);
 
-/* (driver) build and run stage 0 for the marks; 0 on success */
-int bake_stage0(const char *argv0, const char *source, const char *int_overflow, const char *cc_cmd);
+/* (driver) build and run stage 0 for the marks, under the guard of lib_dir
+   (spinel_bake_guard.c); 0 on success */
+int bake_stage0(const char *argv0, const char *lib_dir, const char *source, const char *int_overflow, const char *cc_cmd);
 
 /* (driver) a program of stage 0 that reads ARGV or $0: reported, 1 */
 int bake_stage0_refusals(const void *nt);
-/* (driver) the C that stage 0 adds to its own program: the guards */
-const char *bake_stage0_guards(void);
+/* --bake-mark=PATH:LINE (stage 0): the marked constants, in the order of
+   the build that runs stage 0; the guard (lib/spinel_bake_guard.c) is told
+   which one is being computed */
+extern char **g_bake_marks;
+extern int g_bake_nmarks;
+/* (codegen) the number of the marked constant written at line `line` of
+   file `shown` in stage 0, or -1 */
+int bake_stage0_mark(const char *shown, int line);
 /* (codegen) the marked constant written at line `line` of file `shown`, or NULL */
 const BakeConst *bake_find(const char *shown, int line);
 /* the value of bc, read once (bake_marshal_read); 0 and the reason in *err

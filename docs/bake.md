@@ -87,34 +87,45 @@ the smaller in each measurement, from 1000 to 10000000 elements
 ## What stage 0 may read
 
 A baked value must not hold a value of the build machine. Stage 0 stops the
-build when the right side reads one of these:
+build when the right side reads one of these, with the constant and a code
+of the specification of spinel-bake (`docs/spec.md` there):
 
-| Read | Allow it with |
-|---|---|
-| `ENV["NAME"]` | `--bake-allow=ENV:NAME` |
-| `Time.now` | `--bake-allow=time` |
-| `rand`, `Random.new` with no seed | `--bake-allow=random` |
-| `ARGV`, `$0`, `Dir.pwd`, a relative path | not allowed |
-| A file that is not an input | `--bake-input=GLOB` |
+| Read | Code | Allow it with |
+|---|---|---|
+| A file that is not an input, its attributes, a directory listing, a relative path; a write | SB0201 | `--bake-input=GLOB` |
+| `ENV["NAME"]` | SB0202 | `--bake-allow=ENV:NAME` |
+| `Time.now`, the real-time clock | SB0203 | `--bake-allow=time` |
+| `rand`, `Random.new` with no seed, `/dev/urandom` | SB0204 | `--bake-allow=random` |
+| `Dir.pwd`, `Dir.home`, the user database | SB0205 | not allowed |
+| `ARGV`, `$0` | SB0206 | not allowed |
+| The host name | SB0207 | not allowed |
+| A command (`system`, a backquote, `spawn`) | SB0208 | not allowed |
+| The network | SB0209 | not allowed |
 
-A glob of `--bake-input` names files from the directory of the entry file.
-Write paths from `__dir__`.
+The root of the program is the nearest directory above the entry file that
+holds `spin.toml`, else the directory of the entry file. A file with a mark
+must be under it (SB0105). A glob of `--bake-input` names files from the
+root; a directory takes all the files under it. Write paths from `__dir__`.
 
 Do not bake a secret. A baked value is in the binary, for anyone with the
 binary to read.
 
-The checks replace the functions of the C library that read those values in
-the program of stage 0. They do not see `ENV.to_h` or `ENV.each`, which read
-the environment directly, or a variable named `SPINEL_*`, which the runtime
-reads for its own settings.
+The guard is `lib/spinel_bake_guard.c`, the same file as the guard of
+spinel-bake. Stage 0 links it, and it replaces the functions of the C
+library that read those values. Stage 0 runs in an empty directory with no
+environment but the variables named `SPINEL_*` and those of
+`--bake-allow=ENV:NAME`.
 
-`--bake-verify` runs stage 0 twice and stops when the two values differ:
-the value then depends on something that is not an input.
+A read that does not go through the C library is not seen, so stage 0 runs
+twice and stops when the two values of a constant differ (SB0210): the
+value depends on something that is not an input. A constant that read an
+allowed time or random number is left out of that comparison.
+`--bake-verify` runs stage 0 even when the cache holds its values.
 
 ## The cache
 
-Stage 0 runs again only when its C, an input file, the compiler, or an
-option (`--int-overflow`, `--cc`, `--bake-allow`, `--bake-input`) changes.
+Stage 0 runs again only when its C, the guard, an input file, the compiler,
+or an option (`--int-overflow`, `--cc`, `--bake-allow`, `--bake-input`) changes.
 The results are under `$SPINEL_CACHE_DIR/bake` (else
 `$XDG_CACHE_HOME/spinel/bake`, else `~/.cache/spinel/bake`).
 `SPINEL_BAKE_LOG=1` prints `stage 0 cached` when the cache answers.

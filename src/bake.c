@@ -99,7 +99,7 @@ static void bk_root(char *out, size_t sz) {
   else snprintf(out, sz, "%s/spinel-bake", (e = getenv("TMPDIR")) && *e ? e : "/tmp");
 }
 
-/* The directory a relative --bake-input names its files from: the entry's */
+/* The entry's directory, real */
 static void bk_base(const char *source, char *out, size_t sz) {
   char *abs = realpath(source, NULL);
   snprintf(out, sz, "%s", abs ? abs : source);
@@ -134,30 +134,98 @@ static void bk_log(const char *what, const char *text) {
   }
 }
 
-/* The options of a compile of stage 0 */
-static void bk_stage0_opts(BkBuf *b, const char *base, const char *int_overflow, const char *cc_cmd) {
-  /* (-g: a backtrace has the program's lines) */
-  bb_puts(b, " --bake-stage0 -g --int-overflow=");
+/* The root of the program (docs/bake.md): the nearest directory above the
+   entry that holds spin.toml, else the entry's directory */
+static void bk_project_root(const char *base, char *out, size_t sz) {
+  char dir[PATH_MAX], toml[PATH_MAX + 16];
+  snprintf(dir, sizeof dir, "%s", base);
+  for (;;) {
+    snprintf(toml, sizeof toml, "%s/spin.toml", dir);
+    if (access(toml, F_OK) == 0) { snprintf(out, sz, "%s", dir); return; }
+    char *sl = strrchr(dir, '/');
+    if (!sl || sl == dir) break;
+    *sl = '\0';
+  }
+  snprintf(out, sz, "%s", base);
+}
+
+/* --bake-input GLOB, absolute: a relative one goes from the root. The guard
+   matches a file's real path, so the glob's directory is real too, and a
+   directory ends with / (all the files under it). */
+static void bk_input_glob(const char *root, const char *g, char *pat, size_t sz) {
+  int rel = g[0] != '/';
+  snprintf(pat, sz, "%s%s%s", rel ? root : "", rel ? "/" : "", g);
+  char *sl = strrchr(pat, '/'), dirreal[PATH_MAX];
+  if (sl && sl != pat) {
+    *sl = '\0';
+    if (realpath(pat, dirreal)) { *sl = '/'; snprintf(pat, sz, "%s%s", dirreal, strrchr(g, '/') ? strrchr(g, '/') : sl); }
+    else *sl = '/';
+  }
+  struct stat sb;
+  size_t n = strlen(pat);
+  if (n && pat[n - 1] != '/' && stat(pat, &sb) == 0 && S_ISDIR(sb.st_mode) && n + 1 < sz) { pat[n] = '/'; pat[n + 1] = '\0'; }
+}
+
+/* The options of a compile of stage 0: the guard linked in, and the place
+   of each marked constant, so that the guard knows which one runs */
+static void bk_stage0_opts(BkBuf *b, const char *guard, const char *int_overflow, const char *cc_cmd) {
+  /* (no -g: a backtrace would run addr2line, which the guard stops) */
+  bb_puts(b, " --bake-stage0 --int-overflow=");
   bb_shq(b, int_overflow);
   bb_puts(b, " --cc=");
   bb_shq(b, cc_cmd);
-  for (int i = 0; i < g_bake_nallow; i++) { bb_puts(b, " --bake-allow="); bb_shq(b, g_bake_allow[i]); }
-  /* (stage 0's entry is in the work directory: a relative glob goes from
-     the entry's directory) */
+  bb_puts(b, " --link ");
+  bb_shq(b, guard);
+  for (int i = 0; i < g_nbake; i++) {
+    char m[PATH_MAX + 32];
+    snprintf(m, sizeof m, "--bake-mark=%s:%d", g_bake[i].path, g_bake[i].line);
+    bb_puts(b, " ");
+    bb_shq(b, m);
+  }
+}
+
+/* The command that runs stage 0 under the guard (lib/spinel_bake_guard.c):
+   in an empty directory, with the variables of --bake-allow=ENV:NAME and
+   SPINEL_* alone, since ENV.to_h reads the environment past getenv */
+extern char **environ;
+static void bk_env(BkBuf *b, const char *name, const char *v) {
+  BkBuf kv = {0};
+  bb_printf(&kv, "%s=", name);
+  bb_puts(&kv, v);
+  bb_puts(b, " ");
+  bb_shq(b, kv.p);
+  free(kv.p);
+}
+static void bk_stage0_run_cmd(BkBuf *b, const char *bin, const char *cwd, const char *root, const char *out) {
+  bb_puts(b, "cd ");
+  bb_shq(b, cwd);
+  bb_puts(b, " && exec env -i");
+  for (char **e = environ; *e; e++) {
+    if (!strchr(*e, '=') || strncmp(*e, "SPINEL_", 7) != 0 || strncmp(*e, "SPINEL_BAKE_GUARD_", 18) == 0) continue;
+    bb_puts(b, " ");
+    bb_shq(b, *e);
+  }
+  BkBuf allow = {0}, inputs = {0};
+  for (int i = 0; i < g_bake_nallow; i++) {
+    const char *a = g_bake_allow[i], *v;
+    bb_printf(&allow, "%s%s", i ? "," : "", a);
+    if (strncmp(a, "ENV:", 4) == 0 && (v = getenv(a + 4))) bk_env(b, a + 4, v);
+  }
   for (int i = 0; i < g_bake_ninputs; i++) {
     char pat[PATH_MAX * 2];
-    int rel = g_bake_inputs[i][0] != '/';
-    snprintf(pat, sizeof pat, "%s%s%s", rel ? base : "", rel ? "/" : "", g_bake_inputs[i]);
-    /* (the guard matches a file's real path: the glob's directory is real too) */
-    char *sl = strrchr(pat, '/'), dirreal[PATH_MAX];
-    if (sl && sl != pat) {
-      *sl = '\0';
-      if (realpath(pat, dirreal)) { *sl = '/'; snprintf(pat, sizeof pat, "%s%s", dirreal, strrchr(g_bake_inputs[i], '/') ? strrchr(g_bake_inputs[i], '/') : sl); }
-      else *sl = '/';
-    }
-    bb_puts(b, " --bake-input=");
-    bb_shq(b, pat);
+    bk_input_glob(root, g_bake_inputs[i], pat, sizeof pat);
+    if (i) bb_puts(&inputs, "\n");
+    bb_puts(&inputs, pat);
   }
+  bk_env(b, "SPINEL_BAKE_GUARD_MODE", "refuse");
+  bk_env(b, "SPINEL_BAKE_GUARD_ROOT", root);
+  bk_env(b, "SPINEL_BAKE_GUARD_INPUTS", inputs.p ? inputs.p : "");
+  bk_env(b, "SPINEL_BAKE_GUARD_ALLOW", allow.p ? allow.p : "");
+  bk_env(b, "SPINEL_BAKE_GUARD_OUT", out);
+  free(allow.p);
+  free(inputs.p);
+  bb_puts(b, " ");
+  bb_shq(b, bin);
 }
 
 static void bk_hash_file(Sha256 *s, const char *path) {
@@ -188,63 +256,128 @@ static int bk_load(const char *dir) {
   return 1;
 }
 
-/* A failed run of stage 0. A guard's SecurityError (bake_stage0_guards) is
-   told at the line of the program that raised it, with the constant marked
-   last above that line; another failure as stage 0 printed it. Paths under
-   the current directory are shown from it. */
-static void bk_report_failure(const char *log) {
+/* Paths under the current directory, shown from it */
+static char *bk_shown(const char *text) {
   char cwd[PATH_MAX];
   size_t cl = getcwd(cwd, sizeof cwd) ? strlen(cwd) : 0;
   BkBuf t = {0};
-  for (const char *s = log; *s;) {
+  for (const char *s = text; *s;) {
     if (cl && strncmp(s, cwd, cl) == 0 && s[cl] == '/') s += cl + 1;
     else bb_putn(&t, s++, 1);
   }
   if (!t.p) bb_puts(&t, "");
-  const char *err = strstr(t.p, " (SecurityError)");
-  /* (the first frame of the program's own, past the guard's and the runtime's) */
-  const char *from = err ? strstr(err, "\tfrom ") : NULL;
-  while (from) {
-    const char *eol = strchr(from, '\n'), *b0 = strstr(from, "bake0.rb"), *co = strchr(from + 6, ':');
-    if (!eol) eol = from + strlen(from);
-    if ((!b0 || b0 > eol) && co && co < eol && co[1] >= '0' && co[1] <= '9') break;
-    from = strstr(from + 1, "\tfrom ");
-  }
-  if (err && from) {
-    const char *ls = err;
-    while (ls > t.p && ls[-1] != '\n') ls--;
-    const char *msg = strstr(ls, "': ");
-    msg = msg && msg < err ? msg + 3 : ls;
-    from += 6;
-    const char *colon = strchr(from, ':');
-    int line = colon ? atoi(colon + 1) : 0;
-    const char *name = NULL;
-    int best = 0;
-    for (int i = 0; colon && i < g_nbake; i++) {
-      size_t pl = strlen(g_bake[i].shown);
-      if (pl == (size_t)(colon - from) && strncmp(g_bake[i].shown, from, pl) == 0 &&
-          g_bake[i].line <= line && g_bake[i].line > best) { best = g_bake[i].line; name = g_bake[i].name; }
-    }
-    fprintf(stderr, "spinel: %.*s:%d: %s%s%.*s\n", colon ? (int)(colon - from) : 0, from, line,
-            name ? name : "", name ? ": " : "", (int)(err - msg), msg);
-  }
-  else {
-    /* (a raise of stage 0's own code: its message alone) */
-    const char *eol = strchr(t.p, '\n'), *b0 = strstr(t.p, "bake0.rb:"), *m = strstr(t.p, "': ");
-    if (eol && b0 && b0 < eol && m && m < eol)
-      fprintf(stderr, "spinel: stage 0 of `# spinel: bake` failed: %.*s\n", (int)(eol - m - 3), m + 3);
-    else fprintf(stderr, "spinel: stage 0 of `# spinel: bake` failed: %s", t.p);
-  }
-  free(t.p);
+  return t.p;
 }
 
-int bake_stage0(const char *argv0, const char *source, const char *int_overflow, const char *cc_cmd) {
+/* A failed run of stage 0: an exception or an exit, as stage 0 printed it
+   (SB0212) */
+static void bk_report_failure(const char *log) {
+  char *t = bk_shown(log);
+  /* (a raise: its message alone) */
+  const char *eol = strchr(t, '\n'), *m = strstr(t, "': ");
+  if (eol && m && m < eol)
+    fprintf(stderr, "spinel: error[SB0212]: stage 0 of `# spinel: bake` failed: %.*s\n", (int)(eol - m - 3), m + 3);
+  else fprintf(stderr, "spinel: error[SB0212]: stage 0 of `# spinel: bake` failed: %s", t);
+  free(t);
+}
+
+/* A read the guard refused: `spinel-bake-guard: CODE N WHAT DETAIL`, N the
+   marked constant being computed (-1: none) */
+static void bk_report_hit(const char *line) {
+  char code[16] = "", what[64] = "";
+  int n = -1, off = 0;
+  if (sscanf(line, "spinel-bake-guard: %15s %d %63s %n", code, &n, what, &off) < 3) return;
+  int relative = off && line[off] != '/';
+  char *detail = bk_shown(off ? line + off : "-");
+  const char *fmt, *hint = "";
+  if (strcmp(code, "SB0201") == 0) {
+    if (strcmp(what, "write") == 0) fmt = "%s is written, out of the output of stage 0";
+    else if (relative) fmt = "%s is opened by a relative path", hint = "use a path from __dir__";
+    else if (strcmp(what, "opendir") == 0) fmt = "the directory %s is listed and is not an input", hint = "declare it with --bake-input=DIR/";
+    else if (strstr(what, "open")) fmt = "%s is read and is not an input", hint = "declare it with --bake-input=GLOB";
+    else fmt = "the attributes of %s are read and it is not an input", hint = "declare it with --bake-input=GLOB";
+  }
+  else if (strcmp(code, "SB0202") == 0) fmt = "ENV[\"%s\"] is read";
+  else if (strcmp(code, "SB0203") == 0) fmt = "the clock is read (%s)", hint = "allow it with --bake-allow=time";
+  else if (strcmp(code, "SB0204") == 0) fmt = "random numbers are read (%s)", hint = "allow it with --bake-allow=random";
+  else if (strcmp(code, "SB0205") == 0) fmt = "the working or home directory is read (%s)", hint = "use a path from __dir__";
+  else if (strcmp(code, "SB0207") == 0) fmt = "the name of the host is read (%s)";
+  else if (strcmp(code, "SB0208") == 0) fmt = "a command is run (%s)";
+  else if (strcmp(code, "SB0209") == 0) fmt = "the network is used (%s)";
+  else fmt = "%s is refused";
+  const char *arg = strcmp(code, "SB0201") == 0 || strcmp(code, "SB0202") == 0 ? detail : what;
+  char text[PATH_MAX + 256], env_hint[512];
+  snprintf(text, sizeof text, fmt, arg);
+  if (strcmp(code, "SB0202") == 0) { snprintf(env_hint, sizeof env_hint, "allow it with --bake-allow=ENV:%s", detail); hint = env_hint; }
+  if (n >= 0 && n < g_nbake) fprintf(stderr, "spinel: %s:%d: error[%s]: %s: ", g_bake[n].shown, g_bake[n].line, code, g_bake[n].name);
+  else fprintf(stderr, "spinel: error[%s]: ", code);
+  fprintf(stderr, "%s at build time (stage 0 of `# spinel: bake`)%s%s\n", text, *hint ? "; " : "", hint);
+  free(detail);
+}
+
+/* The lines of the guard in log: the first refused read is reported (1);
+   a constant that read an allowed time or random number is marked in used.
+   The other lines stay in log. */
+static int bk_guard_lines(BkBuf *log, char *used) {
+  static const char tag[] = "spinel-bake-guard: ";
+  BkBuf rest = {0};
+  int hit = 0;
+  for (const char *s = log->p ? log->p : ""; *s;) {
+    const char *nl = strchr(s, '\n');
+    size_t n = nl ? (size_t)(nl - s + 1) : strlen(s);
+    if (strncmp(s, tag, sizeof tag - 1) == 0) {
+      char line[PATH_MAX * 2];
+      snprintf(line, sizeof line, "%.*s", (int)(nl ? n - 1 : n), s);
+      int k;
+      if (sscanf(line, "spinel-bake-guard: used %d", &k) == 1) { if (k >= 0 && k < g_nbake) used[k] = 1; }
+      else if (!hit) { bk_report_hit(line); hit = 1; }
+    }
+    else bb_putn(&rest, s, n);
+    s += n;
+  }
+  if (!rest.p) bb_puts(&rest, "");
+  free(log->p);
+  *log = rest;
+  return hit;
+}
+
+/* path from the current directory, with ../ where it is outside it */
+static void bk_rel(const char *path, char *out, size_t sz) {
+  char cwd[PATH_MAX];
+  if (!getcwd(cwd, sizeof cwd) || path[0] != '/' || strcmp(cwd, "/") == 0) { snprintf(out, sz, "%s", path); return; }
+  /* (same: the end of the directories cwd and path have in common) */
+  size_t cl = strlen(cwd), same = 0;
+  if (strncmp(cwd, path, cl) == 0 && path[cl] == '/') same = cl;
+  else for (size_t i = 0; cwd[i] && cwd[i] == path[i]; i++) if (cwd[i] == '/') same = i;
+  out[0] = '\0';
+  for (const char *p = cwd + same; *p; p++)
+    if (*p == '/') strncat(out, "../", sz - strlen(out) - 1);
+  strncat(out, path + same + 1, sz - strlen(out) - 1);
+}
+
+int bake_stage0(const char *argv0, const char *lib_dir, const char *source, const char *int_overflow, const char *cc_cmd) {
   if (!g_nbake) return 0;
-  char self[PATH_MAX], root[PATH_MAX], base[PATH_MAX], dir[PATH_MAX], path[PATH_MAX + 64];
+  char self[PATH_MAX], root[PATH_MAX], base[PATH_MAX], proot[PATH_MAX], dir[PATH_MAX], path[PATH_MAX + 64];
   if (strchr(argv0, '/') && realpath(argv0, self)) {}
   else snprintf(self, sizeof self, "%s", argv0);
   bk_root(root, sizeof root);
   bk_base(source, base, sizeof base);
+  bk_project_root(base, proot, sizeof proot);
+  /* each marked file is under the root (SB0105) */
+  for (int i = 0; i < g_nbake; i++) {
+    size_t pl = strlen(proot);
+    if (strncmp(g_bake[i].path, proot, pl) != 0 || g_bake[i].path[pl] != '/') {
+      char rel[PATH_MAX * 2];
+      bk_rel(g_bake[i].path, rel, sizeof rel);
+      fprintf(stderr, "spinel: %s: error[SB0105]: %s: the file of a baked constant is outside the root of the program, %s\n",
+              rel, g_bake[i].name, proot);
+      return 1;
+    }
+  }
+  /* the guard of stage 0: the same file as spinel-bake's (docs/bake.md) */
+  char guard[PATH_MAX + 32];
+  snprintf(guard, sizeof guard, "%s/spinel_bake_guard.c", lib_dir);
+  if (access(guard, R_OK) != 0) { fprintf(stderr, "spinel: no guard of stage 0 at %s\n", guard); return 1; }
 
   /* The work of one entry has a place of its own, the same each build, so
      that the C of stage 0 is the same each build.
@@ -253,6 +386,8 @@ int bake_stage0(const char *argv0, const char *source, const char *int_overflow,
   sha256_hex(base, strlen(base), key);
   snprintf(dir, sizeof dir, "%s/src/%.16s", root, key);
   bk_mkdirs(dir);
+  /* (real: the guard takes a path as it is, without its links) */
+  { char real[PATH_MAX]; if (realpath(dir, real)) snprintf(dir, sizeof dir, "%s", real); }
   char out[PATH_MAX + 8];
   snprintf(out, sizeof out, "%s/out", dir);
   bk_mkdirs(out);
@@ -260,6 +395,8 @@ int bake_stage0(const char *argv0, const char *source, const char *int_overflow,
   /* A3: the program of stage 0 */
   BkBuf rb = {0};
   bb_puts(&rb, "# Generated by spinel: stage 0 of `# spinel: bake` (docs/bake.md).\n");
+  /* (the guard checks what runs after this: the start of the runtime is not) */
+  bb_puts(&rb, "File.exist?(\"/__spinel_bake_guard__/arm\")\n");
   for (int i = 0; i < g_nbake; i++) {
     int seen = 0;
     for (int k = 0; k < i; k++) if (strcmp(g_bake[k].path, g_bake[i].path) == 0) seen = 1;
@@ -299,22 +436,27 @@ int bake_stage0(const char *argv0, const char *source, const char *int_overflow,
       bb_printf(&rb, "__spinel_bake_fits32(%s, \"%s\")\n", g_bake[i].name, g_bake[i].name);
   }
   for (int i = 0; i < g_nbake; i++) {
-    char f[PATH_MAX + 32];
+    /* (const_get reads a private constant too) */
+    char f[PATH_MAX + 32], v[1200];
+    const char *last = strrchr(g_bake[i].name, ':');
+    if (last) snprintf(v, sizeof v, "%.*s.const_get(:%s)", (int)(last - 1 - g_bake[i].name), g_bake[i].name, last + 1);
+    else snprintf(v, sizeof v, "Object.const_get(:%s)", g_bake[i].name);
     snprintf(f, sizeof f, "%s/%d.marshal", out, i);
     bb_puts(&rb, "File.binwrite(");
     bb_q(&rb, f, '\'');
-    bb_printf(&rb, ", Marshal.dump(%s))\n", g_bake[i].name);
+    bb_printf(&rb, ", Marshal.dump(%s))\n", v);
     snprintf(f, sizeof f, "%s/%d.frozen", out, i);
     bb_puts(&rb, "File.write(");
     bb_q(&rb, f, '\'');
-    bb_printf(&rb, ", __spinel_bake_frozen(%s, +\"\", {}))\n", g_bake[i].name);
+    bb_printf(&rb, ", __spinel_bake_frozen(%s, +\"\", {}))\n", v);
   }
   char rb_path[PATH_MAX + 16];
   snprintf(rb_path, sizeof rb_path, "%s/bake0.rb", dir);
   if (!bk_write(rb_path, rb.p, rb.len)) { fprintf(stderr, "spinel: cannot write %s\n", rb_path); return 1; }
   free(rb.p);
 
-  /* A9: the key: the C of stage 0, the inputs, the compiler, the options */
+  /* A9: the key: the C of stage 0, the guard, the inputs, the compiler, the
+     options */
   BkBuf cmd = {0}, log = {0};
   bb_shq(&cmd, self);
   bb_puts(&cmd, " ");
@@ -322,7 +464,7 @@ int bake_stage0(const char *argv0, const char *source, const char *int_overflow,
   bb_puts(&cmd, " -c --force -o ");
   snprintf(path, sizeof path, "%s/bake0.c", dir);
   bb_shq(&cmd, path);
-  bk_stage0_opts(&cmd, base, int_overflow, cc_cmd);
+  bk_stage0_opts(&cmd, guard, int_overflow, cc_cmd);
   int st = bk_run(cmd.p, &log);
   free(cmd.p);
   if (st != 0) {
@@ -334,10 +476,11 @@ int bake_stage0(const char *argv0, const char *source, const char *int_overflow,
   Sha256 s;
   sha256_init(&s);
   bk_hash_file(&s, path);
+  bk_hash_file(&s, guard);
   for (int i = 0; i < g_bake_ninputs; i++) {
     glob_t gl;
     char pat[PATH_MAX * 2];
-    snprintf(pat, sizeof pat, "%s%s%s", g_bake_inputs[i][0] == '/' ? "" : base,
+    snprintf(pat, sizeof pat, "%s%s%s", g_bake_inputs[i][0] == '/' ? "" : proot,
              g_bake_inputs[i][0] == '/' ? "" : "/", g_bake_inputs[i]);
     if (glob(pat, 0, NULL, &gl) == 0) {
       for (size_t k = 0; k < gl.gl_pathc; k++) bk_hash_file(&s, gl.gl_pathv[k]);
@@ -369,7 +512,7 @@ int bake_stage0(const char *argv0, const char *source, const char *int_overflow,
   bb_shq(&cmd, rb_path);
   bb_puts(&cmd, " -o ");
   bb_shq(&cmd, bin);
-  bk_stage0_opts(&cmd, base, int_overflow, cc_cmd);
+  bk_stage0_opts(&cmd, guard, int_overflow, cc_cmd);
   st = bk_run(cmd.p, &log);
   free(cmd.p);
   if (st != 0) {
@@ -378,14 +521,23 @@ int bake_stage0(const char *argv0, const char *source, const char *int_overflow,
     return 1;
   }
   free(log.p);
-  unsigned char **first = NULL;
-  size_t *first_len = NULL;
-  for (int run = 0; run < (g_bake_verify ? 2 : 1); run++) {
+  /* A10: stage 0 runs twice, in an empty directory, and the two values of
+     each constant are the same, unless it read an allowed time or random
+     number (SB0210): a read the guard cannot see changes them */
+  char cwd[PATH_MAX + 8];
+  snprintf(cwd, sizeof cwd, "%s/cwd", dir);
+  bk_mkdirs(cwd);
+  char *used = calloc((size_t)g_nbake, 1);
+  unsigned char **first = calloc((size_t)g_nbake, sizeof *first);
+  size_t *first_len = calloc((size_t)g_nbake, sizeof *first_len);
+  char **first_frozen = calloc((size_t)g_nbake, sizeof *first_frozen);
+  for (int run = 0; run < 2; run++) {
     cmd = (BkBuf){0};
     log = (BkBuf){0};
-    bb_shq(&cmd, bin);
+    bk_stage0_run_cmd(&cmd, bin, cwd, proot, out);
     st = bk_run(cmd.p, &log);
     free(cmd.p);
+    if (bk_guard_lines(&log, used)) { free(log.p); return 1; }
     if (st != 0) {
       bk_report_failure(log.p);
       free(log.p);
@@ -394,25 +546,27 @@ int bake_stage0(const char *argv0, const char *source, const char *int_overflow,
     if (run == 0) bk_log("bake: stage 0", log.p);
     free(log.p);
     if (!bk_load(out)) { fprintf(stderr, "spinel: stage 0 of `# spinel: bake` wrote no value\n"); return 1; }
-    /* A10: --bake-verify: two runs give the same bytes */
-    if (g_bake_verify && run == 0) {
-      first = calloc((size_t)g_nbake, sizeof *first);
-      first_len = calloc((size_t)g_nbake, sizeof *first_len);
-      for (int i = 0; i < g_nbake; i++) {
+    for (int i = 0; i < g_nbake; i++) {
+      if (run == 0) {
         first[i] = malloc(g_bake[i].len + 1);
         memcpy(first[i], g_bake[i].data, g_bake[i].len);
         first_len[i] = g_bake[i].len;
+        first_frozen[i] = strdup(g_bake[i].frozen);
+      }
+      else if (!used[i] && (first_len[i] != g_bake[i].len || memcmp(first[i], g_bake[i].data, g_bake[i].len) != 0 ||
+                            strcmp(first_frozen[i], g_bake[i].frozen) != 0)) {
+        fprintf(stderr, "spinel: %s:%d: error[SB0210]: %s: two runs of stage 0 give two values; "
+                        "the value depends on something other than its inputs\n",
+                g_bake[i].shown, g_bake[i].line, g_bake[i].name);
+        return 1;
       }
     }
-    if (g_bake_verify && run == 1)
-      for (int i = 0; i < g_nbake; i++)
-        if (first_len[i] != g_bake[i].len || memcmp(first[i], g_bake[i].data, g_bake[i].len) != 0) {
-          fprintf(stderr, "spinel: %s:%d: --bake-verify: two runs of stage 0 give two values of %s; "
-                          "the value depends on something other than its inputs\n",
-                  g_bake[i].shown, g_bake[i].line, g_bake[i].name);
-          return 1;
-        }
   }
+  for (int i = 0; i < g_nbake; i++) { free(first[i]); free(first_frozen[i]); }
+  free(first);
+  free(first_len);
+  free(first_frozen);
+  free(used);
   bk_mkdirs(cache);
   for (int i = 0; i < g_nbake; i++) {
     snprintf(path, sizeof path, "%s/%d.marshal", cache, i);
@@ -441,16 +595,11 @@ int bake_value(const BakeConst *bc, Mv *v, const char **err) {
   return m->vread > 0;
 }
 
-/* A5: stage 0 refuses what would put a value of the build machine into the
-   binary: an environment variable, the clock, an unseeded random number,
-   the current directory, a file that is not an input. Stage 0's program
-   defines each of those libc functions itself (by its symbol, so that the
-   runtime's calls reach it); the definition raises SecurityError where the
-   Ruby code asked, or calls the libc function. The runtime's own settings
-   (SPINEL_*) are read as before. */
-/* The guards, and the timers of `spinel bake --suggest`. record: note what
-   the guards would refuse, on stderr, against the constants being
-   computed, and go on (the suggest build); else refuse it (stage 0). */
+/* The timers of `spinel bake --suggest`, and guards that note on stderr
+   what stage 0 would refuse, against the constants being computed, and go
+   on. The program defines each of those libc functions itself (by its
+   symbol, so that the runtime's calls reach it). Stage 0 itself runs under
+   lib/spinel_bake_guard.c. */
 static const char *bk_guards(int record) {
   static BkBuf g;
   if (g.p) return g.p;
@@ -559,7 +708,6 @@ static const char *bk_guards(int record) {
     "}\n");
   return g.p;
 }
-const char *bake_stage0_guards(void) { return bk_guards(0); }
 const char *bake_suggest_runtime(void) { return bk_guards(1); }
 
 /* A5: stage 0 refuses ARGV and $0 in the program's own files: their values
